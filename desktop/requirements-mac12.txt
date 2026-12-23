@@ -1,0 +1,7 @@
+# macOS 12.7 (Monterey) x86_64 Intel dedicated pins
+# Deliberately excludes OpenCV to avoid FFmpeg/Qt dynamic library conflicts on macOS 12.
+# Recommended runtime: Python 3.11 (universal2 / x86_64 installer from python.org)
+-r requirements-base.txt
+PySide6>=6.6.0,<6.8.0
+av>=12.0.0,<14.0.0
+pyvirtualcam>=0.11.1,<0.14.0

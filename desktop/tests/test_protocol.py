@@ -1,0 +1,99 @@
+"""Unit tests for VCAM v1 binary framing and message serialization."""
+
+from __future__ import annotations
+
+import struct
+
+import pytest
+
+from vcam_desktop.protocol import (
+    HEADER_FMT,
+    MAGIC,
+    PROTOCOL_VERSION,
+    ControlCommand,
+    FrameParser,
+    HelloMessage,
+    MsgType,
+    StatusMessage,
+    build_connect_uri,
+    decode_rotation_flags,
+    encode_rotation_flags,
+    pack_frame,
+    parse_connect_uri,
+)
+
+
+def test_pack_and_parse_roundtrip() -> None:
+    hello = HelloMessage(device="Pixel 8", width=1920, height=1080, fps=30, codec="h264", rotation=90)
+    raw = pack_frame(MsgType.HELLO, hello.to_bytes(), flags=encode_rotation_flags(90, keyframe=True))
+
+    parser = FrameParser()
+    packets = parser.feed(raw)
+    assert len(packets) == 1
+    pkt = packets[0]
+    assert pkt.msg_type == MsgType.HELLO
+    assert pkt.is_keyframe is True
+    assert pkt.rotation_deg == 90
+
+    parsed = HelloMessage.from_bytes(pkt.payload)
+    assert parsed.device == "Pixel 8"
+    assert (parsed.width, parsed.height, parsed.fps) == (1920, 1080, 30)
+
+
+def test_fragmented_and_coalesced_stream() -> None:
+    f1 = pack_frame(MsgType.VIDEO_CONFIG, b"\x00\x00\x00\x01\x67\x42")
+    f2 = pack_frame(MsgType.VIDEO_FRAME, b"\x00\x00\x00\x01\x65\x88\x84", flags=encode_rotation_flags(270, True))
+    f3 = pack_frame(MsgType.HEARTBEAT, b"\x00" * 8)
+    blob = f1 + f2 + f3
+
+    parser = FrameParser()
+    collected = []
+    # Feed in tiny awkward chunks (3 bytes at a time)
+    for i in range(0, len(blob), 3):
+        collected.extend(parser.feed(blob[i : i + 3]))
+
+    assert [p.msg_type for p in collected] == [
+        MsgType.VIDEO_CONFIG,
+        MsgType.VIDEO_FRAME,
+        MsgType.HEARTBEAT,
+    ]
+    assert collected[1].rotation_deg == 270
+    assert collected[1].is_keyframe is True
+    assert parser.dropped_bytes == 0
+
+
+def test_resync_after_corrupted_prefix_and_bad_header() -> None:
+    garbage = b"\xff\x11junk_bytes"
+    bad_ver = struct.pack(HEADER_FMT, MAGIC, 99, MsgType.HEARTBEAT, 0, 0)
+    oversize = struct.pack(HEADER_FMT, MAGIC, PROTOCOL_VERSION, MsgType.VIDEO_FRAME, 0, 99_000_000)
+    valid = pack_frame(MsgType.STATUS, StatusMessage(fps=29.5, bitrate_kbps=3200, facing="front", torch=True).to_bytes())
+
+    parser = FrameParser()
+    packets = parser.feed(garbage + bad_ver + oversize + valid)
+    assert len(packets) == 1
+    assert packets[0].msg_type == MsgType.STATUS
+    status = StatusMessage.from_bytes(packets[0].payload)
+    assert status.facing == "front"
+    assert status.torch is True
+    assert parser.dropped_bytes > 0
+
+
+def test_rotation_flags_and_connect_uri() -> None:
+    for deg in (0, 90, 180, 270):
+        for kf in (False, True):
+            fl = encode_rotation_flags(deg, kf)
+            got_deg, got_kf = decode_rotation_flags(fl)
+            assert (got_deg, got_kf) == (deg, kf)
+
+    uri = build_connect_uri("192.168.1.42", 9000)
+    assert uri == "vcam://connect?host=192.168.1.42&port=9000"
+    assert parse_connect_uri(uri) == ("192.168.1.42", 9000)
+    assert parse_connect_uri("10.0.0.8:9100") == ("10.0.0.8", 9100)
+    assert parse_connect_uri("invalid") is None
+
+
+def test_control_commands_and_max_payload_guard() -> None:
+    cmd = ControlCommand.set_torch(True)
+    assert b'"set_torch"' in cmd.to_bytes()
+    with pytest.raises(ValueError):
+        pack_frame(MsgType.VIDEO_FRAME, b"\x00" * (5 * 1024 * 1024))
