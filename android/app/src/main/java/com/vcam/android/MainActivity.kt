@@ -238,6 +238,16 @@ class MainActivity : AppCompatActivity() {
             onCameraRecovered = {
                 runOnUiThread { handleCameraRecovered() }
             },
+            onHighSpeedFallback = { fallbackFps ->
+                runOnUiThread {
+                    selectedFps = fallbackFps
+                    prefs.streamFps = fallbackFps
+                    currentProfile?.let { rebuildSettingsPills(it) }
+                    updateSpecPillText()
+                    Toast.makeText(this, "当前镜头暂不支持该高速帧率，已平滑回落至 ${fallbackFps} FPS", Toast.LENGTH_SHORT).show()
+                    if (isStreaming) pushStatusToPc(0.0)
+                }
+            },
         )
         cameraEngine.setBackCamera(prefs.useBackCamera)
         cameraEngine.desiredStreamWidth = selectedWidth
@@ -339,8 +349,9 @@ class MainActivity : AppCompatActivity() {
         selectedWidth = matchedRes.width
         selectedHeight = matchedRes.height
 
-        if (selectedFps !in profile.fpsOptions) {
-            selectedFps = profile.fpsOptions.firstOrNull { it == 30 } ?: profile.fpsOptions.last()
+        val validFpsForRes = profile.fpsForResolution(selectedWidth, selectedHeight)
+        if (selectedFps !in validFpsForRes) {
+            selectedFps = validFpsForRes.firstOrNull { it == 30 } ?: validFpsForRes.last()
         }
         if (selectedBitrateKbps !in profile.bitrateKbpsOptions) {
             selectedBitrateKbps = CameraCapabilities.recommendedBitrateKbps(selectedWidth, selectedHeight, selectedFps)
@@ -375,14 +386,20 @@ class MainActivity : AppCompatActivity() {
             val active = (res.width == selectedWidth && res.height == selectedHeight)
             val pill = makePillButton(res.label, active) {
                 if (selectedWidth == res.width && selectedHeight == res.height) return@makePillButton
-                val recBr = CameraCapabilities.recommendedBitrateKbps(res.width, res.height, selectedFps)
-                applyStreamSpecSelection(res.width, res.height, selectedFps, recBr)
+                val allowedFps = profile.fpsForResolution(res.width, res.height)
+                val safeFps = if (selectedFps in allowedFps) {
+                    selectedFps
+                } else {
+                    allowedFps.filter { it <= selectedFps }.maxOrNull() ?: allowedFps.last()
+                }
+                val recBr = CameraCapabilities.recommendedBitrateKbps(res.width, res.height, safeFps)
+                applyStreamSpecSelection(res.width, res.height, safeFps, recBr)
             }
             binding.llResPills.addView(pill)
         }
 
         binding.llFpsPills.removeAllViews()
-        for (fps in profile.fpsOptions) {
+        for (fps in profile.fpsForResolution(selectedWidth, selectedHeight)) {
             val active = (fps == selectedFps)
             val pill = makePillButton("$fps FPS", active) {
                 if (selectedFps == fps) return@makePillButton
