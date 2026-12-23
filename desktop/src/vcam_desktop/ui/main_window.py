@@ -326,7 +326,12 @@ class MainWindow(QMainWindow):
 
         # Quick aspect ratio chips directly above canvas
         self._aspect_chips: dict[str, QPushButton] = {}
+        aspect_tooltips = {
+            "match_input": "选框 100% 全选输入画面，并自动将输出分辨率同步跟随输入分辨率（横竖屏/切分辨率自动联动）",
+            "match_output": "固定虚拟摄像头输出分辨率，选框按输出比例居中最大化框选（无黑边不变形）",
+        }
         for mode_key, label in (
+            ("match_input", "跟随输入"),
             ("match_output", "跟随输出"),
             ("16:9", "16:9"),
             ("9:16", "9:16"),
@@ -337,6 +342,8 @@ class MainWindow(QMainWindow):
             chip = QPushButton(label)
             chip.setObjectName("ChipBtn")
             chip.setCheckable(True)
+            if mode_key in aspect_tooltips:
+                chip.setToolTip(aspect_tooltips[mode_key])
             chip.clicked.connect(lambda _c=False, k=mode_key: self._select_aspect_mode(k))
             mode_row.addWidget(chip)
             self._aspect_chips[mode_key] = chip
@@ -529,6 +536,7 @@ class MainWindow(QMainWindow):
         aspect_row = QHBoxLayout()
         aspect_row.addWidget(QLabel("选框比例"))
         self._aspect_combo = QComboBox()
+        self._aspect_combo.addItem("跟随输入 (选框与输出同步跟随)", "match_input")
         self._aspect_combo.addItem("跟随输出分辨率比例", "match_output")
         self._aspect_combo.addItem("锁定 16:9", "16:9")
         self._aspect_combo.addItem("锁定 9:16 (竖屏)", "9:16")
@@ -850,6 +858,20 @@ class MainWindow(QMainWindow):
             self._aspect_combo.setCurrentIndex(idx)
         self._aspect_combo.blockSignals(False)
         self._canvas.set_aspect_mode(mode, adjust_now=adjust_now)
+        if adjust_now and mode == "match_input":
+            src = self._canvas._active_source_size()
+            if src is not None:
+                self._sync_output_to_input_size(src[0], src[1])
+
+    def _sync_output_to_input_size(self, src_w: int, src_h: int) -> None:
+        if self._cfg.aspect_mode != "match_input":
+            return
+        tw, th = _align_even_res(src_w), _align_even_res(src_h)
+        if (self._cfg.out_width, self._cfg.out_height) == (tw, th):
+            return
+        self._apply_output_resolution_ui(tw, th)
+        self._commit_output_resolution(tw, th, reopen_if_running=True, maximize_crop=False)
+        self._status_left.setText(f"跟随输入: 输出分辨率已自动同步为 {tw}x{th}")
 
     def _selected_ip(self) -> str:
         ip = self._ip_combo.currentData()
@@ -1663,10 +1685,16 @@ class MainWindow(QMainWindow):
             return
         self._last_rendered_seq = seq
 
+        total_rot = (self._transform.rotation_deg + stream_rot) % 360
+        raw_h, raw_w = frame.shape[:2]
+        eff_w, eff_h = (raw_h, raw_w) if ((total_rot // 90) % 2 == 1) else (raw_w, raw_h)
+        if self._cfg.aspect_mode == "match_input":
+            self._sync_output_to_input_size(eff_w, eff_h)
+
         with self._transform_lock:
             cfg = TransformConfig(
                 crop=self._transform.crop,
-                rotation_deg=(self._transform.rotation_deg + stream_rot) % 360,
+                rotation_deg=total_rot,
                 mirror_h=self._transform.mirror_h,
                 fit_mode=self._transform.fit_mode,
                 out_width=self._transform.out_width,
