@@ -238,14 +238,23 @@ class MainActivity : AppCompatActivity() {
             onCameraRecovered = {
                 runOnUiThread { handleCameraRecovered() }
             },
-            onHighSpeedFallback = { fallbackFps ->
+            onHighSpeedFallback = { fallbackFps, cameraReopening ->
                 runOnUiThread {
+                    currentProfile = cameraEngine.capabilities ?: currentProfile?.withoutHighSpeed()
                     selectedFps = fallbackFps
                     prefs.streamFps = fallbackFps
                     currentProfile?.let { rebuildSettingsPills(it) }
                     updateSpecPillText()
-                    Toast.makeText(this, "当前镜头暂不支持该高速帧率，已平滑回落至 ${fallbackFps} FPS", Toast.LENGTH_SHORT).show()
-                    if (isStreaming) pushStatusToPc(0.0)
+                    Toast.makeText(
+                        this,
+                        "该镜头系统驱动拒绝第三方高速模式，已自动切换至 ${fallbackFps} FPS 稳定推流",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    if (isStreaming && !cameraPreempted && !cameraReopening) {
+                        hotReconfigureStream(selectedWidth, selectedHeight, fallbackFps, activeBitrateKbps)
+                    } else if (isStreaming) {
+                        pushStatusToPc(0.0)
+                    }
                 }
             },
         )
@@ -1343,9 +1352,15 @@ class MainActivity : AppCompatActivity() {
             "set_stream_config" -> {
                 val w = json.optInt("width", selectedWidth)
                 val h = json.optInt("height", selectedHeight)
-                val fps = json.optInt("fps", selectedFps)
+                val reqFps = json.optInt("fps", selectedFps)
+                val allowedFps = currentProfile?.fpsForResolution(w, h)
+                val safeFps = if (!allowedFps.isNullOrEmpty() && reqFps !in allowedFps) {
+                    allowedFps.filter { it <= reqFps }.maxOrNull() ?: allowedFps.last()
+                } else {
+                    reqFps
+                }
                 val br = json.optInt("bitrate_kbps", selectedBitrateKbps)
-                applyStreamSpecSelection(w, h, fps, br)
+                applyStreamSpecSelection(w, h, safeFps, br)
             }
             "set_rotation_mode" -> {
                 val mode = json.optString("mode", "auto")

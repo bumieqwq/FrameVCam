@@ -17,6 +17,7 @@ import android.hardware.camera2.params.SessionConfiguration
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.util.Log
 import android.util.Size
 import android.view.Surface
@@ -35,7 +36,7 @@ class Camera2StreamEngine(
     private val onCameraError: (String) -> Unit,
     private val onCameraPreempted: (String) -> Unit = {},
     private val onCameraRecovered: () -> Unit = {},
-    private val onHighSpeedFallback: (Int) -> Unit = {},
+    private val onHighSpeedFallback: (Int, Boolean) -> Unit = { _, _ -> },
 ) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private var bgThread: HandlerThread? = null
@@ -52,12 +53,21 @@ class Camera2StreamEngine(
     private var minimapTexture: SurfaceTexture? = null
     private var minimapSurface: Surface? = null
     private var widePhysicalCameraId: String? = null
+    private var mainPhysicalCameraId: String? = null
+    private var activeCameraId: String? = null
     private var minimapBufferSize: Size = Size(640, 360)
     private var liveMinimapSupported: Boolean = false
 
     private var activeArraySize: Rect? = null
     private var currentCharacteristics: CameraCharacteristics? = null
     private var currentPreviewSize: Size = Size(1280, 720)
+    @Volatile
+    private var configuringHighSpeed: Boolean = false
+    @Volatile
+    private var lastHighSpeedAttemptMs: Long = 0L
+    @Volatile
+    private var highSpeedFallbackDispatched: Boolean = false
+    private val highSpeedRejectedCameraIds = mutableSetOf<String>()
 
     var capabilities: CameraCapabilityProfile? = null
         private set
@@ -152,7 +162,8 @@ class Camera2StreamEngine(
 
             val chars = currentCharacteristics
             if (chars != null) {
-                val useHighSpeed = capabilities?.requiresHighSpeedSession(width, height, fps) == true
+                val useHighSpeed = newEncoderSurface != null &&
+                    capabilities?.requiresHighSpeedSession(width, height, fps) == true
                 val chosen = if (useHighSpeed) {
                     // Camera2 CONSTRAINED_HIGH_SPEED_VIDEO requires preview & encoder surfaces to share the exact high-speed size
                     Size(width, height)
@@ -307,8 +318,15 @@ class Camera2StreamEngine(
         }
 
         val chars = cameraManager.getCameraCharacteristics(cameraId)
+        activeCameraId = cameraId
         currentCharacteristics = chars
         widePhysicalCameraId = detectWidePhysicalCameraId(chars)
+        mainPhysicalCameraId = detectMainPhysicalCameraId(chars)
+        Log.i(
+            TAG,
+            "Opening cameraId=$cameraId (cameraIdList=${cameraManager.cameraIdList.joinToString(",")}, " +
+                "mainPhysical=$mainPhysicalCameraId, widePhysical=$widePhysicalCameraId)",
+        )
         liveMinimapSupported = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && widePhysicalCameraId != null)
         if (widePhysicalCameraId != null) {
             try {
@@ -319,7 +337,12 @@ class Camera2StreamEngine(
             }
         }
 
-        val profile = CameraCapabilities.probe(chars)
+        val rawProfile = CameraCapabilities.probe(chars)
+        val profile = if (cameraId in highSpeedRejectedCameraIds) {
+            rawProfile.withoutHighSpeed()
+        } else {
+            rawProfile
+        }
         capabilities = profile
         hasFlash = profile.hasFlash
         sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
@@ -365,6 +388,12 @@ class Camera2StreamEngine(
                         if (cameraDevice === camera) {
                             cameraDevice = null
                             captureSession = null
+                        }
+                        val recentHighSpeed = configuringHighSpeed ||
+                            (lastHighSpeedAttemptMs > 0L && SystemClock.elapsedRealtime() - lastHighSpeedAttemptMs < 3000L)
+                        if (recentHighSpeed) {
+                            triggerHighSpeedFallbackOnce("CameraDevice error=$error during/after high-speed configure")
+                            return
                         }
                         val preempted = error == ERROR_CAMERA_IN_USE ||
                             error == ERROR_MAX_CAMERAS_IN_USE ||
@@ -454,14 +483,49 @@ class Camera2StreamEngine(
         return bestId
     }
 
+    private fun detectMainPhysicalCameraId(chars: CameraCharacteristics): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+        val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: return null
+        if (CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA !in caps) {
+            return null
+        }
+        val physicalIds = chars.physicalCameraIds
+        if (physicalIds.isEmpty()) return null
+        val logicalFocal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+        var bestId: String? = null
+        var bestDiff = Float.MAX_VALUE
+        for (pid in physicalIds) {
+            try {
+                val pChars = cameraManager.getCameraCharacteristics(pid)
+                val f = pChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: continue
+                val diff = if (logicalFocal != null) kotlin.math.abs(f - logicalFocal) else -f
+                if (diff < bestDiff) {
+                    bestDiff = diff
+                    bestId = pid
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return bestId
+    }
+
     @Suppress("DEPRECATION")
     private fun createSessionInternal() {
         val device = cameraDevice ?: return
+        val enc = encoderSurface?.takeIf { it.isValid }
+        // Only enter CONSTRAINED_HIGH_SPEED_VIDEO when streaming (enc != null); idle preview stays cool & stable in regular mode
+        val useHighSpeed = enc != null &&
+            capabilities?.requiresHighSpeedSession(desiredStreamWidth, desiredStreamHeight, targetFps) == true
+        if (useHighSpeed &&
+            (currentPreviewSize.width != desiredStreamWidth || currentPreviewSize.height != desiredStreamHeight)
+        ) {
+            currentPreviewSize = Size(desiredStreamWidth, desiredStreamHeight)
+            rebuildPreviewSurface()
+            onPreviewSizeChanged(currentPreviewSize)
+        }
         val pSurface = previewSurface ?: return
         if (!pSurface.isValid) return
 
-        val enc = encoderSurface?.takeIf { it.isValid }
-        val useHighSpeed = capabilities?.requiresHighSpeedSession(desiredStreamWidth, desiredStreamHeight, targetFps) == true
         var mini = if (useHighSpeed) {
             null // High-speed sessions allow at most 2 surfaces (preview + encoder)
         } else {
@@ -471,9 +535,11 @@ class Camera2StreamEngine(
         try {
             captureSession?.close()
             captureSession = null
+            configuringHighSpeed = useHighSpeed
 
             val callback = object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
+                    configuringHighSpeed = false
                     if (cameraDevice == null) return
                     captureSession = session
                     onMinimapModeChanged(mini != null, minimapBufferSize)
@@ -481,11 +547,9 @@ class Camera2StreamEngine(
                 }
 
                 override fun onConfigureFailed(session: CameraCaptureSession) {
+                    configuringHighSpeed = false
                     if (useHighSpeed) {
-                        Log.w(TAG, "High-speed session rejected by HAL at ${targetFps}fps; falling back to 60fps")
-                        targetFps = 60
-                        onHighSpeedFallback(60)
-                        createSessionInternal()
+                        triggerHighSpeedFallbackOnce("High-speed session rejected by HAL at ${targetFps}fps")
                     } else if (mini != null) {
                         Log.w(TAG, "Physical minimap stream rejected by HAL; falling back to gyro-tracked minimap")
                         liveMinimapSupported = false
@@ -499,20 +563,47 @@ class Camera2StreamEngine(
             }
 
             if (useHighSpeed) {
-                val targets = mutableListOf(pSurface)
-                if (enc != null) targets.add(enc)
+                highSpeedFallbackDispatched = false
+                lastHighSpeedAttemptMs = SystemClock.elapsedRealtime()
+                val targets = mutableListOf(pSurface, enc!!)
                 val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
                 targets.forEach { builder.addTarget(it) }
+                val hsRange = capabilities?.chooseHighSpeedFpsRange(
+                    desiredStreamWidth,
+                    desiredStreamHeight,
+                    targetFps,
+                    hasRecorderSurface = true,
+                ) ?: android.util.Range(targetFps, targetFps)
+                builder.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, hsRange)
                 requestBuilder = builder
+
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    val configs = targets.map { OutputConfiguration(it) }
-                    val sessionConfig = SessionConfiguration(
+                    val sessionParams = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD).apply {
+                        set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, hsRange)
+                    }.build()
+                    val plainConfigs = targets.map { OutputConfiguration(it) }
+                    val plainSession = SessionConfiguration(
                         SessionConfiguration.SESSION_HIGH_SPEED,
-                        configs,
+                        plainConfigs,
                         { r -> bgHandler?.post(r) ?: r.run() },
                         callback,
-                    )
-                    device.createCaptureSession(sessionConfig)
+                    ).apply { sessionParameters = sessionParams }
+
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        val supported = try {
+                            device.isSessionConfigurationSupported(plainSession)
+                        } catch (_: Exception) {
+                            true
+                        }
+                        if (!supported) {
+                            triggerHighSpeedFallbackOnce("isSessionConfigurationSupported=false at ${targetFps}fps")
+                            return
+                        }
+                    }
+                    Log.i(TAG, "Configuring SESSION_HIGH_SPEED camera=$activeCameraId ${desiredStreamWidth}x${desiredStreamHeight} fpsRange=$hsRange")
+                    device.createCaptureSession(plainSession)
                 } else {
                     device.createConstrainedHighSpeedCaptureSession(targets, callback, bgHandler)
                 }
@@ -580,8 +671,12 @@ class Camera2StreamEngine(
             builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
             val isHighSpeed = session is CameraConstrainedHighSpeedCaptureSession
             val bestRange = if (isHighSpeed) {
-                capabilities?.chooseHighSpeedFpsRange(desiredStreamWidth, desiredStreamHeight, targetFps)
-                    ?: android.util.Range(targetFps, targetFps)
+                capabilities?.chooseHighSpeedFpsRange(
+                    desiredStreamWidth,
+                    desiredStreamHeight,
+                    targetFps,
+                    hasRecorderSurface = encoderSurface?.isValid == true,
+                ) ?: android.util.Range(targetFps, targetFps)
             } else {
                 CameraCapabilities.chooseBestFpsRange(
                     targetFps,
@@ -618,6 +713,21 @@ class Camera2StreamEngine(
         } catch (e: Exception) {
             Log.w(TAG, "updateRepeatingRequest failed: ${e.message}")
         }
+    }
+
+    private fun triggerHighSpeedFallbackOnce(reason: String) {
+        if (highSpeedFallbackDispatched) return
+        highSpeedFallbackDispatched = true
+        configuringHighSpeed = false
+        lastHighSpeedAttemptMs = 0L
+        activeCameraId?.let { highSpeedRejectedCameraIds.add(it) }
+        val safeFps = capabilities?.maxRegularFps() ?: 30
+        capabilities = capabilities?.withoutHighSpeed()
+        targetFps = safeFps
+        Log.w(TAG, "$reason; disabling high-speed on camera=$activeCameraId and reopening at ${safeFps}fps")
+        closeCameraInternal()
+        onHighSpeedFallback(safeFps, true)
+        bgHandler?.postDelayed({ openCameraInternal(useBackCamera) }, 180L)
     }
 
     private fun closeCameraInternal() {
