@@ -226,22 +226,25 @@ jobs:
         run: |
           TAG="${{ steps.meta.outputs.tag }}"
           cat > release-notes.md <<EOF
-          ## VCam ${TAG}
+          ## VCam ${TAG} 发布说明
 
-          All binaries in this release are built directly by GitHub Actions CI/CD from source and signed with GitHub SLSA Build Provenance attestations.
+          本版本全部二进制文件均由 GitHub Actions CI/CD 直接从源码自动构建，并附带 \`SHA256SUMS.txt\` 校验文件与 GitHub 官方 SLSA 构建溯源证明，可独立验证构建来源。
 
-          ### Downloads
-          - **Android**: \`vcam-android-${TAG}.apk\` (Android 7.0+)
-          - **Windows x64**: \`vcam-desktop-windows-x64-${TAG}.zip\` (extract and run \`VCamDesktop.exe\`)
-          - **macOS Intel (x86_64)**: \`vcam-desktop-macos-intel-${TAG}.zip\` (macOS 12.7+ Intel, extract and open \`VCamDesktop.app\`)
-          - **Checksums**: \`SHA256SUMS.txt\`
+          ### 更新内容
+          详见仓库内 [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${TAG}/CHANGELOG.md)。
 
-          ### Verify Build Provenance
+          ### 下载文件说明
+          - **Android 客户端**：\`vcam-android-${TAG}.apk\`（适用于 Android 7.0 及以上）
+          - **Windows 桌面端 (x64)**：\`vcam-desktop-windows-x64-${TAG}.zip\`（解压后运行 \`VCamDesktop.exe\`）
+          - **macOS 桌面端 (Intel x86_64)**：\`vcam-desktop-macos-intel-${TAG}.zip\`（适用于 macOS 12.7+ Intel，解压后打开 \`VCamDesktop.app\`）
+          - **完整性校验**：\`SHA256SUMS.txt\`
+
+          ### 验证构建可信度
           \`\`\`bash
           gh attestation verify vcam-desktop-windows-x64-${TAG}.zip --repo ${{ github.repository }}
           \`\`\`
 
-          Licensed under **GNU GPL-3.0**.
+          本项目采用 **GNU General Public License v3.0 (GPL-3.0)** 开源许可。
           EOF
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
