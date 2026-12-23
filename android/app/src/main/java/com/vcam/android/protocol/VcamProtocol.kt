@@ -1,5 +1,8 @@
 package com.vcam.android.protocol
 
+import com.vcam.android.camera.CameraCapabilityProfile
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.EOFException
 import java.io.InputStream
@@ -14,7 +17,7 @@ object VcamProtocol {
     val MAGIC: ByteArray = byteArrayOf('V'.code.toByte(), 'C'.code.toByte(), 'A'.code.toByte(), 'M'.code.toByte())
     const val VERSION: Byte = 1
     const val HEADER_SIZE: Int = 12
-    const val MAX_PAYLOAD_SIZE: Int = 4 * 1024 * 1024
+    const val MAX_PAYLOAD_SIZE: Int = 8 * 1024 * 1024
 
     const val MSG_HELLO: Byte = 0x01
     const val MSG_VIDEO_CONFIG: Byte = 0x02
@@ -93,11 +96,58 @@ object VcamProtocol {
         width: Int,
         height: Int,
         fps: Int,
+        bitrateKbps: Int = 6000,
         rotation: Int = 0,
+        rotationMode: String = "auto",
+        facing: String = "back",
+        torch: Boolean = false,
+        zoom: Float = 1.0f,
+        capabilities: CameraCapabilityProfile? = null,
     ): ByteArray {
         val safeDevice = device.replace("\\", "\\\\").replace("\"", "\\\"")
-        val json = """{"device":"$safeDevice","width":$width,"height":$height,"fps":$fps,"codec":"h264","rotation":$rotation}"""
-        return json.toByteArray(StandardCharsets.UTF_8)
+        val sb = StringBuilder(256)
+        sb.append('{')
+        sb.append("\"device\":\"").append(safeDevice).append("\",")
+        sb.append("\"width\":").append(width).append(',')
+        sb.append("\"height\":").append(height).append(',')
+        sb.append("\"fps\":").append(fps).append(',')
+        sb.append("\"bitrate_kbps\":").append(bitrateKbps).append(',')
+        sb.append("\"codec\":\"h264\",")
+        sb.append("\"rotation\":").append(((rotation % 360) + 360) % 360).append(',')
+        sb.append("\"rotation_mode\":\"").append(if (rotationMode == "manual") "manual" else "auto").append("\",")
+        sb.append("\"facing\":\"").append(if (facing == "front") "front" else "back").append("\",")
+        sb.append("\"torch\":").append(torch).append(',')
+        sb.append("\"zoom\":").append(((zoom * 100f).toInt()) / 100.0)
+
+        if (capabilities != null) {
+            sb.append(",\"capabilities\":{")
+            sb.append("\"resolutions\":[")
+            capabilities.resolutions.forEachIndexed { idx, r ->
+                if (idx > 0) sb.append(',')
+                sb.append('[').append(r.width).append(',').append(r.height).append(']')
+            }
+            sb.append("],\"fps\":[")
+            capabilities.fpsOptions.forEachIndexed { idx, f ->
+                if (idx > 0) sb.append(',')
+                sb.append(f)
+            }
+            sb.append("],\"bitrates_kbps\":[")
+            capabilities.bitrateKbpsOptions.forEachIndexed { idx, b ->
+                if (idx > 0) sb.append(',')
+                sb.append(b)
+            }
+            sb.append("],\"zoom_min\":").append(((capabilities.zoomMin * 100f).toInt()) / 100.0)
+            sb.append(",\"zoom_max\":").append(((capabilities.zoomMax * 100f).toInt()) / 100.0)
+            sb.append(",\"zoom_presets\":[")
+            capabilities.zoomPresets.forEachIndexed { idx, z ->
+                if (idx > 0) sb.append(',')
+                sb.append(((z * 100f).toInt()) / 100.0)
+            }
+            sb.append("],\"has_flash\":").append(capabilities.hasFlash)
+            sb.append('}')
+        }
+        sb.append('}')
+        return sb.toString().toByteArray(StandardCharsets.UTF_8)
     }
 
     fun buildStatusPayload(
@@ -105,9 +155,17 @@ object VcamProtocol {
         bitrateKbps: Int,
         facing: String,
         torch: Boolean,
+        zoom: Float = 1.0f,
+        rotationMode: String = "auto",
+        rotation: Int = 0,
+        width: Int = 0,
+        height: Int = 0,
     ): ByteArray {
         val fpsRounded = ((fps * 10.0).toInt()) / 10.0
-        val json = """{"fps":$fpsRounded,"bitrate_kbps":$bitrateKbps,"facing":"$facing","torch":$torch}"""
+        val zoomRounded = ((zoom * 100f).toInt()) / 100.0
+        val mode = if (rotationMode == "manual") "manual" else "auto"
+        val rot = ((rotation % 360) + 360) % 360
+        val json = """{"fps":$fpsRounded,"bitrate_kbps":$bitrateKbps,"facing":"$facing","torch":$torch,"zoom":$zoomRounded,"rotation_mode":"$mode","rotation":$rot,"width":$width,"height":$height}"""
         return json.toByteArray(StandardCharsets.UTF_8)
     }
 

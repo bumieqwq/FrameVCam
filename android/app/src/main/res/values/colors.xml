@@ -1,14 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="vcam_bg">#0B1120</color>
-    <color name="vcam_surface">#CC111827</color>
-    <color name="vcam_surface_solid">#1E293B</color>
-    <color name="vcam_border">#334155</color>
-    <color name="vcam_primary">#2563EB</color>
-    <color name="vcam_danger">#DC2626</color>
-    <color name="vcam_success">#22C55E</color>
-    <color name="vcam_warn">#F59E0B</color>
-    <color name="vcam_text">#F1F5F9</color>
-    <color name="vcam_text_muted">#94A3B8</color>
-    <color name="vcam_white">#FFFFFF</color>
+    <color name="vcam_black">#FF000000</color>
+    <color name="vcam_bg">#FF090D16</color>
+    <color name="vcam_drawer_bg">#F0111827</color>
+    <color name="vcam_surface_solid">#FF1E293B</color>
+    <color name="vcam_border">#FF334155</color>
+    <color name="vcam_primary">#FF2563EB</color>
+    <color name="vcam_accent">#FF38BDF8</color>
+    <color name="vcam_danger">#FFEF4444</color>
+    <color name="vcam_success">#FF22C55E</color>
+    <color name="vcam_warn">#FFF59E0B</color>
+    <color name="vcam_text">#FFF8FAFC</color>
+    <color name="vcam_text_secondary">#FFCBD5E1</color>
+    <color name="vcam_text_muted">#FF94A3B8</color>
+    <color name="vcam_white">#FFFFFFFF</color>
 </resources>
