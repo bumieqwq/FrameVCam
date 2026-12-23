@@ -21,6 +21,8 @@ data class VideoResolution(
 data class CameraCapabilityProfile(
     val resolutions: List<VideoResolution>,
     val fpsOptions: List<Int>,
+    val fpsByResolution: Map<String, List<Int>> = emptyMap(),
+    val highSpeedFpsRangesByResolution: Map<String, List<Pair<Int, Int>>> = emptyMap(),
     val bitrateKbpsOptions: List<Int>,
     val zoomMin: Float,
     val zoomMax: Float,
@@ -29,10 +31,36 @@ data class CameraCapabilityProfile(
     val fpsRanges: List<Range<Int>>,
     val fovHorizontalDeg: Float = 65f,
     val fovVerticalDeg: Float = 40f,
-)
+) {
+    fun fpsForResolution(width: Int, height: Int): List<Int> {
+        return fpsByResolution["${width}x${height}"]?.takeIf { it.isNotEmpty() } ?: fpsOptions
+    }
+
+    fun requiresHighSpeedSession(width: Int, height: Int, fps: Int): Boolean {
+        if (fps <= 60) return false
+        val regularSupports = fpsRanges.any { it.lower <= fps && it.upper >= fps }
+        if (regularSupports) return false
+        val hsRanges = highSpeedFpsRangesByResolution["${width}x${height}"].orEmpty()
+        return hsRanges.any { (lo, hi) -> lo <= fps && hi >= fps }
+    }
+
+    fun chooseHighSpeedFpsRange(width: Int, height: Int, targetFps: Int): Range<Int> {
+        val hs = highSpeedFpsRangesByResolution["${width}x${height}"].orEmpty()
+        val exact = hs.firstOrNull { it.first == targetFps && it.second == targetFps }
+        if (exact != null) return Range(exact.first, exact.second)
+        val upperMatch = hs.filter { it.second == targetFps && it.first <= targetFps }
+            .maxByOrNull { it.first }
+        if (upperMatch != null) return Range(upperMatch.first, upperMatch.second)
+        val containing = hs.filter { it.first <= targetFps && it.second >= targetFps }
+            .minByOrNull { it.second - it.first }
+        if (containing != null) return Range(containing.first, containing.second)
+        return Range(targetFps, targetFps)
+    }
+}
 
 /**
- * Dynamically probes real Camera2 + hardware MediaCodec (video/avc) limits per lens.
+ * Dynamically probes real Camera2 regular + CONSTRAINED_HIGH_SPEED_VIDEO (90/120/240 FPS)
+ * intersected with hardware MediaCodec (video/avc) limits per lens and per resolution.
  */
 object CameraCapabilities {
 
@@ -45,7 +73,8 @@ object CameraCapabilities {
         VideoResolution(3840, 2160, "4K"),
     )
 
-    val STANDARD_BITRATES_KBPS = listOf(2000, 4000, 6000, 10000, 16000, 20000)
+    val FPS_CANDIDATES = listOf(24, 30, 60, 90, 120, 240)
+    val STANDARD_BITRATES_KBPS = listOf(2000, 4000, 6000, 10000, 16000, 20000, 30000, 40000)
 
     fun probe(chars: CameraCharacteristics): CameraCapabilityProfile {
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
@@ -56,7 +85,36 @@ object CameraCapabilities {
         val aeRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
             ?.toList()
             .orEmpty()
-        val fpsOptions = selectSupportedFps(aeRanges.map { it.lower to it.upper })
+        val regularRangePairs = aeRanges.map { it.lower to it.upper }
+
+        // Probe Camera2 CONSTRAINED_HIGH_SPEED_VIDEO sizes & FPS ranges (120 / 240 FPS on flagships)
+        val hsRangesByRes = mutableMapOf<String, List<Pair<Int, Int>>>()
+        val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+        val hasHighSpeedCap = caps != null &&
+            CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_CONSTRAINED_HIGH_SPEED_VIDEO in caps
+        if (hasHighSpeedCap && map != null) {
+            try {
+                for (hsSize in map.highSpeedVideoSizes.orEmpty()) {
+                    val key = "${hsSize.width}x${hsSize.height}"
+                    val ranges = map.getHighSpeedVideoFpsRangesFor(hsSize)
+                        ?.map { it.lower to it.upper }
+                        .orEmpty()
+                    if (ranges.isNotEmpty()) {
+                        hsRangesByRes[key] = ranges
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+
+        val fpsByRes = buildPerResolutionFpsMap(
+            resolutions = resolutions,
+            regularAeRanges = regularRangePairs,
+            highSpeedRangesByRes = hsRangesByRes,
+            encoderMaxFpsForSize = { w, h -> queryMaxAvcFpsForSize(w, h) },
+        )
+        val unionFps = fpsByRes.values.flatten().distinct().sorted()
+            .ifEmpty { selectSupportedFps(regularRangePairs) }
 
         val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
 
@@ -76,7 +134,9 @@ object CameraCapabilities {
 
         return CameraCapabilityProfile(
             resolutions = resolutions,
-            fpsOptions = fpsOptions,
+            fpsOptions = unionFps,
+            fpsByResolution = fpsByRes,
+            highSpeedFpsRangesByResolution = hsRangesByRes,
             bitrateKbpsOptions = STANDARD_BITRATES_KBPS,
             zoomMin = zoomMin,
             zoomMax = zoomMax,
@@ -86,6 +146,33 @@ object CameraCapabilities {
             fovHorizontalDeg = fovH,
             fovVerticalDeg = fovV,
         )
+    }
+
+    /**
+     * Pure-Kotlin helper computing valid FPS options per resolution by combining regular AE ranges,
+     * high-speed video ranges, and hardware AVC encoder max FPS limits.
+     */
+    fun buildPerResolutionFpsMap(
+        resolutions: List<VideoResolution>,
+        regularAeRanges: List<Pair<Int, Int>>,
+        highSpeedRangesByRes: Map<String, List<Pair<Int, Int>>>,
+        encoderMaxFpsForSize: (Int, Int) -> Int,
+    ): Map<String, List<Int>> {
+        val result = LinkedHashMap<String, List<Int>>()
+        for (res in resolutions) {
+            val key = "${res.width}x${res.height}"
+            val encMax = encoderMaxFpsForSize(res.width, res.height).coerceAtLeast(30)
+            val hsRanges = highSpeedRangesByRes[key].orEmpty()
+            val valid = FPS_CANDIDATES.filter { target ->
+                if (target > encMax) return@filter false
+                val okRegular = regularAeRanges.any { (lo, hi) -> lo <= target && hi >= target }
+                // High-speed sessions require exact upper-bound FPS match (e.g. [30,120] supports 120fps, not 90fps)
+                val okHighSpeed = hsRanges.any { (_, hi) -> hi == target }
+                okRegular || okHighSpeed
+            }
+            result[key] = if (valid.isEmpty()) listOf(24, 30) else valid
+        }
+        return result
     }
 
     fun selectSupportedResolutions(
@@ -122,8 +209,7 @@ object CameraCapabilities {
     }
 
     fun selectSupportedFps(aeRanges: List<Pair<Int, Int>>): List<Int> {
-        val candidates = listOf(24, 30, 60)
-        val supported = candidates.filter { target ->
+        val supported = FPS_CANDIDATES.filter { target ->
             aeRanges.any { (lo, hi) -> hi >= target && lo <= target }
         }
         return if (supported.isEmpty()) listOf(24, 30) else supported
@@ -163,7 +249,13 @@ object CameraCapabilities {
             pixels >= 1280L * 720L -> 4000
             else -> 2000
         }
-        val scaled = if (fps >= 50) (base * 1.5).toInt() else base
+        val mult = when {
+            fps >= 200 -> 2.8
+            fps >= 100 -> 2.0
+            fps >= 50 -> 1.5
+            else -> 1.0
+        }
+        val scaled = (base * mult).toInt()
         return STANDARD_BITRATES_KBPS.minByOrNull { abs(it - scaled) } ?: 6000
     }
 
@@ -188,9 +280,6 @@ object CameraCapabilities {
             ?: Size(cappedW, cappedH)
     }
 
-    /**
-     * Picks a genuine landscape small preview size (e.g., 640x360 or 640x480) supported by a physical camera.
-     */
     fun chooseBestMinimapSize(chars: CameraCharacteristics): Size {
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         val sizes = map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
@@ -238,6 +327,28 @@ object CameraCapabilities {
             maxW to maxH
         } catch (_: Exception) {
             3840 to 2160
+        }
+    }
+
+    private fun queryMaxAvcFpsForSize(width: Int, height: Int): Int {
+        return try {
+            val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+            var best = 60
+            for (info in list.codecInfos) {
+                if (!info.isEncoder) continue
+                if (info.supportedTypes.none { it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, ignoreCase = true) }) {
+                    continue
+                }
+                val vc = info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC).videoCapabilities
+                    ?: continue
+                if (vc.isSizeSupported(width, height)) {
+                    val upper = vc.getSupportedFrameRatesFor(width, height).upper.toInt()
+                    if (upper > best) best = upper
+                }
+            }
+            best
+        } catch (_: Exception) {
+            120
         }
     }
 }
