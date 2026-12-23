@@ -197,3 +197,39 @@ def test_match_input_selects_full_frame_and_locks_source_aspect(qapp: QApplicati
     assert (win._cfg.out_width, win._cfg.out_height) == (1080, 1920)
     assert win._canvas.crop_rect == CropRect(0.0, 0.0, 1.0, 1.0)
     win.close()
+
+
+def test_match_input_syncs_output_fps_from_hello_and_status(qapp: QApplication) -> None:
+    from vcam_desktop.protocol import HelloMessage, StatusMessage
+
+    win = MainWindow(
+        config=AppConfig(port=0, aspect_mode="match_output", out_width=720, out_height=1280, out_fps=30)
+    )
+    win._canvas.set_frame(np.zeros((1080, 1920, 3), dtype=np.uint8), is_source_frame=True)
+
+    # In match_output mode, incoming HELLO @ 120fps must NOT overwrite user's output resolution or FPS
+    win._on_hello(HelloMessage(device="Android Phone", width=1920, height=1080, fps=120, bitrate_kbps=20000))
+    assert (win._cfg.out_width, win._cfg.out_height, win._cfg.out_fps) == (720, 1280, 30)
+
+    # Switching to match_input immediately syncs crop=full, resolution=1920x1080, and output FPS=120
+    win._aspect_chips["match_input"].click()
+    assert win._canvas.crop_rect == CropRect(0.0, 0.0, 1.0, 1.0)
+    assert (win._cfg.out_width, win._cfg.out_height) == (1920, 1080)
+    assert win._cfg.out_fps == 120
+    assert win._fps_combo.currentData() == 120
+
+    # Phone switches FPS to 240 then 60 via STATUS -> Desktop output FPS follows automatically
+    win._on_status(StatusMessage(fps=239.5, target_fps=240, width=1280, height=720, bitrate_kbps=20000))
+    assert win._cfg.out_fps == 240
+    assert win._fps_combo.currentData() == 240
+
+    win._on_status(StatusMessage(fps=60.0, target_fps=60, width=1920, height=1080, bitrate_kbps=16000))
+    assert win._cfg.out_fps == 60
+    assert win._fps_combo.currentData() == 60
+
+    # Switching back to match_output stops phone FPS from overwriting Desktop output FPS
+    win._aspect_chips["match_output"].click()
+    win._on_status(StatusMessage(fps=24.0, target_fps=24, width=1920, height=1080, bitrate_kbps=6000))
+    assert win._cfg.out_fps == 60
+    assert win._fps_combo.currentData() == 60
+    win.close()
