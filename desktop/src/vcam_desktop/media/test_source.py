@@ -1,8 +1,9 @@
-"""Built-in synthetic H.264 TCP streamer for phone-free testing and CI verification."""
+"""Built-in synthetic H.264 TCP streamer with capability reporting and live control hot-reconfig."""
 
 from __future__ import annotations
 
 from fractions import Fraction
+import json
 import logging
 import socket
 import threading
@@ -12,6 +13,8 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from vcam_desktop.protocol import (
+    DeviceCapabilities,
+    FrameParser,
     HelloMessage,
     MsgType,
     StatusMessage,
@@ -22,12 +25,18 @@ from vcam_desktop.protocol import (
 logger = logging.getLogger(__name__)
 
 
-def _generate_test_frame(width: int, height: int, frame_idx: int) -> np.ndarray:
-    """Create a moving colorful test pattern with crosshair and frame index."""
+def _generate_test_frame(
+    width: int,
+    height: int,
+    frame_idx: int,
+    zoom: float = 1.0,
+    facing: str = "back",
+    rot_mode: str = "auto",
+) -> np.ndarray:
+    """Create a moving colorful test pattern with crosshair and telemetry text."""
     img = Image.new("RGB", (width, height), (18, 22, 30))
     draw = ImageDraw.Draw(img)
 
-    # Top color bars
     bars = [
         (239, 68, 68),
         (245, 158, 11),
@@ -36,42 +45,59 @@ def _generate_test_frame(width: int, height: int, frame_idx: int) -> np.ndarray:
         (168, 85, 247),
         (236, 72, 153),
     ]
-    bar_w = width // len(bars)
+    bar_w = max(1, width // len(bars))
     for i, color in enumerate(bars):
         draw.rectangle([i * bar_w, 0, (i + 1) * bar_w, height // 6], fill=color)
 
-    # Moving marker box so user sees live motion while dragging crop box
-    box_size = max(48, min(width, height) // 7)
+    box_size = max(36, int(min(width, height) // 7 * min(2.2, max(0.6, zoom))))
     t = (frame_idx * 8) % max(1, (width - box_size))
-    by = height // 2 - box_size // 2
-    draw.rectangle([t, by, t + box_size, by + box_size], fill=(59, 130, 246), outline=(255, 255, 255), width=3)
+    by = max(0, height // 2 - box_size // 2)
+    draw.rectangle(
+        [t, by, min(width - 1, t + box_size), min(height - 1, by + box_size)],
+        fill=(59, 130, 246),
+        outline=(255, 255, 255),
+        width=3,
+    )
 
-    # Center crosshair & border
     cx, cy = width // 2, height // 2
     draw.line([(cx - 40, cy), (cx + 40, cy)], fill=(226, 232, 240), width=2)
     draw.line([(cx, cy - 40), (cx, cy + 40)], fill=(226, 232, 240), width=2)
     draw.rectangle([8, 8, width - 9, height - 9], outline=(100, 116, 139), width=2)
 
-    draw.text((24, height - 44), f"VCam Synthetic H.264 Stream | {width}x{height} | Frame #{frame_idx}", fill=(241, 245, 249))
+    draw.text(
+        (20, max(20, height - 38)),
+        f"VCam TestSource | {width}x{height} | {facing} | {zoom:.1f}x | rot:{rot_mode} | #{frame_idx}",
+        fill=(241, 245, 249),
+    )
     return np.asarray(img, dtype=np.uint8)
 
 
 class SyntheticH264Streamer:
-    """Encodes animated frames to real H.264 Annex-B via PyAV and streams over VCAM v1 TCP."""
+    """Encodes animated frames to H.264 Annex-B over VCAM v1 TCP and supports live hot-reconfig."""
 
     def __init__(
         self,
         host: str = "127.0.0.1",
         port: int = 9000,
-        width: int = 960,
-        height: int = 540,
-        fps: int = 24,
+        width: int = 1280,
+        height: int = 720,
+        fps: int = 30,
+        bitrate_kbps: int = 6000,
     ) -> None:
         self._host = host
         self._port = port
         self._width = width
         self._height = height
         self._fps = fps
+        self._bitrate_kbps = bitrate_kbps
+        self._rotation = 0
+        self._rotation_mode = "auto"
+        self._facing = "back"
+        self._torch = False
+        self._zoom = 1.0
+
+        self._state_lock = threading.Lock()
+        self._reconfig_needed = False
         self._running = False
         self._thread: threading.Thread | None = None
 
@@ -96,6 +122,114 @@ class SyntheticH264Streamer:
             self._thread.join(timeout=2.0)
             self._thread = None
 
+    def _capabilities(self) -> DeviceCapabilities:
+        if self._facing == "front":
+            return DeviceCapabilities(
+                resolutions=[(854, 480), (1280, 720), (1920, 1080)],
+                fps=[24, 30],
+                bitrates_kbps=[2000, 4000, 6000, 10000],
+                zoom_min=1.0,
+                zoom_max=2.0,
+                zoom_presets=[1.0, 2.0],
+                has_flash=False,
+            )
+        return DeviceCapabilities(
+            resolutions=[
+                (854, 480),
+                (1280, 720),
+                (1920, 1080),
+                (2560, 1440),
+                (3840, 2160),
+            ],
+            fps=[24, 30, 60],
+            bitrates_kbps=[2000, 4000, 6000, 10000, 16000, 20000],
+            zoom_min=0.6,
+            zoom_max=10.0,
+            zoom_presets=[0.6, 1.0, 2.0, 3.2],
+            has_flash=True,
+        )
+
+    def _build_hello(self) -> HelloMessage:
+        with self._state_lock:
+            return HelloMessage(
+                device="VCam-TestSource",
+                width=self._width,
+                height=self._height,
+                fps=self._fps,
+                bitrate_kbps=self._bitrate_kbps,
+                codec="h264",
+                rotation=self._rotation,
+                rotation_mode=self._rotation_mode,
+                facing=self._facing,
+                torch=self._torch,
+                zoom=self._zoom,
+                capabilities=self._capabilities(),
+            )
+
+    def _open_encoder(self, av_mod, width: int, height: int, fps: int):
+        # Ensure even dimensions for yuv420p
+        w = width - (width % 2)
+        h = height - (height % 2)
+        codec = av_mod.CodecContext.create("libx264", "w")
+        codec.width = w
+        codec.height = h
+        codec.pix_fmt = "yuv420p"
+        codec.time_base = Fraction(1, max(1, fps))
+        codec.gop_size = max(1, fps)
+        codec.options = {
+            "preset": "ultrafast",
+            "tune": "zerolatency",
+            "profile": "baseline",
+            "x264-params": "repeat-headers=1:annexb=1:bframes=0",
+        }
+        codec.open()
+        return codec, w, h
+
+    def _reader_loop(self, sock: socket.socket) -> None:
+        parser = FrameParser()
+        while self._running:
+            try:
+                chunk = sock.recv(4096)
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            if not chunk:
+                break
+            for pkt in parser.feed(chunk):
+                if pkt.msg_type == MsgType.CONTROL:
+                    self._apply_control(pkt.payload)
+
+    def _apply_control(self, payload: bytes) -> None:
+        try:
+            obj = json.loads(payload.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return
+        cmd = obj.get("cmd")
+        with self._state_lock:
+            if cmd == "set_stream_config":
+                self._width = max(160, int(obj.get("width", self._width)))
+                self._height = max(120, int(obj.get("height", self._height)))
+                self._fps = max(10, min(60, int(obj.get("fps", self._fps))))
+                self._bitrate_kbps = max(500, int(obj.get("bitrate_kbps", self._bitrate_kbps)))
+                self._reconfig_needed = True
+            elif cmd == "set_rotation_mode":
+                mode = str(obj.get("mode", "auto"))
+                self._rotation_mode = "manual" if mode == "manual" else "auto"
+                if "rotation" in obj:
+                    self._rotation = int(obj["rotation"]) % 360
+                self._reconfig_needed = True
+            elif cmd == "set_zoom":
+                self._zoom = float(obj.get("ratio", 1.0))
+            elif cmd == "set_torch":
+                self._torch = bool(obj.get("enabled", False))
+            elif cmd == "switch_camera":
+                self._facing = "front" if self._facing == "back" else "back"
+                if self._facing == "front":
+                    self._torch = False
+                    self._zoom = 1.0
+                self._reconfig_needed = True
+
     def _run(self) -> None:
         import av
 
@@ -104,41 +238,50 @@ class SyntheticH264Streamer:
             sock.settimeout(3.0)
             sock.connect((self._host, self._port))
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.settimeout(0.5)
 
-            hello = HelloMessage(
-                device="VCam-TestSource",
-                width=self._width,
-                height=self._height,
-                fps=self._fps,
-                codec="h264",
-                rotation=0,
-            )
-            sock.sendall(pack_frame(MsgType.HELLO, hello.to_bytes()))
+            reader = threading.Thread(target=self._reader_loop, args=(sock,), daemon=True)
+            reader.start()
 
-            codec = av.CodecContext.create("libx264", "w")
-            codec.width = self._width
-            codec.height = self._height
-            codec.pix_fmt = "yuv420p"
-            codec.time_base = Fraction(1, self._fps)
-            codec.gop_size = self._fps
-            codec.options = {
-                "preset": "ultrafast",
-                "tune": "zerolatency",
-                "profile": "baseline",
-                "x264-params": "repeat-headers=1:annexb=1:bframes=0",
-            }
-            codec.open()
+            sock.sendall(pack_frame(MsgType.HELLO, self._build_hello().to_bytes()))
 
+            with self._state_lock:
+                cur_w, cur_h, cur_fps = self._width, self._height, self._fps
+            codec, enc_w, enc_h = self._open_encoder(av, cur_w, cur_h, cur_fps)
             if codec.extradata:
                 sock.sendall(pack_frame(MsgType.VIDEO_CONFIG, bytes(codec.extradata)))
 
             frame_idx = 0
-            interval = 1.0 / max(1, self._fps)
             last_status = time.monotonic()
 
             while self._running:
+                with self._state_lock:
+                    need_reconfig = self._reconfig_needed
+                    self._reconfig_needed = False
+                    cur_w, cur_h, cur_fps = self._width, self._height, self._fps
+                    cur_rot = self._rotation
+                    cur_rot_mode = self._rotation_mode
+                    cur_zoom = self._zoom
+                    cur_facing = self._facing
+                    cur_torch = self._torch
+                    cur_br = self._bitrate_kbps
+
+                if need_reconfig:
+                    codec, enc_w, enc_h = self._open_encoder(av, cur_w, cur_h, cur_fps)
+                    sock.sendall(pack_frame(MsgType.HELLO, self._build_hello().to_bytes()))
+                    if codec.extradata:
+                        sock.sendall(pack_frame(MsgType.VIDEO_CONFIG, bytes(codec.extradata)))
+                    frame_idx = 0
+
                 t0 = time.monotonic()
-                rgb = _generate_test_frame(self._width, self._height, frame_idx)
+                rgb = _generate_test_frame(
+                    enc_w,
+                    enc_h,
+                    frame_idx,
+                    zoom=cur_zoom,
+                    facing=cur_facing,
+                    rot_mode=cur_rot_mode,
+                )
                 av_frame = av.VideoFrame.from_ndarray(rgb, format="rgb24").reformat(format="yuv420p")
                 av_frame.pts = frame_idx
 
@@ -146,16 +289,27 @@ class SyntheticH264Streamer:
                     data = bytes(pkt)
                     if not data:
                         continue
-                    flags = encode_rotation_flags(0, keyframe=bool(pkt.is_keyframe))
+                    flags = encode_rotation_flags(cur_rot, keyframe=bool(pkt.is_keyframe))
                     sock.sendall(pack_frame(MsgType.VIDEO_FRAME, data, flags=flags))
 
                 now = time.monotonic()
-                if now - last_status >= 2.0:
-                    st = StatusMessage(fps=float(self._fps), bitrate_kbps=1800, facing="back", torch=False)
+                if now - last_status >= 1.5:
+                    st = StatusMessage(
+                        fps=float(cur_fps),
+                        bitrate_kbps=cur_br,
+                        facing=cur_facing,
+                        torch=cur_torch,
+                        zoom=cur_zoom,
+                        rotation_mode=cur_rot_mode,
+                        rotation=cur_rot,
+                        width=enc_w,
+                        height=enc_h,
+                    )
                     sock.sendall(pack_frame(MsgType.STATUS, st.to_bytes()))
                     last_status = now
 
                 frame_idx += 1
+                interval = 1.0 / max(1, cur_fps)
                 elapsed = time.monotonic() - t0
                 if elapsed < interval:
                     time.sleep(interval - elapsed)

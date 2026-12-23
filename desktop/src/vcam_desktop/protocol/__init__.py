@@ -18,6 +18,7 @@ from vcam_desktop.protocol.framing import (
 )
 from vcam_desktop.protocol.messages import (
     ControlCommand,
+    DeviceCapabilities,
     HelloMessage,
     StatusMessage,
     build_connect_uri,
@@ -26,6 +27,7 @@ from vcam_desktop.protocol.messages import (
 
 __all__ = [
     "ControlCommand",
+    "DeviceCapabilities",
     "FLAG_KEYFRAME",
     "FrameParser",
     "HEADER_FMT",

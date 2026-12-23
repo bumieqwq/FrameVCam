@@ -10,7 +10,7 @@ MAGIC = b"VCAM"
 PROTOCOL_VERSION = 1
 HEADER_FMT = "!4sBBHI"
 HEADER_SIZE = struct.calcsize(HEADER_FMT)  # 12 bytes
-MAX_PAYLOAD_SIZE = 4 * 1024 * 1024  # 4 MiB safety cap
+MAX_PAYLOAD_SIZE = 8 * 1024 * 1024  # 8 MiB safety cap (accommodates 4K H.264 keyframes)
 
 FLAG_KEYFRAME = 0x0001
 ROTATION_MASK = 0x0006
