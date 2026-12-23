@@ -4,12 +4,26 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+import sys
 
 from PySide6.QtCore import QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 
-ICONS_DIR = Path(__file__).resolve().parent.parent / "assets" / "icons"
+
+def _resolve_icons_dir() -> Path:
+    base = Path(__file__).resolve().parent.parent / "assets" / "icons"
+    if base.is_dir():
+        return base
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidate = Path(meipass) / "vcam_desktop" / "assets" / "icons"
+        if candidate.is_dir():
+            return candidate
+    return base
+
+
+ICONS_DIR = _resolve_icons_dir()
 
 
 @lru_cache(maxsize=256)
