@@ -1,8 +1,6 @@
 package com.vcam.android.protocol
 
 import com.vcam.android.camera.CameraCapabilityProfile
-import java.io.DataInputStream
-import java.io.EOFException
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -34,6 +32,92 @@ object VcamProtocol {
         val payload: ByteArray,
     )
 
+    /**
+     * Stateful chunk-based streaming parser resilient to TCP fragmentation, coalescing,
+     * SocketTimeoutException mid-stream, and stray prefix bytes.
+     */
+    class StreamFrameReader {
+        private var buf = ByteArray(4096)
+        private var size = 0
+
+        fun feed(chunk: ByteArray, length: Int = chunk.size): List<Frame> {
+            if (length > 0) {
+                ensureCapacity(size + length)
+                System.arraycopy(chunk, 0, buf, size, length)
+                size += length
+            }
+
+            val frames = mutableListOf<Frame>()
+            while (size >= HEADER_SIZE) {
+                if (!matchesMagic(0)) {
+                    val idx = findMagicFrom(1)
+                    if (idx < 0) {
+                        val keep = minOf(3, size)
+                        if (keep > 0 && size > keep) {
+                            System.arraycopy(buf, size - keep, buf, 0, keep)
+                        }
+                        size = keep
+                        break
+                    }
+                    consume(idx)
+                    if (size < HEADER_SIZE) break
+                }
+
+                val bb = ByteBuffer.wrap(buf, 4, HEADER_SIZE - 4).order(ByteOrder.BIG_ENDIAN)
+                val version = bb.get()
+                val msgType = bb.get()
+                val flags = bb.short.toInt() and 0xFFFF
+                val payloadLen = bb.int
+
+                if (version != VERSION || payloadLen < 0 || payloadLen > MAX_PAYLOAD_SIZE) {
+                    consume(1)
+                    continue
+                }
+
+                val totalLen = HEADER_SIZE + payloadLen
+                if (size < totalLen) break
+
+                val payload = ByteArray(payloadLen)
+                if (payloadLen > 0) {
+                    System.arraycopy(buf, HEADER_SIZE, payload, 0, payloadLen)
+                }
+                consume(totalLen)
+                frames.add(Frame(msgType, flags, payload))
+            }
+            return frames
+        }
+
+        private fun matchesMagic(offset: Int): Boolean {
+            return buf[offset] == MAGIC[0] &&
+                buf[offset + 1] == MAGIC[1] &&
+                buf[offset + 2] == MAGIC[2] &&
+                buf[offset + 3] == MAGIC[3]
+        }
+
+        private fun findMagicFrom(start: Int): Int {
+            val limit = size - 4
+            for (i in start..limit) {
+                if (matchesMagic(i)) return i
+            }
+            return -1
+        }
+
+        private fun consume(n: Int) {
+            val rem = size - n
+            if (rem > 0) {
+                System.arraycopy(buf, n, buf, 0, rem)
+            }
+            size = rem.coerceAtLeast(0)
+        }
+
+        private fun ensureCapacity(needed: Int) {
+            if (needed <= buf.size) return
+            var newCap = buf.size * 2
+            while (newCap < needed) newCap *= 2
+            buf = buf.copyOf(newCap)
+        }
+    }
+
     fun encodeRotationFlags(rotationDeg: Int, keyframe: Boolean = false): Int {
         val steps = ((rotationDeg / 90) % 4 + 4) % 4
         var flags = (steps shl ROTATION_SHIFT) and ROTATION_MASK
@@ -61,53 +145,15 @@ object VcamProtocol {
         return buf.array()
     }
 
-    /**
-     * Reads the next valid VCAM frame, resynchronizing automatically on stray bytes.
-     * Lets SocketTimeoutException propagate so caller can retry without tearing down the connection.
-     */
+    /** Convenience helper for unit tests & one-shot reads. */
     fun readFrame(input: InputStream): Frame? {
-        val dis = DataInputStream(input)
-        val rest = ByteArray(HEADER_SIZE - MAGIC.size)
-
+        val reader = StreamFrameReader()
+        val tmp = ByteArray(1024)
         while (true) {
-            // Scan until 4-byte MAGIC matches
-            var matched = 0
-            while (matched < MAGIC.size) {
-                val b = input.read()
-                if (b == -1) return null
-                val bv = b.toByte()
-                if (bv == MAGIC[matched]) {
-                    matched++
-                } else {
-                    matched = if (bv == MAGIC[0]) 1 else 0
-                }
-            }
-
-            try {
-                dis.readFully(rest)
-            } catch (_: EOFException) {
-                return null
-            }
-
-            val bb = ByteBuffer.wrap(rest).order(ByteOrder.BIG_ENDIAN)
-            val version = bb.get()
-            val msgType = bb.get()
-            val flags = bb.short.toInt() and 0xFFFF
-            val payloadLen = bb.int
-            if (version != VERSION || payloadLen < 0 || payloadLen > MAX_PAYLOAD_SIZE) {
-                // Corrupt header after magic: keep scanning
-                continue
-            }
-
-            val payload = ByteArray(payloadLen)
-            if (payloadLen > 0) {
-                try {
-                    dis.readFully(payload)
-                } catch (_: EOFException) {
-                    return null
-                }
-            }
-            return Frame(msgType, flags, payload)
+            val n = input.read(tmp)
+            if (n == -1) return null
+            val list = reader.feed(tmp, n)
+            if (list.isNotEmpty()) return list.first()
         }
     }
 
@@ -191,9 +237,6 @@ object VcamProtocol {
         return json.toByteArray(StandardCharsets.UTF_8)
     }
 
-    /**
-     * Parses QR URI (`vcam://connect?host=192.168.1.10&port=9000`) or plain `host:port`.
-     */
     fun parseConnectUri(raw: String): Pair<String, Int>? {
         val text = raw.trim()
         if (text.isEmpty()) return null

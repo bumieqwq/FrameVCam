@@ -1,5 +1,6 @@
 package com.vcam.android.camera
 
+import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
 import android.media.MediaCodec
 import android.media.MediaCodecList
@@ -7,7 +8,9 @@ import android.media.MediaFormat
 import android.os.Build
 import android.util.Range
 import android.util.Size
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.atan
 
 data class VideoResolution(
     val width: Int,
@@ -24,6 +27,8 @@ data class CameraCapabilityProfile(
     val zoomPresets: List<Float>,
     val hasFlash: Boolean,
     val fpsRanges: List<Range<Int>>,
+    val fovHorizontalDeg: Float = 65f,
+    val fovVerticalDeg: Float = 40f,
 )
 
 /**
@@ -31,8 +36,9 @@ data class CameraCapabilityProfile(
  */
 object CameraCapabilities {
 
+    // All standard 16:9 tiers use 16-byte aligned dimensions for strict Snapdragon/MediaTek compatibility
     private val STANDARD_16_9_TIERS = listOf(
-        VideoResolution(854, 480, "480p"),
+        VideoResolution(848, 480, "480p"),
         VideoResolution(1280, 720, "720p"),
         VideoResolution(1920, 1080, "1080p"),
         VideoResolution(2560, 1440, "2K"),
@@ -66,6 +72,7 @@ object CameraCapabilities {
             }
         }
         val zoomPresets = buildZoomPresets(zoomMin, zoomMax)
+        val (fovH, fovV) = computeSensorFovDegrees(chars)
 
         return CameraCapabilityProfile(
             resolutions = resolutions,
@@ -76,6 +83,8 @@ object CameraCapabilities {
             zoomPresets = zoomPresets,
             hasFlash = hasFlash,
             fpsRanges = aeRanges,
+            fovHorizontalDeg = fovH,
+            fovVerticalDeg = fovV,
         )
     }
 
@@ -95,7 +104,7 @@ object CameraCapabilities {
             val nearMatch = cameraSizes.firstOrNull { s ->
                 abs(s.width - tier.width) <= 32 &&
                     abs(s.height - tier.height) <= 16 &&
-                    s.width % 2 == 0 && s.height % 2 == 0
+                    s.width % 16 == 0 && s.height % 16 == 0
             }
             val fitsCameraBounds = tier.width <= maxCameraW && tier.height <= maxCameraH && tier.width <= 1920
 
@@ -122,17 +131,13 @@ object CameraCapabilities {
 
     fun chooseBestFpsRange(targetFps: Int, available: List<Range<Int>>): Range<Int> {
         if (available.isEmpty()) return Range(targetFps, targetFps)
-        // Prefer exact fixed [target, target]
         available.firstOrNull { it.lower == targetFps && it.upper == targetFps }?.let { return it }
-        // Next prefer variable range ending at targetFps with highest floor
         available.filter { it.upper == targetFps && it.lower <= targetFps }
             .maxByOrNull { it.lower }
             ?.let { return it }
-        // Fallback to any range covering targetFps
         available.filter { it.lower <= targetFps && it.upper >= targetFps }
             .minByOrNull { it.upper - it.lower }
             ?.let { return it }
-        // Last resort: highest upper <= targetFps
         return available.filter { it.upper <= targetFps }.maxByOrNull { it.upper }
             ?: available.first()
     }
@@ -167,20 +172,52 @@ object CameraCapabilities {
         targetW: Int,
         targetH: Int,
     ): Size {
-        if (previewSizes.isEmpty()) return Size(targetW, targetH)
+        if (previewSizes.isEmpty()) return Size(targetW.coerceAtMost(1920), targetH.coerceAtMost(1080))
         val targetRatio = targetW.toFloat() / targetH.toFloat()
-        // Cap preview buffer to <= 1920x1080 to keep phone UI buttery smooth even while encoding 4K
         val cappedW = targetW.coerceAtMost(1920)
         val cappedH = targetH.coerceAtMost(1080)
 
         val sameAspect = previewSizes.filter { s ->
-            abs((s.width.toFloat() / s.height.toFloat()) - targetRatio) < 0.03f
+            s.width > s.height && abs((s.width.toFloat() / s.height.toFloat()) - targetRatio) < 0.03f
         }
-        val pool = if (sameAspect.isNotEmpty()) sameAspect else previewSizes
-        return pool.filter { it.width <= cappedW && it.height <= cappedH }
+        val pool = if (sameAspect.isNotEmpty()) sameAspect else previewSizes.filter { it.width >= it.height }
+        val activePool = if (pool.isNotEmpty()) pool else previewSizes
+        return activePool.filter { it.width <= cappedW && it.height <= cappedH }
             .maxByOrNull { it.width * it.height }
-            ?: pool.minByOrNull { abs(it.width - cappedW) + abs(it.height - cappedH) }
+            ?: activePool.minByOrNull { abs(it.width - cappedW) + abs(it.height - cappedH) }
             ?: Size(cappedW, cappedH)
+    }
+
+    /**
+     * Picks a genuine landscape small preview size (e.g., 640x360 or 640x480) supported by a physical camera.
+     */
+    fun chooseBestMinimapSize(chars: CameraCharacteristics): Size {
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val sizes = map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
+        if (sizes.isEmpty()) return Size(640, 360)
+        val landscape16x9 = sizes.filter { s ->
+            s.width > s.height && s.width in 320..960 &&
+                abs((s.width.toFloat() / s.height.toFloat()) - (16f / 9f)) < 0.05f
+        }
+        if (landscape16x9.isNotEmpty()) {
+            return landscape16x9.minByOrNull { abs(it.width - 640) }!!
+        }
+        val landscapeSmall = sizes.filter { it.width > it.height && it.width in 320..960 }
+        return landscapeSmall.minByOrNull { abs(it.width - 640) } ?: Size(640, 480)
+    }
+
+    private fun computeSensorFovDegrees(chars: CameraCharacteristics): Pair<Float, Float> {
+        return try {
+            val size = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+            val focals = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+            val f = focals?.firstOrNull() ?: return 65f to 40f
+            if (size == null || f <= 0.1f) return 65f to 40f
+            val hFov = (2.0 * atan((size.width / (2.0 * f))) * 180.0 / PI).toFloat().coerceIn(30f, 125f)
+            val vFov = (2.0 * atan((size.height / (2.0 * f))) * 180.0 / PI).toFloat().coerceIn(20f, 100f)
+            hFov to vFov
+        } catch (_: Exception) {
+            65f to 40f
+        }
     }
 
     private fun queryMaxAvcEncoderSize(): Pair<Int, Int> {

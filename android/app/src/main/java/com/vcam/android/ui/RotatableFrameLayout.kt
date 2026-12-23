@@ -1,13 +1,15 @@
 package com.vcam.android.ui
 
 import android.content.Context
+import android.graphics.Rect
 import android.util.AttributeSet
+import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
 
 /**
- * Container that swaps width/height MeasureSpecs when rotated 90/270 deg so overlays
- * (like the settings drawer) lay out in true widescreen landscape without Activity recreation.
+ * Container that swaps width/height MeasureSpecs with MeasureSpec.EXACTLY when rotated 90/270 deg
+ * so ScrollView-based panels render cleanly in widescreen landscape without collapsing or clipping.
  */
 class RotatableFrameLayout @JvmOverloads constructor(
     context: Context,
@@ -16,12 +18,26 @@ class RotatableFrameLayout @JvmOverloads constructor(
 ) : FrameLayout(context, attrs, defStyleAttr) {
 
     private var angleDeg: Int = 0
+    var onOutsideTap: (() -> Unit)? = null
 
     fun setRotationAngle(deg: Int) {
         val norm = ((deg % 360) + 360) % 360
         if (norm == angleDeg) return
         angleDeg = norm
         requestLayout()
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (event.actionMasked == MotionEvent.ACTION_UP && childCount > 0) {
+            val child = getChildAt(0)
+            val hit = Rect()
+            child.getHitRect(hit)
+            if (!hit.contains(event.x.toInt(), event.y.toInt())) {
+                onOutsideTap?.invoke()
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -34,13 +50,17 @@ class RotatableFrameLayout @JvmOverloads constructor(
         val availH = MeasureSpec.getSize(heightMeasureSpec)
 
         if (angleDeg == 90 || angleDeg == 270) {
-            // Child gets swapped constraints: landscape width up to parent's height, height up to parent's width
-            val childWSpec = MeasureSpec.makeMeasureSpec((availH * 0.92f).toInt().coerceAtLeast(100), MeasureSpec.AT_MOST)
-            val childHSpec = MeasureSpec.makeMeasureSpec((availW * 0.92f).toInt().coerceAtLeast(100), MeasureSpec.AT_MOST)
+            // CRITICAL: Use EXACTLY for landscape width so ScrollView & HorizontalScrollView never collapse!
+            val targetW = (availH * 0.88f).toInt().coerceAtLeast(240)
+            val maxH = (availW * 0.86f).toInt().coerceAtLeast(200)
+            val childWSpec = MeasureSpec.makeMeasureSpec(targetW, MeasureSpec.EXACTLY)
+            val childHSpec = MeasureSpec.makeMeasureSpec(maxH, MeasureSpec.AT_MOST)
             child.measure(childWSpec, childHSpec)
         } else {
-            val childWSpec = MeasureSpec.makeMeasureSpec((availW * 0.96f).toInt().coerceAtLeast(100), MeasureSpec.EXACTLY)
-            val childHSpec = MeasureSpec.makeMeasureSpec((availH * 0.94f).toInt().coerceAtLeast(100), MeasureSpec.AT_MOST)
+            val targetW = (availW * 0.95f).toInt().coerceAtLeast(240)
+            val maxH = (availH * 0.90f).toInt().coerceAtLeast(200)
+            val childWSpec = MeasureSpec.makeMeasureSpec(targetW, MeasureSpec.EXACTLY)
+            val childHSpec = MeasureSpec.makeMeasureSpec(maxH, MeasureSpec.AT_MOST)
             child.measure(childWSpec, childHSpec)
         }
         setMeasuredDimension(availW, availH)

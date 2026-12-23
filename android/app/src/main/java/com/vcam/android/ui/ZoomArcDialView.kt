@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.util.AttributeSet
+import android.util.TypedValue
 import android.view.MotionEvent
 import android.view.View
 import kotlin.math.PI
@@ -40,7 +41,8 @@ class ZoomArcDialView @JvmOverloads constructor(
     var onZoomChanged: ((zoomRatio: Float, isFinal: Boolean) -> Unit)? = null
 
     private val dp = resources.displayMetrics.density
-    private val sp = resources.displayMetrics.scaledDensity
+    private val tickLabelPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 11.5f, resources.displayMetrics)
+    private val readoutTextPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 18f, resources.displayMetrics)
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(185, 8, 12, 22)
@@ -68,13 +70,13 @@ class ZoomArcDialView @JvmOverloads constructor(
     }
     private val tickLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(230, 241, 245, 249)
-        textSize = 11.5f * sp
+        textSize = tickLabelPx
         textAlign = Paint.Align.CENTER
         isFakeBoldText = true
     }
     private val readoutPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        textSize = 18f * sp
+        textSize = readoutTextPx
         textAlign = Paint.Align.CENTER
         isFakeBoldText = true
     }

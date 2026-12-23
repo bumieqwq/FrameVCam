@@ -1,8 +1,13 @@
 package com.vcam.android
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
+import android.graphics.SurfaceTexture
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -11,9 +16,8 @@ import android.util.TypedValue
 import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
-import android.view.PixelCopy
 import android.view.ScaleGestureDetector
-import android.view.SurfaceHolder
+import android.view.TextureView
 import android.view.View
 import android.view.WindowManager
 import android.widget.LinearLayout
@@ -22,6 +26,8 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import com.vcam.android.camera.Camera2StreamEngine
@@ -45,6 +51,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var cameraEngine: Camera2StreamEngine
     private lateinit var streamClient: StreamClient
     private lateinit var orientationTracker: DeviceOrientationTracker
+    private lateinit var sensorManager: SensorManager
+
+    private var gyroSensor: Sensor? = null
+    private var gyroActive = false
+    private var lastGyroTs = 0L
+    private var gyroPanDegX = 0f
+    private var gyroPanDegY = 0f
 
     private var encoder: H264Encoder? = null
     private var currentProfile: CameraCapabilityProfile? = null
@@ -55,6 +68,7 @@ class MainActivity : AppCompatActivity() {
     private var isStreaming = false
     private var drawerExpanded = true
     private var zoomDialOpen = false
+    private var minimapIsLive = false
 
     private var selectedWidth = 1920
     private var selectedHeight = 1080
@@ -74,6 +88,36 @@ class MainActivity : AppCompatActivity() {
 
     private val zoomChipViews = mutableListOf<TextView>()
 
+    private val gyroListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+            if (!gyroActive || minimapIsLive || binding.zoomMinimap.visibility != View.VISIBLE) return
+            val ts = event.timestamp
+            if (lastGyroTs == 0L) {
+                lastGyroTs = ts
+                return
+            }
+            val dt = (ts - lastGyroTs) * 1e-9f
+            lastGyroTs = ts
+            if (dt <= 0f || dt > 0.25f) return
+
+            val wx = event.values[0] // pitch rate around +X (right)
+            val wy = event.values[1] // yaw rate around +Y (up)
+            gyroPanDegX -= Math.toDegrees((wy * dt).toDouble()).toFloat()
+            gyroPanDegY -= Math.toDegrees((wx * dt).toDouble()).toFloat()
+
+            // Portrait viewfinder horizontal FOV is sensor's vertical FOV, and vice versa
+            val profile = currentProfile
+            val portraitFovW = (profile?.fovVerticalDeg ?: 40f).coerceAtLeast(20f)
+            val portraitFovH = (profile?.fovHorizontalDeg ?: 65f).coerceAtLeast(30f)
+            binding.zoomMinimap.setGyroPanOffset(
+                gyroPanDegX / portraitFovW,
+                gyroPanDegY / portraitFovH,
+            )
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
+
     private val telemetryRunnable = object : Runnable {
         override fun run() {
             if (isStreaming) {
@@ -89,7 +133,7 @@ class MainActivity : AppCompatActivity() {
         ActivityResultContracts.RequestPermission(),
     ) { granted ->
         if (granted) {
-            attachSurfaceIfReady()
+            attachTextureIfReady()
         } else {
             Toast.makeText(this, R.string.perm_camera_required, Toast.LENGTH_LONG).show()
         }
@@ -119,6 +163,9 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         prefs = PrefsRepository(this)
+        sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        gyroSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+
         selectedWidth = prefs.streamWidth
         selectedHeight = prefs.streamHeight
         selectedFps = prefs.streamFps
@@ -135,8 +182,17 @@ class MainActivity : AppCompatActivity() {
             onCapabilitiesReady = { profile, _ ->
                 runOnUiThread { onCameraCapabilitiesReady(profile) }
             },
-            onMinimapModeChanged = { liveAvailable ->
-                runOnUiThread { binding.zoomMinimap.setLiveMode(liveAvailable) }
+            onPreviewSizeChanged = { chosenSize ->
+                runOnUiThread {
+                    binding.previewSurface.setBufferSize(chosenSize.width, chosenSize.height)
+                }
+            },
+            onMinimapModeChanged = { liveAvailable, bufSize ->
+                runOnUiThread {
+                    minimapIsLive = liveAvailable
+                    binding.zoomMinimap.setLiveMode(liveAvailable, bufSize)
+                    updateGyroTrackingState()
+                }
             },
             onCameraError = { err ->
                 runOnUiThread { Toast.makeText(this, err, Toast.LENGTH_SHORT).show() }
@@ -157,22 +213,26 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread { applyCurrentUiRotation() }
         }
 
+        setupWindowInsets()
         setupListeners()
         setupMinimap()
-        setupSurface()
+        setupTextureView()
         updateRotationModeUi()
         updateSpecPillText()
+        setDrawerExpanded(true)
         ensureCameraPermission()
     }
 
     override fun onResume() {
         super.onResume()
         orientationTracker.enable()
+        updateGyroTrackingState()
     }
 
     override fun onPause() {
         super.onPause()
         orientationTracker.disable()
+        stopGyroTracking()
     }
 
     // ------------------------------------------------------------------ Capabilities & Pill Builders
@@ -185,7 +245,6 @@ class MainActivity : AppCompatActivity() {
             ?: profile.resolutions.firstOrNull { it.width == 1280 && it.height == 720 }
             ?: profile.resolutions.first()
 
-        val resChanged = (matchedRes.width != selectedWidth || matchedRes.height != selectedHeight)
         selectedWidth = matchedRes.width
         selectedHeight = matchedRes.height
 
@@ -196,7 +255,6 @@ class MainActivity : AppCompatActivity() {
             selectedBitrateKbps = CameraCapabilities.recommendedBitrateKbps(selectedWidth, selectedHeight, selectedFps)
         }
 
-        cameraEngine.updateStreamGeometry(selectedWidth, selectedHeight, selectedFps)
         binding.previewSurface.setAspectRatio(selectedHeight, selectedWidth)
         binding.zoomArcDial.configure(profile.zoomMin, profile.zoomMax, cameraEngine.currentZoom)
 
@@ -206,13 +264,9 @@ class MainActivity : AppCompatActivity() {
         updateTorchUi()
         updateSpecPillText()
 
+        // If streaming was active across a camera switch, cleanly rebuild encoder for the new lens
         if (isStreaming) {
-            if (resChanged) {
-                hotReconfigureStream(selectedWidth, selectedHeight, selectedFps, selectedBitrateKbps)
-            } else {
-                streamClient.sendHello(buildHelloPayload())
-                pushStatusToPc(0.0)
-            }
+            hotReconfigureStream(selectedWidth, selectedHeight, selectedFps, selectedBitrateKbps)
         }
     }
 
@@ -266,7 +320,6 @@ class MainActivity : AppCompatActivity() {
             },
         )
         if (rotationMode == "manual") {
-            // Optional UI-follow toggle in manual mode
             binding.llRotationPills.addView(
                 makePillButton(
                     getString(if (manualUiRotate) R.string.rot_manual_ui_follow else R.string.rot_manual_ui_lock),
@@ -338,7 +391,6 @@ class MainActivity : AppCompatActivity() {
                 }
                 setOnClickListener {
                     if (isSelectedZoom(preset)) {
-                        // Tapping the active chip toggles the continuous arc zoom dial
                         setZoomDialOpen(!zoomDialOpen)
                     } else {
                         applyZoomFromUser(preset, isFinal = true)
@@ -364,7 +416,6 @@ class MainActivity : AppCompatActivity() {
         for (tv in zoomChipViews) {
             val preset = tv.tag as Float
             val selected = isSelectedZoom(preset)
-            // Show real continuous zoom value on active chip (e.g., 4.8x or 12.8x)
             tv.text = if (selected) {
                 ZoomArcDialView.formatZoomText(cur)
             } else {
@@ -395,7 +446,6 @@ class MainActivity : AppCompatActivity() {
 
     private fun applyZoomFromUser(ratio: Float, isFinal: Boolean) {
         val prevZoom = cameraEngine.currentZoom
-        // Capture a fresh wide-angle reference snapshot right before crossing into high zoom
         if (prevZoom <= 1.6f && ratio > 1.6f) {
             captureWideReferenceSnapshot()
         }
@@ -406,20 +456,20 @@ class MainActivity : AppCompatActivity() {
         updateMinimapVisibility(cameraEngine.currentZoom)
 
         val now = System.currentTimeMillis()
-        if (isStreaming && (isFinal || now - lastZoomSyncMs >= 90L)) {
+        if (isStreaming && (isFinal || now - lastZoomSyncMs >= 80L)) {
             lastZoomSyncMs = now
             pushStatusToPc(0.0)
         }
     }
 
     private fun setupMinimap() {
-        binding.zoomMinimap.onLiveSurfaceAvailable = { surface ->
+        binding.zoomMinimap.onLiveTextureAvailable = { st ->
             if (binding.zoomMinimap.visibility == View.VISIBLE) {
-                cameraEngine.setMinimapSurface(surface)
+                cameraEngine.setMinimapTexture(st)
             }
         }
-        binding.zoomMinimap.onLiveSurfaceDestroyed = {
-            cameraEngine.setMinimapSurface(null)
+        binding.zoomMinimap.onLiveTextureDestroyed = {
+            cameraEngine.setMinimapTexture(null)
         }
         binding.zoomMinimap.onPositionChanged = { xf, yf ->
             prefs.minimapXFrac = xf
@@ -430,6 +480,8 @@ class MainActivity : AppCompatActivity() {
                 prePeekZoom = cameraEngine.currentZoom
                 cameraEngine.setZoomRatio(1.0f)
             } else {
+                // Grab a fresh wide reference snapshot right before snapping back to high zoom!
+                captureWideReferenceSnapshot()
                 cameraEngine.setZoomRatio(prePeekZoom)
                 binding.zoomMinimap.setZoom(cameraEngine.currentZoom)
             }
@@ -457,41 +509,70 @@ class MainActivity : AppCompatActivity() {
             if (binding.zoomMinimap.visibility != View.VISIBLE) {
                 binding.zoomMinimap.visibility = View.VISIBLE
                 binding.zoomMinimap.post { restoreMinimapPositionIfSaved() }
-                binding.zoomMinimap.getLiveSurface()?.let { cameraEngine.setMinimapSurface(it) }
+                binding.zoomMinimap.getLiveSurfaceTexture()?.let { cameraEngine.setMinimapTexture(it) }
+                updateGyroTrackingState()
             }
             binding.zoomMinimap.setZoom(zoom)
         } else if (shouldHide && binding.zoomMinimap.visibility == View.VISIBLE) {
             binding.zoomMinimap.visibility = View.GONE
-            cameraEngine.setMinimapSurface(null)
+            cameraEngine.setMinimapTexture(null)
+            stopGyroTracking()
         }
 
-        // Refresh wide reference snapshot quietly while at ~1x
-        if (zoom <= 1.5f && System.currentTimeMillis() - lastWideSnapshotMs > 2500L) {
+        if (zoom <= 1.5f && System.currentTimeMillis() - lastWideSnapshotMs > 2000L) {
             captureWideReferenceSnapshot()
         }
     }
 
     private fun captureWideReferenceSnapshot() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
-        val surface = binding.previewSurface.holder.surface ?: return
-        if (!surface.isValid || binding.previewSurface.width <= 0 || binding.previewSurface.height <= 0) return
-
+        if (!binding.previewSurface.isAvailable) return
         lastWideSnapshotMs = System.currentTimeMillis()
         try {
-            val bmp = Bitmap.createBitmap(180, 320, Bitmap.Config.ARGB_8888)
-            PixelCopy.request(
-                binding.previewSurface,
-                bmp,
-                { code ->
-                    if (code == PixelCopy.SUCCESS) {
-                        binding.zoomMinimap.setReferenceBitmap(bmp)
-                    } else {
-                        bmp.recycle()
-                    }
-                },
-                mainHandler,
-            )
+            val bmp = binding.previewSurface.getBitmap(180, 320) ?: return
+            gyroPanDegX = 0f
+            gyroPanDegY = 0f
+            lastGyroTs = 0L
+            binding.zoomMinimap.setReferenceBitmap(bmp)
         } catch (_: Exception) {
+        }
+    }
+
+    private fun updateGyroTrackingState() {
+        val needGyro = !minimapIsLive && binding.zoomMinimap.visibility == View.VISIBLE && gyroSensor != null
+        if (needGyro && !gyroActive) {
+            lastGyroTs = 0L
+            sensorManager.registerListener(gyroListener, gyroSensor, SensorManager.SENSOR_DELAY_GAME)
+            gyroActive = true
+        } else if (!needGyro && gyroActive) {
+            stopGyroTracking()
+        }
+    }
+
+    private fun stopGyroTracking() {
+        if (gyroActive) {
+            sensorManager.unregisterListener(gyroListener)
+            gyroActive = false
+            lastGyroTs = 0L
+        }
+    }
+
+    private fun setupWindowInsets() {
+        val dp = resources.displayMetrics.density
+        ViewCompat.setOnApplyWindowInsetsListener(binding.root) { _, insets ->
+            val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
+            binding.topBar.setPadding(
+                (14 * dp).toInt(),
+                bars.top + (10 * dp).toInt(),
+                (14 * dp).toInt(),
+                (10 * dp).toInt(),
+            )
+            binding.bottomBar.setPadding(
+                (32 * dp).toInt(),
+                (14 * dp).toInt(),
+                (32 * dp).toInt(),
+                bars.bottom + (16 * dp).toInt(),
+            )
+            insets
         }
     }
 
@@ -509,11 +590,14 @@ class MainActivity : AppCompatActivity() {
             setDrawerExpanded(!drawerExpanded)
         }
 
+        binding.drawerRotator.onOutsideTap = {
+            if (drawerExpanded) setDrawerExpanded(false)
+        }
+
         binding.zoomArcDial.onZoomChanged = { ratio, isFinal ->
             applyZoomFromUser(ratio, isFinal)
         }
 
-        // Horizontal drag directly on zoomCapsule also opens arc dial seamlessly
         var capsuleDownX = 0f
         binding.zoomCapsule.setOnTouchListener { _, ev ->
             when (ev.actionMasked) {
@@ -546,6 +630,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnSwitchCam.setOnClickListener {
+            if (isStreaming) {
+                encoder?.stop()
+                encoder = null
+            }
             cameraEngine.switchCamera()
             prefs.useBackCamera = cameraEngine.useBackCamera
             setZoomDialOpen(false)
@@ -588,7 +676,6 @@ class MainActivity : AppCompatActivity() {
             true
         }
 
-        // Pinch-to-zoom + Tap-to-focus on viewfinder
         val scaleDetector = ScaleGestureDetector(
             this,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -637,7 +724,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun setupSurface() {
+    private fun setupTextureView() {
         binding.previewSurface.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
             val lp = binding.viewfinderOverlay.layoutParams
             if (lp.width != v.width || lp.height != v.height) {
@@ -645,22 +732,28 @@ class MainActivity : AppCompatActivity() {
                 lp.height = v.height
                 binding.viewfinderOverlay.layoutParams = lp
             }
+            binding.previewSurface.applyBufferTransform()
         }
 
-        binding.previewSurface.holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(holder: SurfaceHolder) {
+        binding.previewSurface.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
                 if (hasCameraPermission()) {
-                    cameraEngine.attachPreview(holder)
+                    cameraEngine.attachPreview(st)
                 }
             }
 
-            override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+                binding.previewSurface.applyBufferTransform()
+            }
 
-            override fun surfaceDestroyed(holder: SurfaceHolder) {
+            override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
                 stopStreaming("界面已切换")
                 cameraEngine.detachPreview()
+                return true
             }
-        })
+
+            override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+        }
     }
 
     // ------------------------------------------------------------------ Full UI Orientation Handling
@@ -676,10 +769,8 @@ class MainActivity : AppCompatActivity() {
         }
         currentUiIconAngle = targetUiAngle
 
-        // 1. Rotate the entire settings drawer container cleanly (swaps W/H at 90/270!)
         binding.drawerRotator.setRotationAngle(targetUiAngle.toInt())
 
-        // 2. Smoothly rotate all icons, play/stop button, zoom labels, dial labels & status icon
         val rotatableViews = buildList<View> {
             add(binding.btnTorch)
             add(binding.btnRotMode)
@@ -746,7 +837,7 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    // ------------------------------------------------------------------ Streaming & Live Hot-Reconfig
+    // ------------------------------------------------------------------ Streaming & Atomic Hot-Reconfig
     private fun applyStreamSpecSelection(width: Int, height: Int, fps: Int, bitrateKbps: Int) {
         selectedWidth = width
         selectedHeight = height
@@ -758,32 +849,34 @@ class MainActivity : AppCompatActivity() {
         prefs.streamFps = fps
         prefs.streamBitrateKbps = bitrateKbps
 
-        cameraEngine.updateStreamGeometry(width, height, fps)
         binding.previewSurface.setAspectRatio(height, width)
         currentProfile?.let { rebuildSettingsPills(it) }
         updateSpecPillText()
 
         if (isStreaming) {
             hotReconfigureStream(width, height, fps, bitrateKbps)
+        } else {
+            cameraEngine.reconfigureStreaming(width, height, fps, null)
         }
     }
 
     private fun hotReconfigureStream(width: Int, height: Int, fps: Int, bitrateKbps: Int) {
+        val oldEncoder = encoder
         try {
-            cameraEngine.setEncoderSurface(null)
-            encoder?.stop()
-            encoder = null
+            val newEnc = createEncoder(width, height, fps, bitrateKbps)
+            val newSurface = newEnc.start()
+            encoder = newEnc
 
-            val enc = createEncoder(width, height, fps, bitrateKbps)
-            encoder = enc
-            val encSurface = enc.start()
-            cameraEngine.updateStreamGeometry(width, height, fps)
-            cameraEngine.setEncoderSurface(encSurface)
+            // Single atomic Camera2 session rebuild on bgHandler; stop old encoder cleanly after swap
+            cameraEngine.reconfigureStreaming(width, height, fps, newSurface) {
+                oldEncoder?.stop()
+            }
 
             streamClient.sendHello(buildHelloPayload())
             pushStatusToPc(0.0)
         } catch (e: Exception) {
             Toast.makeText(this, "切换规格失败: ${e.message}", Toast.LENGTH_LONG).show()
+            oldEncoder?.stop()
             stopStreaming("编码器重配失败")
         }
     }
@@ -858,7 +951,6 @@ class MainActivity : AppCompatActivity() {
         binding.etHost.isEnabled = false
         binding.etPort.isEnabled = false
 
-        cameraEngine.updateStreamGeometry(selectedWidth, selectedHeight, selectedFps)
         encoder = createEncoder(selectedWidth, selectedHeight, selectedFps, selectedBitrateKbps)
         streamClient.connect(host, port, buildHelloPayload())
     }
@@ -867,7 +959,7 @@ class MainActivity : AppCompatActivity() {
         val enc = encoder ?: return
         try {
             val encSurface = enc.start()
-            cameraEngine.setEncoderSurface(encSurface)
+            cameraEngine.reconfigureStreaming(selectedWidth, selectedHeight, selectedFps, encSurface)
             isStreaming = true
             sentFrameCounter.set(0)
             setStatusUi(getString(R.string.status_streaming), R.drawable.ic_ms_wifi, R.color.vcam_success)
@@ -888,9 +980,11 @@ class MainActivity : AppCompatActivity() {
     private fun stopStreaming(reason: String? = null) {
         isStreaming = false
         mainHandler.removeCallbacks(telemetryRunnable)
-        cameraEngine.setEncoderSurface(null)
-        encoder?.stop()
+        val oldEnc = encoder
         encoder = null
+        cameraEngine.reconfigureStreaming(selectedWidth, selectedHeight, selectedFps, null) {
+            oldEnc?.stop()
+        }
         streamClient.disconnect()
 
         setStreamButtonState(StreamBtnState.IDLE)
@@ -904,6 +998,10 @@ class MainActivity : AppCompatActivity() {
     private fun handlePcControlCommand(cmd: String, json: JSONObject) {
         when (cmd) {
             "switch_camera" -> {
+                if (isStreaming) {
+                    encoder?.stop()
+                    encoder = null
+                }
                 cameraEngine.switchCamera()
                 prefs.useBackCamera = cameraEngine.useBackCamera
                 setZoomDialOpen(false)
@@ -966,6 +1064,7 @@ class MainActivity : AppCompatActivity() {
     private fun setDrawerExpanded(expanded: Boolean) {
         drawerExpanded = expanded
         binding.drawerRotator.visibility = if (expanded) View.VISIBLE else View.GONE
+        binding.statusPill.visibility = if (expanded) View.GONE else View.VISIBLE
         binding.ivDrawerArrow.setImageResource(
             if (expanded) R.drawable.ic_ms_keyboard_arrow_up else R.drawable.ic_ms_keyboard_arrow_down,
         )
@@ -1027,20 +1126,21 @@ class MainActivity : AppCompatActivity() {
         if (!hasCameraPermission()) {
             cameraPermLauncher.launch(Manifest.permission.CAMERA)
         } else {
-            attachSurfaceIfReady()
+            attachTextureIfReady()
         }
     }
 
-    private fun attachSurfaceIfReady() {
-        val holder = binding.previewSurface.holder
-        if (holder.surface != null && holder.surface.isValid) {
-            cameraEngine.attachPreview(holder)
+    private fun attachTextureIfReady() {
+        val st = binding.previewSurface.surfaceTexture
+        if (binding.previewSurface.isAvailable && st != null) {
+            cameraEngine.attachPreview(st)
         }
     }
 
     override fun onDestroy() {
         super.onDestroy()
         orientationTracker.disable()
+        stopGyroTracking()
         stopStreaming()
         cameraEngine.stopAll()
     }

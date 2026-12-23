@@ -4,14 +4,16 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.os.Handler
 import android.os.Looper
 import android.util.AttributeSet
+import android.util.Size
+import android.util.TypedValue
 import android.view.MotionEvent
-import android.view.Surface
 import android.view.TextureView
 import android.view.View
 import android.widget.FrameLayout
@@ -20,10 +22,9 @@ import kotlin.math.hypot
 
 /**
  * Draggable high-zoom overview minimap ("小全览框"):
- * - Supports either a live wide-angle TextureView (logical multi-camera) or a PixelCopy wide reference bitmap.
- * - Draws a crisp dynamic white center rectangle proportional to 1 / currentZoom.
- * - Can be dragged freely anywhere inside its parent viewfinderHost (clamped to bounds, persisted via callback).
- * - In reference-snapshot mode, press-and-hold peeks live 1x wide view to aim and releases right back to high zoom.
+ * - Priority mode: live wide-angle physical camera TextureView (landscape buffer + Matrix transform).
+ * - Fallback mode (when OEM HAL blocks 3rd-party multi-cam): wide reference bitmap + REAL-TIME
+ *   gyroscope-driven moving reticle box + press-and-hold 1x live peek to re-aim & refresh snapshot.
  */
 class ZoomMinimapView @JvmOverloads constructor(
     context: Context,
@@ -32,21 +33,28 @@ class ZoomMinimapView @JvmOverloads constructor(
 ) : FrameLayout(context, attrs, defStyleAttr) {
 
     private val dp = resources.displayMetrics.density
-    private val sp = resources.displayMetrics.scaledDensity
+    private val labelTextPx = TypedValue.applyDimension(
+        TypedValue.COMPLEX_UNIT_SP,
+        9.5f,
+        resources.displayMetrics,
+    )
 
     private val liveTextureView = TextureView(context).apply {
         layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         visibility = View.GONE
     }
 
-    private var liveSurface: Surface? = null
+    private var liveSurfaceTexture: SurfaceTexture? = null
     private var refBitmap: Bitmap? = null
     private var isLiveMode: Boolean = false
     private var currentZoom: Float = 5.0f
+    private var panNormX: Float = 0f
+    private var panNormY: Float = 0f
     private var badgeRotationDeg: Float = 0f
+    private var liveBufferSize: Size = Size(640, 360)
 
-    var onLiveSurfaceAvailable: ((Surface) -> Unit)? = null
-    var onLiveSurfaceDestroyed: (() -> Unit)? = null
+    var onLiveTextureAvailable: ((SurfaceTexture) -> Unit)? = null
+    var onLiveTextureDestroyed: (() -> Unit)? = null
     var onPositionChanged: ((xFrac: Float, yFrac: Float) -> Unit)? = null
     var onPeekWideChanged: ((peeking: Boolean) -> Unit)? = null
 
@@ -67,22 +75,27 @@ class ZoomMinimapView @JvmOverloads constructor(
     }
 
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(230, 255, 255, 255)
+        color = Color.argb(235, 255, 255, 255)
         strokeWidth = 1.5f * dp
         style = Paint.Style.STROKE
     }
     private val reticlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        strokeWidth = 1.4f * dp
+        strokeWidth = 1.6f * dp
+        style = Paint.Style.STROKE
+    }
+    private val outOfBoundsPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.parseColor("#F59E0B")
+        strokeWidth = 1.8f * dp
         style = Paint.Style.STROKE
     }
     private val shadePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(145, 0, 0, 0)
+        color = Color.argb(155, 0, 0, 0)
         style = Paint.Style.FILL
     }
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.WHITE
-        textSize = 9.5f * sp
+        textSize = labelTextPx
         textAlign = Paint.Align.CENTER
         isFakeBoldText = true
     }
@@ -94,19 +107,18 @@ class ZoomMinimapView @JvmOverloads constructor(
 
         liveTextureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-                st.setDefaultBufferSize(360, 640)
-                liveSurface?.release()
-                val s = Surface(st)
-                liveSurface = s
-                onLiveSurfaceAvailable?.invoke(s)
+                liveSurfaceTexture = st
+                applyLiveTransform(liveBufferSize)
+                onLiveTextureAvailable?.invoke(st)
             }
 
-            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {}
+            override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+                applyLiveTransform(liveBufferSize)
+            }
 
             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                liveSurface?.release()
-                liveSurface = null
-                onLiveSurfaceDestroyed?.invoke()
+                liveSurfaceTexture = null
+                onLiveTextureDestroyed?.invoke()
                 return true
             }
 
@@ -114,16 +126,41 @@ class ZoomMinimapView @JvmOverloads constructor(
         }
     }
 
-    fun getLiveSurface(): Surface? = liveSurface
+    fun getLiveSurfaceTexture(): SurfaceTexture? = liveSurfaceTexture
 
-    fun setLiveMode(live: Boolean) {
+    fun setLiveMode(live: Boolean, bufferSize: Size = liveBufferSize) {
         isLiveMode = live
+        liveBufferSize = bufferSize
         liveTextureView.visibility = if (live) View.VISIBLE else View.GONE
+        if (live) {
+            panNormX = 0f
+            panNormY = 0f
+            applyLiveTransform(bufferSize)
+        }
         invalidate()
+    }
+
+    private fun applyLiveTransform(bufSize: Size) {
+        val vw = liveTextureView.width.toFloat()
+        val vh = liveTextureView.height.toFloat()
+        if (vw <= 0f || vh <= 0f || bufSize.width <= 0 || bufSize.height <= 0) return
+        val dispW = minOf(bufSize.width, bufSize.height).toFloat()
+        val dispH = maxOf(bufSize.width, bufSize.height).toFloat()
+        val bufRatio = dispW / dispH
+        val viewRatio = vw / vh
+        val m = Matrix()
+        if (abs(viewRatio - bufRatio) > 0.01f) {
+            val sx = if (bufRatio > viewRatio) bufRatio / viewRatio else 1f
+            val sy = if (viewRatio > bufRatio) viewRatio / bufRatio else 1f
+            m.setScale(sx, sy, vw * 0.5f, vh * 0.5f)
+        }
+        liveTextureView.setTransform(m)
     }
 
     fun setReferenceBitmap(bitmap: Bitmap?) {
         refBitmap = bitmap
+        panNormX = 0f
+        panNormY = 0f
         invalidate()
     }
 
@@ -132,6 +169,17 @@ class ZoomMinimapView @JvmOverloads constructor(
             currentZoom = zoom.coerceAtLeast(1.0f)
             invalidate()
         }
+    }
+
+    /**
+     * Updates normalized pan offset (-0.5..+0.5) driven by gyroscope in fallback reference mode
+     * so the white framing box tracks camera aiming live as the user moves the phone.
+     */
+    fun setGyroPanOffset(nx: Float, ny: Float) {
+        if (isLiveMode) return
+        panNormX = nx.coerceIn(-0.6f, 0.6f)
+        panNormY = ny.coerceIn(-0.6f, 0.6f)
+        invalidate()
     }
 
     fun setBadgeRotation(deg: Float) {
@@ -153,7 +201,7 @@ class ZoomMinimapView @JvmOverloads constructor(
                 parent?.requestDisallowInterceptTouchEvent(true)
                 if (!isLiveMode) {
                     handler.removeCallbacks(peekRunnable)
-                    handler.postDelayed(peekRunnable, 260L)
+                    handler.postDelayed(peekRunnable, 240L)
                 }
                 return true
             }
@@ -201,7 +249,6 @@ class ZoomMinimapView @JvmOverloads constructor(
         val w = width.toFloat()
         val h = height.toFloat()
 
-        // Draw fallback wide snapshot when not in live multi-cam TextureView mode
         if (!isLiveMode) {
             val bmp = refBitmap
             if (bmp != null && !bmp.isRecycled) {
@@ -211,25 +258,30 @@ class ZoomMinimapView @JvmOverloads constructor(
 
         super.dispatchDraw(canvas)
 
-        // Dynamic white center zoom box proportional to 1 / zoom
         val frac = (1f / currentZoom.coerceAtLeast(1.5f)).coerceIn(0.10f, 0.72f)
         val rw = w * frac
         val rh = h * frac
-        val rl = (w - rw) * 0.5f
-        val rt = (h - rh) * 0.5f
-        canvas.drawRect(rl, rt, rl + rw, rt + rh, reticlePaint)
+        val rawCx = w * (0.5f + if (isLiveMode) 0f else panNormX)
+        val rawCy = h * (0.5f + if (isLiveMode) 0f else panNormY)
+        val outOfBounds = !isLiveMode && (abs(panNormX) > 0.44f || abs(panNormY) > 0.44f)
 
-        // Outer crisp white frame
+        val cx = rawCx.coerceIn(rw * 0.5f + 2f * dp, w - rw * 0.5f - 2f * dp)
+        val cy = rawCy.coerceIn(rh * 0.5f + 2f * dp, h - rh * 0.5f - 20f * dp)
+        val rl = cx - rw * 0.5f
+        val rt = cy - rh * 0.5f
+
+        canvas.drawRect(rl, rt, rl + rw, rt + rh, if (outOfBounds) outOfBoundsPaint else reticlePaint)
+
         val halfStroke = borderPaint.strokeWidth * 0.5f
         canvas.drawRect(halfStroke, halfStroke, w - halfStroke, h - halfStroke, borderPaint)
 
-        // Bottom caption strip inside minimap
         val stripH = 18f * dp
         canvas.drawRect(0f, h - stripH, w, h, shadePaint)
         val caption = when {
             isPeeking -> "1x 定位中"
             isLiveMode -> "实时 ${ZoomArcDialView.formatZoomText(currentZoom)}"
-            else -> "按住回看1x"
+            outOfBounds -> "按住刷新1x"
+            else -> "${ZoomArcDialView.formatZoomText(currentZoom)} · 追踪"
         }
         canvas.drawText(caption, w * 0.5f, h - 5f * dp, labelPaint)
     }
