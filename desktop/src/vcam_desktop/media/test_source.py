@@ -310,6 +310,8 @@ class SyntheticH264Streamer:
                         rotation=cur_rot,
                         width=enc_w,
                         height=enc_h,
+                        rtt_ms=8,
+                        loss_pct=0.0,
                     )
                     sock.sendall(pack_frame(MsgType.STATUS, st.to_bytes()))
                     last_status = now

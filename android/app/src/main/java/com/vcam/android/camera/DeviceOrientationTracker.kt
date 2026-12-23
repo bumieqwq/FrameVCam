@@ -24,9 +24,11 @@ class DeviceOrientationTracker(
 ) : SensorEventListener {
 
     private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+    // Use TYPE_ACCELEROMETER directly with our own EMA filter rather than AOSP's fused TYPE_GRAVITY,
+    // which trusts the gyroscope heavily and lags 2-4s during slow tilts or simulated/static changes.
     private val orientationSensor: Sensor? =
-        sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY)
-            ?: sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+            ?: sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY)
 
     private var currentTilt = 0
     private var filteredGx = 0f
@@ -60,7 +62,7 @@ class DeviceOrientationTracker(
             filteredGy = gy
             hasFilterInit = true
         } else {
-            val alpha = 0.45f
+            val alpha = 0.28f
             filteredGx += alpha * (gx - filteredGx)
             filteredGy += alpha * (gy - filteredGy)
         }

@@ -137,6 +137,8 @@ class StatusMessage:
     rotation: int = 0
     width: int = 0
     height: int = 0
+    rtt_ms: int = -1
+    loss_pct: float = -1.0
 
     def to_bytes(self) -> bytes:
         return json.dumps(
@@ -151,6 +153,8 @@ class StatusMessage:
                 "rotation": self.rotation % 360,
                 "width": self.width,
                 "height": self.height,
+                "rtt_ms": self.rtt_ms,
+                "loss_pct": round(self.loss_pct, 1),
             },
             separators=(",", ":"),
         ).encode("utf-8")
@@ -172,6 +176,8 @@ class StatusMessage:
             rotation=int(obj.get("rotation", 0)) % 360,
             width=int(obj.get("width", 0)),
             height=int(obj.get("height", 0)),
+            rtt_ms=int(obj.get("rtt_ms", -1)),
+            loss_pct=float(obj.get("loss_pct", -1.0)),
         )
 
 
