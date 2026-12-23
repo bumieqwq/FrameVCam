@@ -9,6 +9,8 @@ import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.params.MeteringRectangle
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
@@ -27,6 +29,7 @@ import android.view.SurfaceHolder
 class Camera2StreamEngine(
     context: Context,
     private val onCapabilitiesReady: (CameraCapabilityProfile, Size) -> Unit,
+    private val onMinimapModeChanged: (liveAvailable: Boolean) -> Unit,
     private val onCameraError: (String) -> Unit,
 ) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -39,6 +42,9 @@ class Camera2StreamEngine(
 
     private var previewHolder: SurfaceHolder? = null
     private var encoderSurface: Surface? = null
+    private var minimapSurface: Surface? = null
+    private var widePhysicalCameraId: String? = null
+    private var liveMinimapSupported: Boolean = false
 
     private var activeArraySize: Rect? = null
     private var currentCharacteristics: CameraCharacteristics? = null
@@ -109,6 +115,22 @@ class Camera2StreamEngine(
 
     fun setEncoderSurface(surface: Surface?) {
         encoderSurface = surface
+        if (cameraDevice != null && previewHolder?.surface?.isValid == true) {
+            createSession()
+        }
+    }
+
+    /**
+     * Optionally attaches a wide-angle physical-camera minimap surface (API 28+ multi-cam).
+     * Automatically falls back without disturbing preview/encoder if OEM HAL rejects dual streams.
+     */
+    fun setMinimapSurface(surface: Surface?) {
+        if (surface != null && (!liveMinimapSupported || widePhysicalCameraId == null)) {
+            onMinimapModeChanged(false)
+            return
+        }
+        if (minimapSurface === surface) return
+        minimapSurface = surface
         if (cameraDevice != null && previewHolder?.surface?.isValid == true) {
             createSession()
         }
@@ -204,6 +226,9 @@ class Camera2StreamEngine(
 
         val chars = cameraManager.getCameraCharacteristics(cameraId)
         currentCharacteristics = chars
+        widePhysicalCameraId = detectWidePhysicalCameraId(chars)
+        liveMinimapSupported = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && widePhysicalCameraId != null)
+        minimapSurface = null
         val profile = CameraCapabilities.probe(chars)
         capabilities = profile
 
@@ -263,6 +288,32 @@ class Camera2StreamEngine(
         return fallback
     }
 
+    private fun detectWidePhysicalCameraId(chars: CameraCharacteristics): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return null
+        val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: return null
+        if (CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA !in caps) {
+            return null
+        }
+        val physicalIds = chars.physicalCameraIds
+        if (physicalIds.size < 2) return null
+        // Pick the physical sensor with the widest focal length (or closest to standard 1x)
+        var bestId: String? = null
+        var bestFocal = Float.MAX_VALUE
+        for (pid in physicalIds) {
+            try {
+                val pChars = cameraManager.getCameraCharacteristics(pid)
+                val focals = pChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                val f = focals?.firstOrNull() ?: continue
+                if (f < bestFocal) {
+                    bestFocal = f
+                    bestId = pid
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return bestId
+    }
+
     @Suppress("DEPRECATION")
     private fun createSession() {
         val device = cameraDevice ?: return
@@ -273,6 +324,17 @@ class Camera2StreamEngine(
         val enc = encoderSurface
         if (enc != null && enc.isValid) {
             targets.add(enc)
+        }
+        val mini = minimapSurface
+        val useLiveMini = (
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                liveMinimapSupported &&
+                widePhysicalCameraId != null &&
+                mini != null &&
+                mini.isValid
+            )
+        if (useLiveMini && mini != null) {
+            targets.add(mini)
         }
 
         try {
@@ -288,23 +350,56 @@ class Camera2StreamEngine(
             targets.forEach { builder.addTarget(it) }
             requestBuilder = builder
 
-            device.createCaptureSession(
-                targets,
-                object : CameraCaptureSession.StateCallback() {
-                    override fun onConfigured(session: CameraCaptureSession) {
-                        if (cameraDevice == null) return
-                        captureSession = session
-                        updateRepeatingRequest()
-                    }
+            val callback = object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(session: CameraCaptureSession) {
+                    if (cameraDevice == null) return
+                    captureSession = session
+                    onMinimapModeChanged(useLiveMini)
+                    updateRepeatingRequest()
+                }
 
-                    override fun onConfigureFailed(session: CameraCaptureSession) {
+                override fun onConfigureFailed(session: CameraCaptureSession) {
+                    if (useLiveMini) {
+                        // Graceful OEM HAL fallback: disable live dual-stream minimap and recreate cleanly
+                        Log.w(TAG, "OEM HAL rejected physical minimap stream; falling back to snapshot mode")
+                        liveMinimapSupported = false
+                        minimapSurface = null
+                        onMinimapModeChanged(false)
+                        createSession()
+                    } else {
                         onCameraError("相机采集会话配置失败（请尝试降低分辨率或帧率）")
                     }
-                },
-                bgHandler,
-            )
+                }
+            }
+
+            if (useLiveMini && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && mini != null) {
+                val configs = mutableListOf(OutputConfiguration(pSurface))
+                if (enc != null && enc.isValid) {
+                    configs.add(OutputConfiguration(enc))
+                }
+                val miniCfg = OutputConfiguration(mini).apply {
+                    setPhysicalCameraId(widePhysicalCameraId)
+                }
+                configs.add(miniCfg)
+                val sessionConfig = SessionConfiguration(
+                    SessionConfiguration.SESSION_REGULAR,
+                    configs,
+                    { r -> bgHandler?.post(r) ?: r.run() },
+                    callback,
+                )
+                device.createCaptureSession(sessionConfig)
+            } else {
+                device.createCaptureSession(targets, callback, bgHandler)
+            }
         } catch (e: Exception) {
-            onCameraError("创建相机采集会话异常: ${e.message}")
+            if (useLiveMini) {
+                liveMinimapSupported = false
+                minimapSurface = null
+                onMinimapModeChanged(false)
+                createSession()
+            } else {
+                onCameraError("创建相机采集会话异常: ${e.message}")
+            }
         }
     }
 

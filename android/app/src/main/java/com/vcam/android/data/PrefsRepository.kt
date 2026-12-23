@@ -40,4 +40,17 @@ class PrefsRepository(context: Context) {
     var manualRotationDeg: Int
         get() = prefs.getInt("manual_rotation_deg", 0)
         set(value) = prefs.edit().putInt("manual_rotation_deg", ((value % 360) + 360) % 360).apply()
+
+    /** In manual rotation mode, lets user opt in/out of rotating UI controls & drawer with phone tilt. */
+    var manualUiRotate: Boolean
+        get() = prefs.getBoolean("manual_ui_rotate", false)
+        set(value) = prefs.edit().putBoolean("manual_ui_rotate", value).apply()
+
+    var minimapXFrac: Float
+        get() = prefs.getFloat("minimap_x_frac", -1f)
+        set(value) = prefs.edit().putFloat("minimap_x_frac", value).apply()
+
+    var minimapYFrac: Float
+        get() = prefs.getFloat("minimap_y_frac", -1f)
+        set(value) = prefs.edit().putFloat("minimap_y_frac", value).apply()
 }
