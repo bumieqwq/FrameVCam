@@ -806,14 +806,20 @@ class MainWindow(QMainWindow):
         finally:
             self._syncing_res_ui = False
 
-    def _commit_output_resolution(self, w: int, h: int, reopen_if_running: bool = False) -> None:
+    def _commit_output_resolution(
+        self,
+        w: int,
+        h: int,
+        reopen_if_running: bool = False,
+        maximize_crop: bool = True,
+    ) -> None:
         w = _align_even_res(w)
         h = _align_even_res(h)
         self._cfg.out_width, self._cfg.out_height = w, h
         with self._transform_lock:
             self._transform.out_width = w
             self._transform.out_height = h
-        self._canvas.set_output_target_size(w, h)
+        self._canvas.set_output_target_size(w, h, maximize_crop=maximize_crop)
         self._last_rendered_seq = -1
 
         if reopen_if_running and self._vcam_running:
@@ -827,7 +833,7 @@ class MainWindow(QMainWindow):
             return
         cw, ch = _align_even_res(px[0]), _align_even_res(px[1])
         self._apply_output_resolution_ui(cw, ch)
-        self._commit_output_resolution(cw, ch, reopen_if_running=True)
+        self._commit_output_resolution(cw, ch, reopen_if_running=True, maximize_crop=False)
         self._status_left.setText(f"已同步选框分辨率至虚拟摄像头输出: {cw}x{ch}")
 
     def _select_aspect_mode(self, mode: str, adjust_now: bool = True) -> None:
@@ -1647,7 +1653,7 @@ class MainWindow(QMainWindow):
             with self._transform_lock:
                 ow, oh = self._transform.out_width, self._transform.out_height
             standby = render_standby_frame(ow, oh, phase_sec=now)
-            self._canvas.set_frame(standby)
+            self._canvas.set_frame(standby, is_source_frame=False)
             if self._clean_feed_win is not None and self._clean_feed_win.isVisible():
                 self._clean_feed_win.set_frame(standby)
             return
@@ -1673,11 +1679,10 @@ class MainWindow(QMainWindow):
             self._clean_feed_win.set_frame(out_img)
 
         if self._out_mode_btn.isChecked() and out_img is not None:
-            display = out_img
+            self._canvas.set_frame(out_img, is_source_frame=False)
         else:
             display = orient_frame(frame, rotation_deg=cfg.rotation_deg, mirror_h=cfg.mirror_h)
-
-        self._canvas.set_frame(display)
+            self._canvas.set_frame(display, is_source_frame=True)
 
     @staticmethod
     def _repolish(*widgets: QWidget) -> None:

@@ -72,3 +72,66 @@ def test_qr_dialog_and_main_window_lifecycle(qapp: QApplication) -> None:
     win.show()
     qapp.processEvents()
     win.close()
+
+
+def test_match_output_maximizes_full_crop_and_no_shrink_ratchet(qapp: QApplication) -> None:
+    canvas = CropCanvas()
+    canvas.resize(640, 400)
+    canvas.set_output_target_size(1280, 720)
+    canvas.set_frame(np.zeros((1080, 1920, 3), dtype=np.uint8))
+
+    # 1. Previously shrunken crop must expand to 100% full frame when selecting match_output
+    canvas.set_crop_rect(CropRect(0.25, 0.25, 0.4, 0.4), emit_signal=False)
+    canvas.set_aspect_mode("match_output", adjust_now=True)
+    assert canvas.crop_rect == CropRect(0.0, 0.0, 1.0, 1.0)
+    assert canvas.get_crop_pixel_size() == (1920, 1080)
+
+    # 2. Repeatedly switching aspect ratios must NEVER ratchet-shrink the crop box
+    for _ in range(5):
+        canvas.set_aspect_mode("9:16", adjust_now=True)
+        assert abs(canvas.crop_rect.h - 1.0) < 1e-6
+        canvas.set_aspect_mode("1:1", adjust_now=True)
+        assert abs(canvas.crop_rect.h - 1.0) < 1e-6
+        canvas.set_aspect_mode("16:9", adjust_now=True)
+        assert canvas.crop_rect == CropRect(0.0, 0.0, 1.0, 1.0)
+        canvas.set_aspect_mode("match_output", adjust_now=True)
+        assert canvas.crop_rect == CropRect(0.0, 0.0, 1.0, 1.0)
+
+    # 3. Switching output resolution 1280x720 -> 720x1280 -> 1280x720 in match_output maximizes every time
+    canvas.set_output_target_size(720, 1280)
+    assert abs(canvas.crop_rect.h - 1.0) < 1e-6
+    assert abs((canvas.crop_rect.x + canvas.crop_rect.w * 0.5) - 0.5) < 1e-6
+    canvas.set_output_target_size(1280, 720)
+    assert canvas.crop_rect == CropRect(0.0, 0.0, 1.0, 1.0)
+
+    # 4. Selecting match_output BEFORE any frame arrives must auto-maximize on first real frame
+    canvas2 = CropCanvas()
+    canvas2.set_crop_rect(CropRect(0.2, 0.2, 0.3, 0.3), emit_signal=False)
+    canvas2.set_aspect_mode("match_output", adjust_now=True)
+    canvas2.set_output_target_size(720, 1280)
+    canvas2.set_frame(np.zeros((1280, 720, 3), dtype=np.uint8), is_source_frame=True)
+    assert canvas2.crop_rect == CropRect(0.0, 0.0, 1.0, 1.0)
+
+    # 5. Source frame orientation flip (landscape -> portrait) in match_output auto-recalculates full crop
+    canvas2.set_frame(np.zeros((720, 1280, 3), dtype=np.uint8), is_source_frame=True)
+    assert abs(canvas2.crop_rect.h - 1.0) < 1e-6
+    assert canvas2.crop_rect.w < 0.5  # centered 9:16 strip inside 16:9 landscape
+    canvas2.set_frame(np.zeros((1280, 720, 3), dtype=np.uint8), is_source_frame=True)
+    assert canvas2.crop_rect == CropRect(0.0, 0.0, 1.0, 1.0)
+
+    # 6. Output-preview / standby non-source frames and sync_crop_size must NOT clobber hand-drawn crop
+    hand_crop = CropRect(0.25, 0.25, 0.5, 0.5)
+    canvas2.set_crop_rect(hand_crop, emit_signal=False)
+    canvas2.set_frame(np.zeros((720, 1280, 3), dtype=np.uint8), is_source_frame=False)
+    assert canvas2.crop_rect == hand_crop
+
+    win = MainWindow(config=AppConfig(port=0, aspect_mode="match_output", out_width=1280, out_height=720))
+    win._canvas.set_frame(np.zeros((1080, 1920, 3), dtype=np.uint8), is_source_frame=True)
+    win._canvas.set_crop_rect(hand_crop, emit_signal=True)
+    win._sync_crop_size_to_output()
+    assert (win._cfg.out_width, win._cfg.out_height) == (960, 540)
+    assert win._canvas.crop_rect == hand_crop
+    # Clicking "跟随输出" chip afterwards restores full 100% selection
+    win._aspect_chips["match_output"].click()
+    assert win._canvas.crop_rect == CropRect(0.0, 0.0, 1.0, 1.0)
+    win.close()

@@ -64,6 +64,16 @@ class CropRect:
         ny = cy / img_h - nh * 0.5
         return CropRect(x=nx, y=ny, w=nw, h=nh).clamped()
 
+    @classmethod
+    def max_fitted_to_aspect(cls, target_aspect: float, img_w: int, img_h: int) -> CropRect:
+        """Return the largest centered rectangle within [0, 1]^2 matching target_aspect."""
+        if img_w <= 0 or img_h <= 0 or target_aspect <= 0:
+            return cls(0.0, 0.0, 1.0, 1.0)
+        src_aspect = float(img_w) / float(img_h)
+        if abs(src_aspect - target_aspect) < 1e-4:
+            return cls(0.0, 0.0, 1.0, 1.0)
+        return cls(0.0, 0.0, 1.0, 1.0).fitted_to_aspect(target_aspect, img_w, img_h)
+
 
 @dataclass(slots=True)
 class TransformConfig:

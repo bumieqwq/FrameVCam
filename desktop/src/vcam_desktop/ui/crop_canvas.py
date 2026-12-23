@@ -40,6 +40,8 @@ class CropCanvas(QWidget):
         self._aspect_mode: str = "16:9"
         self._preview_output_only: bool = False
         self._out_target_size: tuple[int, int] = (1280, 720)
+        self._last_edit_frame_size: tuple[int, int] | None = None
+        self._pending_maximize_crop: bool = False
 
         # Drag interaction state
         self._drag_mode: str | None = None  # "move" or handle id ("tl","t","tr","r","br","b","bl","l")
@@ -56,21 +58,40 @@ class CropCanvas(QWidget):
             return float(ow) / float(max(1, oh))
         return ASPECT_RATIOS.get(self._aspect_mode)
 
+    def _active_source_size(self) -> tuple[int, int] | None:
+        if self._last_edit_frame_size is not None:
+            return self._last_edit_frame_size
+        if self._frame_rgb is not None and not self._preview_output_only:
+            h, w = self._frame_rgb.shape[:2]
+            return w, h
+        return None
+
     def get_crop_pixel_size(self) -> tuple[int, int] | None:
-        if self._frame_rgb is None:
+        src = self._active_source_size()
+        if src is None:
             return None
-        src_h, src_w = self._frame_rgb.shape[:2]
+        src_w, src_h = src
         x0, y0, x1, y1 = self._crop.to_pixel_box(src_w, src_h)
         return x1 - x0, y1 - y0
 
-    def set_output_target_size(self, width: int, height: int) -> None:
+    def set_output_target_size(
+        self,
+        width: int,
+        height: int,
+        *,
+        maximize_crop: bool = True,
+    ) -> None:
         self._out_target_size = (max(16, width), max(16, height))
-        if self._aspect_mode == "match_output" and self._frame_rgb is not None:
-            h, w = self._frame_rgb.shape[:2]
+        if self._aspect_mode == "match_output" and maximize_crop:
             ratio = self._active_aspect_ratio()
+            src = self._active_source_size()
             if ratio is not None:
-                self._crop = self._crop.fitted_to_aspect(ratio, w, h)
-                self.crop_changed.emit(self._crop)
+                if src is not None:
+                    self._pending_maximize_crop = False
+                    self._crop = CropRect.max_fitted_to_aspect(ratio, src[0], src[1])
+                    self.crop_changed.emit(self._crop)
+                else:
+                    self._pending_maximize_crop = True
         self.update()
 
     def set_preview_output_only(self, enabled: bool) -> None:
@@ -84,25 +105,33 @@ class CropCanvas(QWidget):
             mode = "free"
         self._aspect_mode = mode
         ratio = self._active_aspect_ratio()
-        if adjust_now and ratio is not None and self._frame_rgb is not None:
-            h, w = self._frame_rgb.shape[:2]
-            self._crop = self._crop.fitted_to_aspect(ratio, w, h)
-            self.crop_changed.emit(self._crop)
+        if adjust_now and ratio is not None:
+            src = self._active_source_size()
+            if src is not None:
+                self._pending_maximize_crop = False
+                self._crop = CropRect.max_fitted_to_aspect(ratio, src[0], src[1])
+                self.crop_changed.emit(self._crop)
+            else:
+                self._pending_maximize_crop = True
+        elif mode == "free":
+            self._pending_maximize_crop = False
         self.update()
 
     def set_crop_rect(self, crop: CropRect, emit_signal: bool = False) -> None:
         self._crop = crop.clamped()
+        self._pending_maximize_crop = False
         if emit_signal:
             self.crop_changed.emit(self._crop)
         self.update()
 
     def reset_crop(self) -> None:
         ratio = self._active_aspect_ratio()
-        if ratio is not None and self._frame_rgb is not None:
-            h, w = self._frame_rgb.shape[:2]
-            self._crop = CropRect(0.0, 0.0, 1.0, 1.0).fitted_to_aspect(ratio, w, h)
+        src = self._active_source_size()
+        if ratio is not None and src is not None:
+            self._crop = CropRect.max_fitted_to_aspect(ratio, src[0], src[1])
         else:
             self._crop = CropRect(0.0, 0.0, 1.0, 1.0)
+        self._pending_maximize_crop = False
         self.crop_changed.emit(self._crop)
         self.update()
 
@@ -112,10 +141,16 @@ class CropCanvas(QWidget):
         self.crop_changed.emit(self._crop)
         self.update()
 
-    def set_frame(self, frame_rgb: np.ndarray | None) -> None:
+    def set_frame(
+        self,
+        frame_rgb: np.ndarray | None,
+        *,
+        is_source_frame: bool = True,
+    ) -> None:
         if frame_rgb is None:
             self._frame_rgb = None
             self._qimage = None
+            self._last_edit_frame_size = None
             self.update()
             return
 
@@ -125,6 +160,25 @@ class CropCanvas(QWidget):
         h, w, _ = frame_rgb.shape
         # Keep reference to frame_rgb so QImage buffer stays valid
         self._qimage = QImage(frame_rgb.data, w, h, w * 3, QImage.Format.Format_RGB888)
+
+        if is_source_frame and not self._preview_output_only:
+            prev_size = self._last_edit_frame_size
+            self._last_edit_frame_size = (w, h)
+            ratio = self._active_aspect_ratio()
+            aspect_changed = False
+            if prev_size is not None and prev_size != (w, h):
+                prev_aspect = float(prev_size[0]) / float(max(1, prev_size[1]))
+                cur_aspect = float(w) / float(max(1, h))
+                aspect_changed = abs(prev_aspect - cur_aspect) > 1e-3
+
+            if ratio is not None and (
+                self._pending_maximize_crop
+                or (self._aspect_mode == "match_output" and aspect_changed)
+            ):
+                self._pending_maximize_crop = False
+                self._crop = CropRect.max_fitted_to_aspect(ratio, w, h)
+                self.crop_changed.emit(self._crop)
+
         self.update()
 
     def _compute_image_rect(self) -> QRectF:
