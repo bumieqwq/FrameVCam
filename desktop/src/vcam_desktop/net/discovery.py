@@ -50,12 +50,15 @@ _VIRTUAL_NAME_KEYWORDS = (
     "蓝牙",
 )
 
+_PHYSICAL_NAME_KEYWORDS = (
+    "wlan",
+    "wi-fi",
+    "wifi",
+    "en0",
+    "无线局域网",
+)
+
 _VIRTUAL_IP_PREFIXES = (
-    "172.17.",
-    "172.18.",
-    "172.19.",
-    "172.20.",
-    "172.21.",
     "198.18.",
     "198.19.",
     "100.64.",
@@ -66,6 +69,8 @@ def _is_virtual_adapter(name: str, ip: str) -> bool:
     low = name.lower()
     if any(k in low for k in _VIRTUAL_NAME_KEYWORDS):
         return True
+    if any(k in low for k in _PHYSICAL_NAME_KEYWORDS):
+        return False
     if ip.startswith(_VIRTUAL_IP_PREFIXES):
         return True
     return False
@@ -173,8 +178,10 @@ def _probe_os_interfaces() -> list[NetworkInterface]:
                 timeout=3.0,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            enc = locale.getpreferredencoding(False) or "utf-8"
-            text = proc.stdout.decode(enc, errors="replace")
+            try:
+                text = proc.stdout.decode("utf-8")
+            except UnicodeDecodeError:
+                text = proc.stdout.decode("gbk", errors="replace")
             return parse_windows_ipconfig(text)
         if sys.platform == "darwin":
             proc = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=3.0)
