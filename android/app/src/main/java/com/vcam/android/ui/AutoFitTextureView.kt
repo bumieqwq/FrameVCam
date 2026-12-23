@@ -4,12 +4,11 @@ import android.content.Context
 import android.graphics.Matrix
 import android.util.AttributeSet
 import android.view.TextureView
-import kotlin.math.abs
-import kotlin.math.roundToInt
 
 /**
- * Aspect-ratio-preserving TextureView with explicit center-crop Matrix transform.
- * Eliminates SurfaceView setFixedSize async races and guarantees zero stretching at any resolution.
+ * Aspect-ratio-preserving TextureView backed by PreviewTransformMath.
+ * Re-asserts SurfaceTexture.setDefaultBufferSize() on every size/layout change so Android's
+ * TextureView framework cannot clobber the Camera2 landscape buffer geometry into portrait stretching.
  */
 class AutoFitTextureView @JvmOverloads constructor(
     context: Context,
@@ -21,10 +20,8 @@ class AutoFitTextureView @JvmOverloads constructor(
     private var ratioHeight = 16
     private var bufferWidth = 0
     private var bufferHeight = 0
+    private var sensorOrientationDeg = 90
 
-    /**
-     * Set displayed upright aspect ratio (for portrait-locked Activity with 16:9 stream, pass 9, 16).
-     */
     fun setAspectRatio(width: Int, height: Int) {
         if (width <= 0 || height <= 0) return
         if (ratioWidth == width && ratioHeight == height) return
@@ -33,20 +30,36 @@ class AutoFitTextureView @JvmOverloads constructor(
         requestLayout()
     }
 
-    /**
-     * Records the exact landscape buffer size configured on SurfaceTexture (e.g. 1920x1080 or 1440x1080)
-     * and applies a mathematically exact center-crop Matrix so preview pixels are never stretched.
-     */
+    fun setSensorOrientation(orientationDeg: Int) {
+        val norm = ((orientationDeg % 360) + 360) % 360
+        if (sensorOrientationDeg != norm) {
+            sensorOrientationDeg = norm
+            applyBufferTransform()
+        }
+    }
+
     fun setBufferSize(bufW: Int, bufH: Int) {
         if (bufW <= 0 || bufH <= 0) return
         bufferWidth = bufW
         bufferHeight = bufH
+        enforceSurfaceBufferSize()
         applyBufferTransform()
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+        // Re-assert camera buffer geometry immediately after TextureView updates its hardware layer
+        enforceSurfaceBufferSize()
         applyBufferTransform()
+    }
+
+    fun enforceSurfaceBufferSize() {
+        if (bufferWidth > 0 && bufferHeight > 0) {
+            try {
+                surfaceTexture?.setDefaultBufferSize(bufferWidth, bufferHeight)
+            } catch (_: Exception) {
+            }
+        }
     }
 
     fun applyBufferTransform() {
@@ -54,25 +67,16 @@ class AutoFitTextureView @JvmOverloads constructor(
         val vh = height.toFloat()
         if (vw <= 0f || vh <= 0f || bufferWidth <= 0 || bufferHeight <= 0) return
 
-        // On a portrait-locked Activity with a 90/270-degree camera sensor, SurfaceTexture automatically
-        // rotates the landscape buffer (bufferWidth > bufferHeight) to upright (dispW = bufferHeight, dispH = bufferWidth).
-        val dispW = minOf(bufferWidth, bufferHeight).toFloat()
-        val dispH = maxOf(bufferWidth, bufferHeight).toFloat()
-        val bufDisplayRatio = dispW / dispH
-        val viewRatio = vw / vh
-
+        val st = PreviewTransformMath.computeCenterCropScale(
+            viewW = vw,
+            viewH = vh,
+            bufferW = bufferWidth,
+            bufferH = bufferHeight,
+            sensorOrientationDeg = sensorOrientationDeg,
+        )
         val matrix = Matrix()
-        if (abs(viewRatio - bufDisplayRatio) > 0.005f) {
-            val scaleX: Float
-            val scaleY: Float
-            if (bufDisplayRatio > viewRatio) {
-                scaleX = bufDisplayRatio / viewRatio
-                scaleY = 1f
-            } else {
-                scaleX = 1f
-                scaleY = viewRatio / bufDisplayRatio
-            }
-            matrix.setScale(scaleX, scaleY, vw * 0.5f, vh * 0.5f)
+        if (st.scaleX != 1f || st.scaleY != 1f) {
+            matrix.setScale(st.scaleX, st.scaleY, st.pivotX, st.pivotY)
         }
         setTransform(matrix)
     }
@@ -81,22 +85,9 @@ class AutoFitTextureView @JvmOverloads constructor(
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
         val availW = MeasureSpec.getSize(widthMeasureSpec)
         val availH = MeasureSpec.getSize(heightMeasureSpec)
-        if (availW <= 0 || availH <= 0 || ratioWidth <= 0 || ratioHeight <= 0) {
-            return
-        }
+        if (availW <= 0 || availH <= 0 || ratioWidth <= 0 || ratioHeight <= 0) return
 
-        val targetRatio = ratioWidth.toFloat() / ratioHeight.toFloat()
-        val availRatio = availW.toFloat() / availH.toFloat()
-
-        val measuredW: Int
-        val measuredH: Int
-        if (availRatio > targetRatio) {
-            measuredH = availH
-            measuredW = (availH * targetRatio).roundToInt()
-        } else {
-            measuredW = availW
-            measuredH = (availW / targetRatio).roundToInt()
-        }
-        setMeasuredDimension(measuredW, measuredH)
+        val m = PreviewTransformMath.computeMeasureSize(availW, availH, ratioWidth, ratioHeight)
+        setMeasuredDimension(m.width, m.height)
     }
 }

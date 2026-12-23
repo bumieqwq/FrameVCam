@@ -82,6 +82,11 @@ class HelloMessage:
     torch: bool = False
     zoom: float = 1.0
     capabilities: DeviceCapabilities | None = None
+    transport_mode: str = "auto"  # "auto" | "udp" | "tcp"
+    active_transport: str = "tcp"  # "udp" | "tcp"
+    bitrate_mode: str = "auto"  # "auto" | "manual"
+    active_bitrate_kbps: int = 0
+    camera_state: str = "active"  # "active" | "preempted"
 
     def to_bytes(self) -> bytes:
         body: dict[str, Any] = {
@@ -96,6 +101,11 @@ class HelloMessage:
             "facing": self.facing,
             "torch": self.torch,
             "zoom": round(self.zoom, 2),
+            "transport_mode": self.transport_mode,
+            "active_transport": self.active_transport,
+            "bitrate_mode": self.bitrate_mode,
+            "active_bitrate_kbps": self.active_bitrate_kbps or self.bitrate_kbps,
+            "camera_state": self.camera_state,
         }
         if self.capabilities is not None:
             body["capabilities"] = self.capabilities.to_dict()
@@ -109,12 +119,20 @@ class HelloMessage:
         rot_mode = str(obj.get("rotation_mode", "auto"))
         if rot_mode not in ("auto", "manual"):
             rot_mode = "auto"
+        t_mode = str(obj.get("transport_mode", "auto"))
+        if t_mode not in ("auto", "udp", "tcp"):
+            t_mode = "auto"
+        a_trans = "udp" if str(obj.get("active_transport", "tcp")) == "udp" else "tcp"
+        b_mode = "manual" if str(obj.get("bitrate_mode", "auto")) == "manual" else "auto"
+        br = int(obj.get("bitrate_kbps", 6000))
+        a_br = int(obj.get("active_bitrate_kbps", br)) or br
+        c_state = "preempted" if str(obj.get("camera_state", "active")) == "preempted" else "active"
         return cls(
             device=str(obj.get("device", "Android")),
             width=int(obj.get("width", 1280)),
             height=int(obj.get("height", 720)),
             fps=int(obj.get("fps", 30)),
-            bitrate_kbps=int(obj.get("bitrate_kbps", 6000)),
+            bitrate_kbps=br,
             codec=str(obj.get("codec", "h264")),
             rotation=int(obj.get("rotation", 0)) % 360,
             rotation_mode=rot_mode,
@@ -122,6 +140,11 @@ class HelloMessage:
             torch=bool(obj.get("torch", False)),
             zoom=float(obj.get("zoom", 1.0)),
             capabilities=caps,
+            transport_mode=t_mode,
+            active_transport=a_trans,
+            bitrate_mode=b_mode,
+            active_bitrate_kbps=a_br,
+            camera_state=c_state,
         )
 
 
@@ -139,6 +162,11 @@ class StatusMessage:
     height: int = 0
     rtt_ms: int = -1
     loss_pct: float = -1.0
+    camera_state: str = "active"  # "active" | "preempted"
+    transport_mode: str = "auto"  # "auto" | "udp" | "tcp"
+    active_transport: str = "tcp"  # "udp" | "tcp"
+    bitrate_mode: str = "auto"  # "auto" | "manual"
+    active_bitrate_kbps: int = 0
 
     def to_bytes(self) -> bytes:
         return json.dumps(
@@ -155,6 +183,11 @@ class StatusMessage:
                 "height": self.height,
                 "rtt_ms": self.rtt_ms,
                 "loss_pct": round(self.loss_pct, 1),
+                "camera_state": self.camera_state,
+                "transport_mode": self.transport_mode,
+                "active_transport": self.active_transport,
+                "bitrate_mode": self.bitrate_mode,
+                "active_bitrate_kbps": self.active_bitrate_kbps or self.bitrate_kbps,
             },
             separators=(",", ":"),
         ).encode("utf-8")
@@ -165,10 +198,18 @@ class StatusMessage:
         rot_mode = str(obj.get("rotation_mode", "auto"))
         if rot_mode not in ("auto", "manual"):
             rot_mode = "auto"
+        t_mode = str(obj.get("transport_mode", "auto"))
+        if t_mode not in ("auto", "udp", "tcp"):
+            t_mode = "auto"
+        a_trans = "udp" if str(obj.get("active_transport", "tcp")) == "udp" else "tcp"
+        b_mode = "manual" if str(obj.get("bitrate_mode", "auto")) == "manual" else "auto"
+        br = int(obj.get("bitrate_kbps", 0))
+        a_br = int(obj.get("active_bitrate_kbps", br)) or br
+        c_state = "preempted" if str(obj.get("camera_state", "active")) == "preempted" else "active"
         return cls(
             fps=float(obj.get("fps", 0.0)),
             target_fps=int(obj.get("target_fps", 0)),
-            bitrate_kbps=int(obj.get("bitrate_kbps", 0)),
+            bitrate_kbps=br,
             facing=str(obj.get("facing", "back")),
             torch=bool(obj.get("torch", False)),
             zoom=float(obj.get("zoom", 1.0)),
@@ -178,6 +219,11 @@ class StatusMessage:
             height=int(obj.get("height", 0)),
             rtt_ms=int(obj.get("rtt_ms", -1)),
             loss_pct=float(obj.get("loss_pct", -1.0)),
+            camera_state=c_state,
+            transport_mode=t_mode,
+            active_transport=a_trans,
+            bitrate_mode=b_mode,
+            active_bitrate_kbps=a_br,
         )
 
 
@@ -231,6 +277,30 @@ class ControlCommand:
         if rotation is not None:
             params["rotation"] = int(rotation) % 360
         return cls("set_rotation_mode", params)
+
+    @classmethod
+    def set_transport_mode(cls, mode: str) -> ControlCommand:
+        safe_mode = mode if mode in ("auto", "udp", "tcp") else "auto"
+        return cls("set_transport_mode", {"mode": safe_mode})
+
+    @classmethod
+    def set_bitrate_mode(cls, mode: str, bitrate_kbps: int = 6000) -> ControlCommand:
+        safe_mode = "manual" if mode == "manual" else "auto"
+        return cls(
+            "set_bitrate_mode",
+            {"mode": safe_mode, "bitrate_kbps": max(500, int(bitrate_kbps))},
+        )
+
+    @classmethod
+    def udp_ready(cls, udp_port: int, session_id: int) -> ControlCommand:
+        return cls(
+            "udp_ready",
+            {"udp_port": int(udp_port), "session_id": int(session_id) & 0xFFFF},
+        )
+
+    @classmethod
+    def reacquire_camera(cls) -> ControlCommand:
+        return cls("reacquire_camera", {})
 
 
 def build_connect_uri(host: str, port: int) -> str:

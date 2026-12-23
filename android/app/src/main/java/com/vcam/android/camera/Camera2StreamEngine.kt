@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -31,6 +32,8 @@ class Camera2StreamEngine(
     private val onPreviewSizeChanged: (Size) -> Unit,
     private val onMinimapModeChanged: (liveAvailable: Boolean, minimapBufferSize: Size) -> Unit,
     private val onCameraError: (String) -> Unit,
+    private val onCameraPreempted: (String) -> Unit = {},
+    private val onCameraRecovered: () -> Unit = {},
 ) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private var bgThread: HandlerThread? = null
@@ -70,6 +73,8 @@ class Camera2StreamEngine(
     var currentZoom: Float = 1.0f
         private set
     var sensorOrientation: Int = 90
+        private set
+    var isCameraPreempted: Boolean = false
         private set
     var targetFps: Int = 30
     var desiredStreamWidth: Int = 1920
@@ -116,6 +121,15 @@ class Camera2StreamEngine(
         }
     }
 
+    /** Re-acquires the camera after another app preempted or disconnected it. */
+    fun reacquireCamera() {
+        startThread()
+        bgHandler?.post {
+            if (previewTexture == null) return@post
+            openCameraInternal(useBackCamera)
+        }
+    }
+
     /**
      * Atomically updates preview buffer size, FPS range, and optional MediaCodec encoderSurface
      * inside a single serialized CaptureSession rebuild on bgHandler (zero double-session race).
@@ -139,11 +153,18 @@ class Camera2StreamEngine(
                 val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
                 val previewSizes = map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
                 val chosen = CameraCapabilities.chooseBestPreviewSize(previewSizes, width, height)
-                if (chosen != currentPreviewSize) {
-                    currentPreviewSize = chosen
+                val changed = (chosen != currentPreviewSize)
+                currentPreviewSize = chosen
+                if (changed || previewSurface?.isValid != true) {
                     rebuildPreviewSurface()
-                    onPreviewSizeChanged(chosen)
+                } else {
+                    // Always re-assert SurfaceTexture defaultBufferSize against TextureView layout clobbering
+                    try {
+                        previewTexture?.setDefaultBufferSize(chosen.width, chosen.height)
+                    } catch (_: Exception) {
+                    }
                 }
+                onPreviewSizeChanged(chosen)
             }
 
             if (cameraDevice != null && previewSurface?.isValid == true) {
@@ -308,23 +329,54 @@ class Camera2StreamEngine(
                 cameraId,
                 object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
+                        val wasPreempted = isCameraPreempted
+                        isCameraPreempted = false
                         cameraDevice = camera
                         createSessionInternal()
+                        if (wasPreempted) {
+                            onCameraRecovered()
+                        }
                     }
 
                     override fun onDisconnected(camera: CameraDevice) {
                         camera.close()
-                        if (cameraDevice === camera) cameraDevice = null
+                        if (cameraDevice === camera) {
+                            cameraDevice = null
+                            captureSession = null
+                        }
+                        isCameraPreempted = true
+                        onCameraPreempted("摄像头已被其他应用占用")
                     }
 
                     override fun onError(camera: CameraDevice, error: Int) {
                         camera.close()
-                        if (cameraDevice === camera) cameraDevice = null
-                        onCameraError("摄像头打开错误 (code=$error)")
+                        if (cameraDevice === camera) {
+                            cameraDevice = null
+                            captureSession = null
+                        }
+                        val preempted = error == ERROR_CAMERA_IN_USE ||
+                            error == ERROR_MAX_CAMERAS_IN_USE ||
+                            error == ERROR_CAMERA_DISABLED
+                        if (preempted) {
+                            isCameraPreempted = true
+                            onCameraPreempted("摄像头正被其他应用占用 (code=$error)")
+                        } else {
+                            onCameraError("摄像头打开错误 (code=$error)")
+                        }
                     }
                 },
                 bgHandler,
             )
+        } catch (e: CameraAccessException) {
+            if (e.reason == CameraAccessException.CAMERA_IN_USE ||
+                e.reason == CameraAccessException.MAX_CAMERAS_IN_USE ||
+                e.reason == CameraAccessException.CAMERA_DISABLED
+            ) {
+                isCameraPreempted = true
+                onCameraPreempted("摄像头正被其他应用占用")
+            } else {
+                onCameraError("打开摄像头失败: ${e.message}")
+            }
         } catch (e: Exception) {
             onCameraError("打开摄像头失败: ${e.message}")
         }
