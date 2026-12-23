@@ -5,6 +5,7 @@ import com.vcam.android.camera.CameraCapabilityProfile
 import com.vcam.android.camera.DeviceOrientationTracker
 import com.vcam.android.camera.VideoResolution
 import com.vcam.android.protocol.VcamProtocol
+import com.vcam.android.ui.ZoomArcDialView
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -109,5 +110,25 @@ class VcamProtocolTest {
 
         assertEquals(16000, CameraCapabilities.recommendedBitrateKbps(3840, 2160, 30))
         assertEquals(10000, CameraCapabilities.recommendedBitrateKbps(1920, 1080, 60))
+    }
+
+    @Test
+    fun protocolResyncsAfterGarbageBytesAndZoomLogScaleRoundTrip() {
+        val valid = VcamProtocol.packFrame(
+            VcamProtocol.MSG_CONTROL,
+            """{"cmd":"set_zoom","ratio":4.8}""".toByteArray(StandardCharsets.UTF_8),
+        )
+        val corruptedPrefix = byteArrayOf(0x11, 0x22, 'V'.code.toByte(), 0x33, 0x44)
+        val combined = corruptedPrefix + valid
+        val frame = VcamProtocol.readFrame(ByteArrayInputStream(combined))
+        assertNotNull(frame)
+        assertEquals(VcamProtocol.MSG_CONTROL, frame!!.msgType)
+
+        // Logarithmic zoom mapping roundtrip across 0.6x..70x
+        for (z in listOf(0.6f, 1.0f, 2.0f, 4.8f, 12.8f, 70.0f)) {
+            val norm = ZoomArcDialView.zoomToNormalized(z, 0.6f, 70.0f)
+            val back = ZoomArcDialView.normalizedToZoom(norm, 0.6f, 70.0f)
+            assertEquals(z, back, 0.08f)
+        }
     }
 }

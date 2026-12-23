@@ -16,4 +16,6 @@
     <string name="label_connection">连接目标</string>
     <string name="rot_auto">自动挡 (跟随转动)</string>
     <string name="rot_manual">手动挡 (锁定)</string>
+    <string name="rot_manual_ui_follow">手动挡UI跟随: 开</string>
+    <string name="rot_manual_ui_lock">手动挡UI跟随: 关</string>
 </resources>

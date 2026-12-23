@@ -1,8 +1,6 @@
 package com.vcam.android.protocol
 
 import com.vcam.android.camera.CameraCapabilityProfile
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.DataInputStream
 import java.io.EOFException
 import java.io.InputStream
@@ -63,32 +61,54 @@ object VcamProtocol {
         return buf.array()
     }
 
+    /**
+     * Reads the next valid VCAM frame, resynchronizing automatically on stray bytes.
+     * Lets SocketTimeoutException propagate so caller can retry without tearing down the connection.
+     */
     fun readFrame(input: InputStream): Frame? {
         val dis = DataInputStream(input)
-        val header = ByteArray(HEADER_SIZE)
-        try {
-            dis.readFully(header)
-        } catch (_: EOFException) {
-            return null
-        }
+        val rest = ByteArray(HEADER_SIZE - MAGIC.size)
 
-        if (header[0] != MAGIC[0] || header[1] != MAGIC[1] || header[2] != MAGIC[2] || header[3] != MAGIC[3]) {
-            return null
+        while (true) {
+            // Scan until 4-byte MAGIC matches
+            var matched = 0
+            while (matched < MAGIC.size) {
+                val b = input.read()
+                if (b == -1) return null
+                val bv = b.toByte()
+                if (bv == MAGIC[matched]) {
+                    matched++
+                } else {
+                    matched = if (bv == MAGIC[0]) 1 else 0
+                }
+            }
+
+            try {
+                dis.readFully(rest)
+            } catch (_: EOFException) {
+                return null
+            }
+
+            val bb = ByteBuffer.wrap(rest).order(ByteOrder.BIG_ENDIAN)
+            val version = bb.get()
+            val msgType = bb.get()
+            val flags = bb.short.toInt() and 0xFFFF
+            val payloadLen = bb.int
+            if (version != VERSION || payloadLen < 0 || payloadLen > MAX_PAYLOAD_SIZE) {
+                // Corrupt header after magic: keep scanning
+                continue
+            }
+
+            val payload = ByteArray(payloadLen)
+            if (payloadLen > 0) {
+                try {
+                    dis.readFully(payload)
+                } catch (_: EOFException) {
+                    return null
+                }
+            }
+            return Frame(msgType, flags, payload)
         }
-        val bb = ByteBuffer.wrap(header).order(ByteOrder.BIG_ENDIAN)
-        bb.position(4)
-        val version = bb.get()
-        val msgType = bb.get()
-        val flags = bb.short.toInt() and 0xFFFF
-        val payloadLen = bb.int
-        if (version != VERSION || payloadLen < 0 || payloadLen > MAX_PAYLOAD_SIZE) {
-            return null
-        }
-        val payload = ByteArray(payloadLen)
-        if (payloadLen > 0) {
-            dis.readFully(payload)
-        }
-        return Frame(msgType, flags, payload)
     }
 
     fun buildHelloPayload(
@@ -152,6 +172,7 @@ object VcamProtocol {
 
     fun buildStatusPayload(
         fps: Double,
+        targetFps: Int,
         bitrateKbps: Int,
         facing: String,
         torch: Boolean,
@@ -165,7 +186,8 @@ object VcamProtocol {
         val zoomRounded = ((zoom * 100f).toInt()) / 100.0
         val mode = if (rotationMode == "manual") "manual" else "auto"
         val rot = ((rotation % 360) + 360) % 360
-        val json = """{"fps":$fpsRounded,"bitrate_kbps":$bitrateKbps,"facing":"$facing","torch":$torch,"zoom":$zoomRounded,"rotation_mode":"$mode","rotation":$rot,"width":$width,"height":$height}"""
+        val json =
+            """{"fps":$fpsRounded,"target_fps":$targetFps,"bitrate_kbps":$bitrateKbps,"facing":"$facing","torch":$torch,"zoom":$zoomRounded,"rotation_mode":"$mode","rotation":$rot,"width":$width,"height":$height}"""
         return json.toByteArray(StandardCharsets.UTF_8)
     }
 
