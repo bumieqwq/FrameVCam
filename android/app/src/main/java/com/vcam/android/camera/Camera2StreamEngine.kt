@@ -55,6 +55,7 @@ class Camera2StreamEngine(
     private var widePhysicalCameraId: String? = null
     private var mainPhysicalCameraId: String? = null
     private var activeCameraId: String? = null
+    private var usingPhysicalHighSpeedOverride: Boolean = false
     private var minimapBufferSize: Size = Size(640, 360)
     private var liveMinimapSupported: Boolean = false
 
@@ -164,6 +165,27 @@ class Camera2StreamEngine(
             if (chars != null) {
                 val useHighSpeed = newEncoderSurface != null &&
                     capabilities?.requiresHighSpeedSession(width, height, fps) == true
+                val mainPhys = mainPhysicalCameraId
+
+                // On logical multi-cameras, prefer the matching primary physical sensor when entering
+                // SESSION_HIGH_SPEED for broader hardware compatibility.
+                if (useHighSpeed &&
+                    mainPhys != null &&
+                    !usingPhysicalHighSpeedOverride &&
+                    mainPhys !in highSpeedRejectedCameraIds
+                ) {
+                    Log.i(TAG, "Promoting high-speed ${width}x${height}@${fps}fps from logical=$activeCameraId to physical=$mainPhys")
+                    openCameraInternal(useBackCamera, overrideCameraId = mainPhys)
+                    onDone?.invoke()
+                    return@post
+                }
+                if (!useHighSpeed && usingPhysicalHighSpeedOverride) {
+                    Log.i(TAG, "Returning from physical high-speed sensor=$activeCameraId to logical camera")
+                    openCameraInternal(useBackCamera, overrideCameraId = null)
+                    onDone?.invoke()
+                    return@post
+                }
+
                 val chosen = if (useHighSpeed) {
                     // Camera2 CONSTRAINED_HIGH_SPEED_VIDEO requires preview & encoder surfaces to share the exact high-speed size
                     Size(width, height)
@@ -225,6 +247,8 @@ class Camera2StreamEngine(
             torchEnabled = false
             currentZoom = 1.0f
             encoderSurface = null
+            usingPhysicalHighSpeedOverride = false
+            mainPhysicalCameraId = null
             releaseMinimapSurface()
             openCameraInternal(useBackCamera)
         }
@@ -308,27 +332,44 @@ class Camera2StreamEngine(
     }
 
     @SuppressLint("MissingPermission")
-    private fun openCameraInternal(back: Boolean) {
+    private fun openCameraInternal(back: Boolean, overrideCameraId: String? = null) {
         closeCameraInternal()
         if (previewTexture == null) return
 
-        val cameraId = selectCameraId(back) ?: run {
+        val cameraId = overrideCameraId ?: selectCameraId(back) ?: run {
             onCameraError("未找到可用的手机摄像头")
             return
         }
+        val isPhysicalOverride = (overrideCameraId != null)
+        usingPhysicalHighSpeedOverride = isPhysicalOverride
 
-        val chars = cameraManager.getCameraCharacteristics(cameraId)
+        val chars = try {
+            cameraManager.getCameraCharacteristics(cameraId)
+        } catch (e: Exception) {
+            if (isPhysicalOverride) {
+                Log.w(TAG, "Physical override $cameraId unavailable (${e.message}); falling back to logical camera")
+                highSpeedRejectedCameraIds.add(cameraId)
+                openCameraInternal(back, overrideCameraId = null)
+                return
+            }
+            onCameraError("无法读取摄像头参数: ${e.message}")
+            return
+        }
         activeCameraId = cameraId
         currentCharacteristics = chars
-        widePhysicalCameraId = detectWidePhysicalCameraId(chars)
-        mainPhysicalCameraId = detectMainPhysicalCameraId(chars)
+        if (!isPhysicalOverride) {
+            widePhysicalCameraId = detectWidePhysicalCameraId(chars)
+            mainPhysicalCameraId = detectMainPhysicalCameraId(chars)
+        }
         Log.i(
             TAG,
-            "Opening cameraId=$cameraId (cameraIdList=${cameraManager.cameraIdList.joinToString(",")}, " +
+            "Opening cameraId=$cameraId (override=$isPhysicalOverride, cameraIdList=${cameraManager.cameraIdList.joinToString(",")}, " +
                 "mainPhysical=$mainPhysicalCameraId, widePhysical=$widePhysicalCameraId)",
         )
-        liveMinimapSupported = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && widePhysicalCameraId != null)
-        if (widePhysicalCameraId != null) {
+        liveMinimapSupported = !isPhysicalOverride &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            widePhysicalCameraId != null
+        if (liveMinimapSupported && widePhysicalCameraId != null) {
             try {
                 val pChars = cameraManager.getCameraCharacteristics(widePhysicalCameraId!!)
                 minimapBufferSize = CameraCapabilities.chooseBestMinimapSize(pChars)
@@ -343,7 +384,9 @@ class Camera2StreamEngine(
         } else {
             rawProfile
         }
-        capabilities = profile
+        if (!isPhysicalOverride) {
+            capabilities = profile
+        }
         hasFlash = profile.hasFlash
         sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         activeArraySize = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
@@ -351,13 +394,19 @@ class Camera2StreamEngine(
         zoomMax = profile.zoomMax
         currentZoom = currentZoom.coerceIn(zoomMin, zoomMax)
 
-        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        val previewSizes = map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
-        val chosenPreview = CameraCapabilities.chooseBestPreviewSize(previewSizes, desiredStreamWidth, desiredStreamHeight)
+        val chosenPreview = if (isPhysicalOverride) {
+            Size(desiredStreamWidth, desiredStreamHeight)
+        } else {
+            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val previewSizes = map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
+            CameraCapabilities.chooseBestPreviewSize(previewSizes, desiredStreamWidth, desiredStreamHeight)
+        }
         currentPreviewSize = chosenPreview
         rebuildPreviewSurface()
         onPreviewSizeChanged(chosenPreview)
-        onCapabilitiesReady(profile, chosenPreview)
+        if (!isPhysicalOverride) {
+            onCapabilitiesReady(profile, chosenPreview)
+        }
 
         try {
             cameraManager.openCamera(
@@ -419,7 +468,13 @@ class Camera2StreamEngine(
                 onCameraError("打开摄像头失败: ${e.message}")
             }
         } catch (e: Exception) {
-            onCameraError("打开摄像头失败: ${e.message}")
+            if (isPhysicalOverride) {
+                Log.w(TAG, "openCamera($cameraId) failed (${e.message}); falling back to logical camera")
+                highSpeedRejectedCameraIds.add(cameraId)
+                openCameraInternal(back, overrideCameraId = null)
+            } else {
+                onCameraError("打开摄像头失败: ${e.message}")
+            }
         }
     }
 
@@ -648,8 +703,32 @@ class Camera2StreamEngine(
             val template = if (enc != null) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
             val builder = device.createCaptureRequest(template)
             targets.forEach { builder.addTarget(it) }
+            val regularRange = capabilities?.chooseRegularFpsRange(
+                desiredStreamWidth,
+                desiredStreamHeight,
+                targetFps,
+            ) ?: android.util.Range(targetFps, targetFps)
+            builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, regularRange)
             requestBuilder = builder
-            device.createCaptureSession(targets, callback, bgHandler)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                val configs = targets.map { OutputConfiguration(it) }
+                val sessionParams = device.createCaptureRequest(template).apply {
+                    set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, regularRange)
+                }.build()
+                val sessionConfig = SessionConfiguration(
+                    SessionConfiguration.SESSION_REGULAR,
+                    configs,
+                    { r -> bgHandler?.post(r) ?: r.run() },
+                    callback,
+                ).apply {
+                    sessionParameters = sessionParams
+                }
+                Log.i(TAG, "Configuring SESSION_REGULAR camera=$activeCameraId ${desiredStreamWidth}x${desiredStreamHeight} fpsRange=$regularRange")
+                device.createCaptureSession(sessionConfig)
+            } else {
+                device.createCaptureSession(targets, callback, bgHandler)
+            }
         } catch (e: Exception) {
             if (mini != null) {
                 liveMinimapSupported = false
@@ -678,7 +757,11 @@ class Camera2StreamEngine(
                     hasRecorderSurface = encoderSurface?.isValid == true,
                 ) ?: android.util.Range(targetFps, targetFps)
             } else {
-                CameraCapabilities.chooseBestFpsRange(
+                capabilities?.chooseRegularFpsRange(
+                    desiredStreamWidth,
+                    desiredStreamHeight,
+                    targetFps,
+                ) ?: CameraCapabilities.chooseBestFpsRange(
                     targetFps,
                     capabilities?.fpsRanges.orEmpty(),
                 )
@@ -721,13 +804,17 @@ class Camera2StreamEngine(
         configuringHighSpeed = false
         lastHighSpeedAttemptMs = 0L
         activeCameraId?.let { highSpeedRejectedCameraIds.add(it) }
+        if (usingPhysicalHighSpeedOverride) {
+            selectCameraId(useBackCamera)?.let { highSpeedRejectedCameraIds.add(it) }
+        }
+        usingPhysicalHighSpeedOverride = false
         val safeFps = capabilities?.maxRegularFps() ?: 30
         capabilities = capabilities?.withoutHighSpeed()
         targetFps = safeFps
         Log.w(TAG, "$reason; disabling high-speed on camera=$activeCameraId and reopening at ${safeFps}fps")
         closeCameraInternal()
         onHighSpeedFallback(safeFps, true)
-        bgHandler?.postDelayed({ openCameraInternal(useBackCamera) }, 180L)
+        bgHandler?.postDelayed({ openCameraInternal(useBackCamera, overrideCameraId = null) }, 180L)
     }
 
     private fun closeCameraInternal() {
