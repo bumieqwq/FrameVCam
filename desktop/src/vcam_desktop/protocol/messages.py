@@ -128,6 +128,7 @@ class HelloMessage:
 @dataclass(slots=True)
 class StatusMessage:
     fps: float = 0.0
+    target_fps: int = 0
     bitrate_kbps: int = 0
     facing: str = "back"
     torch: bool = False
@@ -141,6 +142,7 @@ class StatusMessage:
         return json.dumps(
             {
                 "fps": round(self.fps, 1),
+                "target_fps": self.target_fps,
                 "bitrate_kbps": self.bitrate_kbps,
                 "facing": self.facing,
                 "torch": self.torch,
@@ -161,6 +163,7 @@ class StatusMessage:
             rot_mode = "auto"
         return cls(
             fps=float(obj.get("fps", 0.0)),
+            target_fps=int(obj.get("target_fps", 0)),
             bitrate_kbps=int(obj.get("bitrate_kbps", 0)),
             facing=str(obj.get("facing", "back")),
             torch=bool(obj.get("torch", False)),

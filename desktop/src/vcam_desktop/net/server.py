@@ -53,6 +53,7 @@ class VcamTcpServer:
         self._accept_thread: threading.Thread | None = None
 
         self._client_lock = threading.Lock()
+        self._send_lock = threading.Lock()
         self._client_sock: socket.socket | None = None
         self._client_addr: str = ""
         self._client_gen = 0
@@ -114,8 +115,9 @@ class VcamTcpServer:
     def _send_raw(self, data: bytes) -> bool:
         with self._client_lock:
             sock = self._client_sock
-            if sock is None:
-                return False
+        if sock is None:
+            return False
+        with self._send_lock:
             try:
                 sock.sendall(data)
                 return True
@@ -236,10 +238,8 @@ class VcamTcpServer:
             if self._callbacks.on_video_frame:
                 self._callbacks.on_video_frame(pkt.payload, pkt.rotation_deg, pkt.is_keyframe)
         elif pkt.msg_type == MsgType.HEARTBEAT:
-            try:
-                sock.sendall(pack_frame(MsgType.HEARTBEAT, pkt.payload))
-            except OSError:
-                pass
+            # Always serialize outbound writes through _send_raw to prevent interleaving with CONTROL frames
+            self._send_raw(pack_frame(MsgType.HEARTBEAT, pkt.payload))
         elif pkt.msg_type == MsgType.STATUS:
             try:
                 status = StatusMessage.from_bytes(pkt.payload)

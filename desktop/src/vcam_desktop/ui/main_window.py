@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 
@@ -19,6 +20,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QSlider,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -36,7 +38,7 @@ from vcam_desktop.media import (
 )
 from vcam_desktop.media.pipeline import orient_frame
 from vcam_desktop.media.test_source import SyntheticH264Streamer
-from vcam_desktop.net import ClientCallbacks, VcamTcpServer, get_lan_ips
+from vcam_desktop.net import ClientCallbacks, NetworkInterface, VcamTcpServer, get_network_interfaces
 from vcam_desktop.protocol import ControlCommand, DeviceCapabilities, HelloMessage, StatusMessage
 from vcam_desktop.ui.crop_canvas import CropCanvas
 from vcam_desktop.ui.icons import icon_size, load_icon
@@ -51,6 +53,8 @@ OUTPUT_PRESETS: list[tuple[str, int, int]] = [
     ("960 x 540 (省流)", 960, 540),
     ("640 x 480 (4:3)", 640, 480),
 ]
+
+ZOOM_SLIDER_MAX = 1000
 
 
 def _format_res_label(w: int, h: int) -> str:
@@ -68,6 +72,21 @@ def _format_res_label(w: int, h: int) -> str:
     return f"{tag} ({w}x{h})"
 
 
+def _zoom_to_slider(ratio: float, z_min: float, z_max: float) -> int:
+    if z_max <= z_min + 1e-4:
+        return 0
+    clamped = max(z_min, min(z_max, ratio))
+    pos = math.log(clamped / z_min) / math.log(z_max / z_min)
+    return max(0, min(ZOOM_SLIDER_MAX, int(round(pos * ZOOM_SLIDER_MAX))))
+
+
+def _slider_to_zoom(pos: int, z_min: float, z_max: float) -> float:
+    if z_max <= z_min + 1e-4:
+        return z_min
+    t = max(0.0, min(1.0, pos / float(ZOOM_SLIDER_MAX)))
+    return round(z_min * ((z_max / z_min) ** t), 2)
+
+
 class MainWindow(QMainWindow):
     """VCam Desktop primary window (Windows & macOS 12.7 x86_64)."""
 
@@ -83,10 +102,11 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle("VCam Desktop - 无线虚拟摄像头")
         self.setWindowIcon(load_icon("videocam-outline", "#38BDF8", 24))
-        self.resize(1200, 760)
+        self.resize(1220, 780)
         self.setStyleSheet(DARK_STYLESHEET)
 
         # Runtime state
+        self._interfaces: list[NetworkInterface] = []
         self._frame_buf = LatestFrameBuffer()
         self._transform_lock = threading.Lock()
         self._transform = TransformConfig(
@@ -128,6 +148,11 @@ class MainWindow(QMainWindow):
         self._last_source_size: tuple[int, int] = (0, 0)
         self._remote_rot_mode: str = "auto"
         self._remote_rot_deg: int = 0
+        self._remote_zoom_min: float = 1.0
+        self._remote_zoom_max: float = 4.0
+        self._remote_zoom_val: float = 1.0
+        self._pending_zoom_send: float | None = None
+        self._dragging_zoom_slider = False
         self._syncing_remote_ui = False
 
         self._rx_frame_count = 0
@@ -139,6 +164,11 @@ class MainWindow(QMainWindow):
         self._bind_signals()
         self._refresh_ips()
         self._apply_config_to_controls()
+
+        self._zoom_throttle_timer = QTimer(self)
+        self._zoom_throttle_timer.setInterval(75)
+        self._zoom_throttle_timer.setSingleShot(True)
+        self._zoom_throttle_timer.timeout.connect(self._flush_pending_zoom)
 
         self._ui_timer = QTimer(self)
         self._ui_timer.timeout.connect(self._on_ui_tick)
@@ -164,13 +194,14 @@ class MainWindow(QMainWindow):
         self._wifi_icon_label.setPixmap(load_icon("wifi-off", "#94A3B8", 20).pixmap(20, 20))
         top_layout.addWidget(self._wifi_icon_label)
 
-        top_layout.addWidget(QLabel("本机 IP:"))
+        top_layout.addWidget(QLabel("本机网卡:"))
         self._ip_combo = QComboBox()
-        self._ip_combo.setMinimumWidth(145)
+        self._ip_combo.setMinimumWidth(235)
+        self._ip_combo.setMaximumWidth(320)
         top_layout.addWidget(self._ip_combo)
 
         self._refresh_ip_btn = QPushButton()
-        self._refresh_ip_btn.setToolTip("刷新本机局域网 IP 列表")
+        self._refresh_ip_btn.setToolTip("刷新本机网卡与 IP 列表")
         self._refresh_ip_btn.setIcon(load_icon("refresh", "#E2E8F0", 18))
         self._refresh_ip_btn.setIconSize(icon_size(18))
         self._refresh_ip_btn.setFixedWidth(36)
@@ -242,7 +273,7 @@ class MainWindow(QMainWindow):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setFixedWidth(360)
+        scroll.setFixedWidth(366)
         sidebar = QWidget()
         side_layout = QVBoxLayout(sidebar)
         side_layout.setContentsMargins(0, 0, 6, 0)
@@ -321,9 +352,8 @@ class MainWindow(QMainWindow):
         return card
 
     def _build_remote_card(self) -> QFrame:
-        card, v = self._make_card("手机采集联动控制 (自动识别规格)", "tune")
+        card, v = self._make_card("手机采集联动控制 (双向实时同步)", "tune")
 
-        # Dynamic phone resolution / FPS / bitrate synced from HELLO capabilities
         r1 = QHBoxLayout()
         r1.addWidget(QLabel("手机分辨率"))
         self._remote_res_combo = QComboBox()
@@ -340,7 +370,6 @@ class MainWindow(QMainWindow):
         r2.addWidget(self._remote_br_combo, 1)
         v.addLayout(r2)
 
-        # Phone rotation mode (auto / manual) & zoom
         r3 = QHBoxLayout()
         self._remote_rot_mode_btn = QPushButton("方向: 自动挡")
         self._remote_rot_mode_btn.setCheckable(True)
@@ -348,7 +377,7 @@ class MainWindow(QMainWindow):
         self._remote_rot_mode_btn.setIcon(load_icon("screen-rotation", "#FFFFFF", 16))
         self._remote_rot_mode_btn.setIconSize(icon_size(16))
 
-        self._remote_rot_step_btn = QPushButton("手动 0°")
+        self._remote_rot_step_btn = QPushButton("当前 0°")
         self._remote_rot_step_btn.setToolTip("手动挡下切换手机输出旋转角 (0/90/180/270°)")
         self._remote_rot_step_btn.setIcon(load_icon("rotate-right", "#E2E8F0", 16))
         self._remote_rot_step_btn.setIconSize(icon_size(16))
@@ -357,11 +386,24 @@ class MainWindow(QMainWindow):
         r3.addWidget(self._remote_rot_step_btn)
         v.addLayout(r3)
 
-        r4 = QHBoxLayout()
-        r4.addWidget(QLabel("手机变焦"))
-        self._remote_zoom_combo = QComboBox()
-        r4.addWidget(self._remote_zoom_combo, 1)
-        v.addLayout(r4)
+        # Continuous logarithmic zoom slider + readout + quick preset buttons
+        z_hdr = QHBoxLayout()
+        z_hdr.addWidget(QLabel("连续变焦"))
+        z_hdr.addStretch(1)
+        self._remote_zoom_lbl = QLabel("1.0x")
+        self._remote_zoom_lbl.setStyleSheet("color: #38BDF8; font-weight: 600;")
+        z_hdr.addWidget(self._remote_zoom_lbl)
+        v.addLayout(z_hdr)
+
+        self._remote_zoom_slider = QSlider(Qt.Orientation.Horizontal)
+        self._remote_zoom_slider.setRange(0, ZOOM_SLIDER_MAX)
+        self._remote_zoom_slider.setValue(0)
+        v.addWidget(self._remote_zoom_slider)
+
+        self._zoom_preset_row = QHBoxLayout()
+        self._zoom_preset_row.setSpacing(6)
+        self._zoom_preset_buttons: list[QPushButton] = []
+        v.addLayout(self._zoom_preset_row)
 
         row = QHBoxLayout()
         self._switch_cam_btn = QPushButton("切镜头")
@@ -383,7 +425,7 @@ class MainWindow(QMainWindow):
         row.addWidget(self._keyframe_btn)
         v.addLayout(row)
 
-        self._remote_info_lbl = QLabel("连接手机后自动识别该镜头支持的分辨率、帧率与变焦档位")
+        self._remote_info_lbl = QLabel("连接手机后自动识别该镜头支持的分辨率、帧率与连续变焦范围")
         self._remote_info_lbl.setObjectName("MutedLabel")
         self._remote_info_lbl.setWordWrap(True)
         v.addWidget(self._remote_info_lbl)
@@ -448,7 +490,7 @@ class MainWindow(QMainWindow):
         self._sim_btn.setIconSize(icon_size(17))
         v.addWidget(self._sim_btn)
 
-        tip = QLabel("无需手机即可测试 TCP+H.264 解码、规格联动热切换、选框裁剪与虚拟摄像头输出。")
+        tip = QLabel("无需手机即可测试 TCP+H.264 解码、规格/变焦双向联动、选框裁剪与虚拟摄像头输出。")
         tip.setObjectName("MutedLabel")
         tip.setWordWrap(True)
         v.addWidget(tip)
@@ -456,6 +498,7 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ Signals & Config
     def _bind_signals(self) -> None:
+        self._ip_combo.currentIndexChanged.connect(self._on_ip_combo_changed)
         self._refresh_ip_btn.clicked.connect(self._refresh_ips)
         self._copy_btn.clicked.connect(self._copy_endpoint)
         self._qr_btn.clicked.connect(self._open_qr_dialog)
@@ -482,7 +525,10 @@ class MainWindow(QMainWindow):
         self._remote_br_combo.currentIndexChanged.connect(self._on_remote_stream_config_changed)
         self._remote_rot_mode_btn.clicked.connect(self._on_remote_rot_mode_toggled)
         self._remote_rot_step_btn.clicked.connect(self._on_remote_rot_step_clicked)
-        self._remote_zoom_combo.currentIndexChanged.connect(self._on_remote_zoom_changed)
+
+        self._remote_zoom_slider.sliderPressed.connect(self._on_zoom_slider_pressed)
+        self._remote_zoom_slider.sliderReleased.connect(self._on_zoom_slider_released)
+        self._remote_zoom_slider.valueChanged.connect(self._on_zoom_slider_changed)
 
         self._switch_cam_btn.clicked.connect(
             lambda: self._server.send_control(ControlCommand.switch_camera())
@@ -522,24 +568,56 @@ class MainWindow(QMainWindow):
         self._canvas.set_aspect_mode(self._cfg.aspect_mode, adjust_now=False)
         self._canvas.set_crop_rect(self._transform.crop, emit_signal=False)
 
+    def _selected_ip(self) -> str:
+        ip = self._ip_combo.currentData()
+        if ip:
+            return str(ip)
+        return self._interfaces[0].ip if self._interfaces else "127.0.0.1"
+
+    def _select_ip(self, target_ip: str) -> None:
+        for i in range(self._ip_combo.count()):
+            if self._ip_combo.itemData(i) == target_ip:
+                self._ip_combo.setCurrentIndex(i)
+                self._cfg.last_host = target_ip
+                return
+
+    def _on_ip_combo_changed(self) -> None:
+        ip = self._ip_combo.currentData()
+        if ip:
+            self._cfg.last_host = str(ip)
+
     def _refresh_ips(self) -> None:
-        current = self._ip_combo.currentText()
-        ips = get_lan_ips()
+        preferred = self._ip_combo.currentData() or self._cfg.last_host
+        self._interfaces = get_network_interfaces()
+        self._ip_combo.blockSignals(True)
         self._ip_combo.clear()
-        for ip in ips:
-            self._ip_combo.addItem(ip)
-        if current in ips:
-            self._ip_combo.setCurrentText(current)
+        for iface in self._interfaces:
+            self._ip_combo.addItem(iface.display_label, iface.ip)
+        if preferred:
+            for i in range(self._ip_combo.count()):
+                if self._ip_combo.itemData(i) == preferred:
+                    self._ip_combo.setCurrentIndex(i)
+                    break
+        self._ip_combo.blockSignals(False)
+        if self._ip_combo.currentData():
+            self._cfg.last_host = str(self._ip_combo.currentData())
 
     def _copy_endpoint(self) -> None:
-        endpoint = f"{self._ip_combo.currentText()}:{self._port_spin.value()}"
+        endpoint = f"{self._selected_ip()}:{self._port_spin.value()}"
         QGuiApplication.clipboard().setText(endpoint)
         self._status_left.setText(f"已复制连接地址: {endpoint}")
 
     def _open_qr_dialog(self) -> None:
         if not self._server.is_running:
             self._toggle_server()
-        dlg = QrConnectDialog(self._ip_combo.currentText(), self._port_spin.value(), self)
+        self._refresh_ips()
+        dlg = QrConnectDialog(
+            host=self._selected_ip(),
+            port=self._port_spin.value(),
+            parent=self,
+            interfaces=self._interfaces,
+        )
+        dlg.host_selected.connect(self._select_ip)
         dlg.exec()
 
     def _set_view_mode(self, output_only: bool) -> None:
@@ -555,12 +633,14 @@ class MainWindow(QMainWindow):
             self._remote_br_combo,
             self._remote_rot_mode_btn,
             self._remote_rot_step_btn,
-            self._remote_zoom_combo,
+            self._remote_zoom_slider,
             self._switch_cam_btn,
             self._torch_btn,
             self._keyframe_btn,
         ):
             w.setEnabled(enabled)
+        for btn in self._zoom_preset_buttons:
+            btn.setEnabled(enabled)
 
     # ------------------------------------------------------------------ Server & Decoder
     def _toggle_server(self) -> None:
@@ -597,7 +677,7 @@ class MainWindow(QMainWindow):
         self._conn_badge.setObjectName("StatusBadgeWarn")
         self._port_spin.setEnabled(False)
         self._repolish(self._server_btn, self._conn_badge)
-        self._status_left.setText(f"正在监听 {self._ip_combo.currentText()}:{bound}")
+        self._status_left.setText(f"正在监听 {self._selected_ip()}:{bound}")
 
     def _on_video_config(self, sps_pps: bytes) -> None:
         self._decoder.configure(sps_pps)
@@ -627,7 +707,7 @@ class MainWindow(QMainWindow):
         self._source_res_text = "-"
         self._last_source_size = (0, 0)
         self._set_remote_controls_enabled(False)
-        self._remote_info_lbl.setText("连接手机后自动识别该镜头支持的分辨率、帧率与变焦档位")
+        self._remote_info_lbl.setText("连接手机后自动识别该镜头支持的分辨率、帧率与连续变焦范围")
         if self._server.is_running:
             self._wifi_icon_label.setPixmap(load_icon("wifi", "#38BDF8", 20).pixmap(20, 20))
             self._conn_badge.setText(f"等待连接 :{self._server.bound_port}")
@@ -636,7 +716,6 @@ class MainWindow(QMainWindow):
             self._status_left.setText(f"客户端已断开: {peer}，等待重连")
 
     def _on_hello(self, msg: HelloMessage) -> None:
-        # Reset H.264 decoder cleanly whenever phone hot-reconfigures resolution
         new_size = (msg.width, msg.height)
         if self._last_source_size != (0, 0) and self._last_source_size != new_size:
             self._decoder.reset()
@@ -648,6 +727,28 @@ class MainWindow(QMainWindow):
         self._status_left.setText(
             f"已连接: {msg.device} ({msg.width}x{msg.height} @ {msg.fps}fps {msg.bitrate_kbps // 1000}M)"
         )
+
+    def _select_combo_value(self, combo: QComboBox, target) -> None:
+        for i in range(combo.count()):
+            if combo.itemData(i) == target:
+                combo.setCurrentIndex(i)
+                return
+
+    def _rebuild_zoom_preset_buttons(self, presets: list[float]) -> None:
+        while self._zoom_preset_row.count():
+            item = self._zoom_preset_row.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self._zoom_preset_buttons.clear()
+
+        for z in presets:
+            btn = QPushButton(f"{z:g}x")
+            btn.setFixedHeight(26)
+            btn.setEnabled(bool(self._connected_device))
+            btn.clicked.connect(lambda _checked=False, val=float(z): self._apply_quick_zoom(val))
+            self._zoom_preset_row.addWidget(btn)
+            self._zoom_preset_buttons.append(btn)
 
     def _populate_remote_capabilities(self, msg: HelloMessage) -> None:
         caps = msg.capabilities or DeviceCapabilities(
@@ -664,10 +765,7 @@ class MainWindow(QMainWindow):
                 res_list.append((msg.width, msg.height))
             for w, h in res_list:
                 self._remote_res_combo.addItem(_format_res_label(w, h), (w, h))
-            for i in range(self._remote_res_combo.count()):
-                if self._remote_res_combo.itemData(i) == (msg.width, msg.height):
-                    self._remote_res_combo.setCurrentIndex(i)
-                    break
+            self._select_combo_value(self._remote_res_combo, (msg.width, msg.height))
 
             self._remote_fps_combo.clear()
             fps_list = list(caps.fps)
@@ -676,9 +774,7 @@ class MainWindow(QMainWindow):
                 fps_list.sort()
             for fps in fps_list:
                 self._remote_fps_combo.addItem(f"{fps} FPS", fps)
-            idx = self._remote_fps_combo.findData(msg.fps)
-            if idx >= 0:
-                self._remote_fps_combo.setCurrentIndex(idx)
+            self._select_combo_value(self._remote_fps_combo, msg.fps)
 
             self._remote_br_combo.clear()
             br_list = list(caps.bitrates_kbps)
@@ -688,23 +784,12 @@ class MainWindow(QMainWindow):
             for br in br_list:
                 label = f"{br / 1000:.1f}M" if br % 1000 else f"{br // 1000}M"
                 self._remote_br_combo.addItem(label, br)
-            idx = self._remote_br_combo.findData(msg.bitrate_kbps)
-            if idx >= 0:
-                self._remote_br_combo.setCurrentIndex(idx)
+            self._select_combo_value(self._remote_br_combo, msg.bitrate_kbps)
 
-            self._remote_zoom_combo.clear()
-            for z in caps.zoom_presets:
-                self._remote_zoom_combo.addItem(f"{z:g}x", float(z))
-            # Pick nearest preset
-            best_i = 0
-            best_diff = 999.0
-            for i in range(self._remote_zoom_combo.count()):
-                diff = abs(float(self._remote_zoom_combo.itemData(i)) - msg.zoom)
-                if diff < best_diff:
-                    best_diff = diff
-                    best_i = i
-            if self._remote_zoom_combo.count() > 0:
-                self._remote_zoom_combo.setCurrentIndex(best_i)
+            self._remote_zoom_min = max(0.3, float(caps.zoom_min))
+            self._remote_zoom_max = max(self._remote_zoom_min, float(caps.zoom_max))
+            self._rebuild_zoom_preset_buttons(caps.zoom_presets)
+            self._sync_zoom_ui(msg.zoom)
 
             self._update_remote_rot_ui(msg.rotation_mode, msg.rotation)
 
@@ -716,10 +801,17 @@ class MainWindow(QMainWindow):
 
             lens_label = "后置摄像头" if msg.facing == "back" else "前置摄像头"
             self._remote_info_lbl.setText(
-                f"当前镜头: {lens_label} | 支持变焦 {caps.zoom_min:g}x~{caps.zoom_max:g}x (修改即热切换不断连)"
+                f"当前镜头: {lens_label} | 连续变焦 {self._remote_zoom_min:g}x~{self._remote_zoom_max:g}x"
             )
         finally:
             self._syncing_remote_ui = False
+
+    def _sync_zoom_ui(self, zoom_ratio: float) -> None:
+        self._remote_zoom_val = max(self._remote_zoom_min, min(self._remote_zoom_max, float(zoom_ratio)))
+        self._remote_zoom_lbl.setText(f"{self._remote_zoom_val:.1f}x")
+        if not self._dragging_zoom_slider:
+            pos = _zoom_to_slider(self._remote_zoom_val, self._remote_zoom_min, self._remote_zoom_max)
+            self._remote_zoom_slider.setValue(pos)
 
     def _update_remote_rot_ui(self, mode: str, deg: int) -> None:
         self._remote_rot_mode = "manual" if mode == "manual" else "auto"
@@ -738,6 +830,7 @@ class MainWindow(QMainWindow):
             self._remote_rot_step_btn.setEnabled(bool(self._connected_device))
 
     def _on_status(self, st: StatusMessage) -> None:
+        """Full bidirectional sync whenever the phone modifies any parameter locally."""
         self._syncing_remote_ui = True
         try:
             self._torch_btn.setChecked(st.torch)
@@ -745,8 +838,14 @@ class MainWindow(QMainWindow):
                 load_icon("flash-on" if st.torch else "flash-off", "#FFFFFF" if st.torch else "#E2E8F0", 17)
             )
             self._update_remote_rot_ui(st.rotation_mode, st.rotation)
+            self._sync_zoom_ui(st.zoom)
             if st.width > 0 and st.height > 0:
                 self._source_res_text = f"{st.width}x{st.height}"
+                self._select_combo_value(self._remote_res_combo, (st.width, st.height))
+            if st.target_fps > 0:
+                self._select_combo_value(self._remote_fps_combo, st.target_fps)
+            if st.bitrate_kbps > 0:
+                self._select_combo_value(self._remote_br_combo, st.bitrate_kbps)
         finally:
             self._syncing_remote_ui = False
 
@@ -781,12 +880,39 @@ class MainWindow(QMainWindow):
         self._update_remote_rot_ui("manual", next_deg)
         self._server.send_control(ControlCommand.set_rotation_mode("manual", next_deg))
 
-    def _on_remote_zoom_changed(self) -> None:
+    def _on_zoom_slider_pressed(self) -> None:
+        self._dragging_zoom_slider = True
+
+    def _on_zoom_slider_released(self) -> None:
+        self._dragging_zoom_slider = False
+        self._flush_pending_zoom()
+
+    def _on_zoom_slider_changed(self, value: int) -> None:
         if self._syncing_remote_ui or not self._connected_device:
             return
-        ratio = self._remote_zoom_combo.currentData()
-        if ratio is not None:
-            self._server.send_control(ControlCommand.set_zoom(float(ratio)))
+        zoom = _slider_to_zoom(value, self._remote_zoom_min, self._remote_zoom_max)
+        self._remote_zoom_val = zoom
+        self._remote_zoom_lbl.setText(f"{zoom:.1f}x")
+        self._pending_zoom_send = zoom
+        if not self._zoom_throttle_timer.isActive():
+            self._zoom_throttle_timer.start()
+
+    def _flush_pending_zoom(self) -> None:
+        if self._pending_zoom_send is not None and self._connected_device:
+            val = self._pending_zoom_send
+            self._pending_zoom_send = None
+            self._server.send_control(ControlCommand.set_zoom(val))
+
+    def _apply_quick_zoom(self, ratio: float) -> None:
+        if not self._connected_device:
+            return
+        self._syncing_remote_ui = True
+        try:
+            self._sync_zoom_ui(ratio)
+        finally:
+            self._syncing_remote_ui = False
+        self._pending_zoom_send = None
+        self._server.send_control(ControlCommand.set_zoom(ratio))
 
     def _on_torch_toggled(self, checked: bool) -> None:
         if self._syncing_remote_ui:
@@ -997,6 +1123,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._ui_timer.stop()
+        self._zoom_throttle_timer.stop()
         self._stop_synthetic_stream()
         self._stop_vcam()
         self._server.stop()
