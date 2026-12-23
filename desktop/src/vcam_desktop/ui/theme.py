@@ -176,4 +176,80 @@ QStatusBar {
     color: #94A3B8;
     border-top: 1px solid #1E293B;
 }
+
+QTabWidget#SideTabs::pane {
+    border: none;
+    background: transparent;
+    margin-top: 6px;
+}
+
+QTabWidget#SideTabs > QTabBar::tab {
+    background-color: #111827;
+    color: #94A3B8;
+    border: 1px solid #1E293B;
+    border-radius: 7px;
+    padding: 7px 14px;
+    margin-right: 6px;
+    font-weight: 600;
+    font-size: 12px;
+}
+
+QTabWidget#SideTabs > QTabBar::tab:selected {
+    background-color: #1D4ED8;
+    border-color: #3B82F6;
+    color: #FFFFFF;
+}
+
+QTabWidget#SideTabs > QTabBar::tab:hover:!selected {
+    background-color: #1E293B;
+    color: #E2E8F0;
+}
+
+QPushButton#ChipBtn {
+    background-color: #111827;
+    color: #CBD5E1;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 4px 9px;
+    font-size: 12px;
+}
+
+QPushButton#ChipBtn:checked {
+    background-color: #0284C7;
+    border-color: #38BDF8;
+    color: #FFFFFF;
+}
+
+QLabel#ProtoBadgeUdp {
+    background-color: #052E16;
+    color: #22C55E;
+    border: 1px solid #166534;
+    border-radius: 5px;
+    padding: 2px 7px;
+    font-weight: 700;
+    font-family: Consolas, monospace;
+    font-size: 11px;
+}
+
+QLabel#ProtoBadgeTcp {
+    background-color: #0C1F38;
+    color: #38BDF8;
+    border: 1px solid #0369A1;
+    border-radius: 5px;
+    padding: 2px 7px;
+    font-weight: 700;
+    font-family: Consolas, monospace;
+    font-size: 11px;
+}
+
+QLabel#ProtoBadgeIdle {
+    background-color: #1E293B;
+    color: #94A3B8;
+    border: 1px solid #334155;
+    border-radius: 5px;
+    padding: 2px 7px;
+    font-weight: 700;
+    font-family: Consolas, monospace;
+    font-size: 11px;
+}
 """

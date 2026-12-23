@@ -53,4 +53,18 @@ class PrefsRepository(context: Context) {
     var minimapYFrac: Float
         get() = prefs.getFloat("minimap_y_frac", -1f)
         set(value) = prefs.edit().putFloat("minimap_y_frac", value).apply()
+
+    var transportMode: String
+        get() = prefs.getString("transport_mode", "auto") ?: "auto"
+        set(value) = prefs.edit().putString(
+            "transport_mode",
+            if (value in listOf("auto", "udp", "tcp")) value else "auto",
+        ).apply()
+
+    var bitrateMode: String
+        get() = prefs.getString("bitrate_mode", "auto") ?: "auto"
+        set(value) = prefs.edit().putString(
+            "bitrate_mode",
+            if (value == "manual") "manual" else "auto",
+        ).apply()
 }

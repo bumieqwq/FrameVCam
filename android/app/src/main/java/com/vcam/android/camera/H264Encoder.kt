@@ -72,6 +72,20 @@ class H264Encoder(
         }
     }
 
+    /** Runtime ABR bitrate adjustment without restarting MediaCodec or Camera2 session. */
+    fun updateBitrateBps(newBitrateBps: Int) {
+        val mc = codec ?: return
+        val safeBps = newBitrateBps.coerceIn(500_000, 30_000_000)
+        try {
+            val params = Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, safeBps)
+            }
+            mc.setParameters(params)
+        } catch (e: Exception) {
+            Log.w(TAG, "updateBitrateBps failed: ${e.message}")
+        }
+    }
+
     fun stop() {
         running.set(false)
         drainThread?.join(1200)

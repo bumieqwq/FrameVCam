@@ -1,14 +1,16 @@
-"""Threaded TCP server accepting wireless Android VCAM v1 streams."""
+"""Hybrid TCP-control + UDP-media server accepting wireless Android VCAM v1 streams."""
 
 from __future__ import annotations
 
 import logging
+import random
 import socket
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from vcam_desktop.net.udp_media import UdpMediaServer
 from vcam_desktop.protocol import (
     ControlCommand,
     FrameParser,
@@ -34,7 +36,7 @@ class ClientCallbacks:
 
 
 class VcamTcpServer:
-    """Single-active-client TCP server with preemption on reconnect and control channel."""
+    """Single-active-client TCP control server paired with an optional UDP media receiver."""
 
     def __init__(
         self,
@@ -42,11 +44,13 @@ class VcamTcpServer:
         port: int = 9000,
         callbacks: ClientCallbacks | None = None,
         heartbeat_timeout_sec: float = 10.0,
+        enable_udp: bool = True,
     ) -> None:
         self._host = host
         self._port = port
         self._callbacks = callbacks or ClientCallbacks()
         self._heartbeat_timeout = heartbeat_timeout_sec
+        self._enable_udp = enable_udp
 
         self._running = False
         self._server_sock: socket.socket | None = None
@@ -57,6 +61,10 @@ class VcamTcpServer:
         self._client_sock: socket.socket | None = None
         self._client_addr: str = ""
         self._client_gen = 0
+        self._udp_server = UdpMediaServer(
+            on_video_frame=self._on_udp_video_frame,
+            on_request_keyframe=self._on_udp_pli_request,
+        )
 
     @property
     def is_running(self) -> bool:
@@ -67,6 +75,14 @@ class VcamTcpServer:
         if self._server_sock is not None:
             return int(self._server_sock.getsockname()[1])
         return self._port
+
+    @property
+    def udp_port(self) -> int:
+        return self._udp_server.bound_port
+
+    @property
+    def udp_loss_pct(self) -> float:
+        return self._udp_server.loss_pct
 
     @property
     def connected_peer(self) -> str:
@@ -86,6 +102,14 @@ class VcamTcpServer:
         sock.settimeout(0.5)
 
         self._server_sock = sock
+        bound = int(sock.getsockname()[1])
+
+        if self._enable_udp:
+            try:
+                self._udp_server.start(self._host, bound)
+            except OSError as exc:
+                logger.warning("UDP media listener unavailable on port %d (%s); using TCP only", bound, exc)
+
         self._running = True
         self._accept_thread = threading.Thread(
             target=self._accept_loop,
@@ -93,10 +117,11 @@ class VcamTcpServer:
             daemon=True,
         )
         self._accept_thread.start()
-        return self.bound_port
+        return bound
 
     def stop(self) -> None:
         self._running = False
+        self._udp_server.stop()
         self._close_active_client()
         if self._server_sock is not None:
             try:
@@ -111,6 +136,13 @@ class VcamTcpServer:
     def send_control(self, command: ControlCommand) -> bool:
         frame = pack_frame(MsgType.CONTROL, command.to_bytes())
         return self._send_raw(frame)
+
+    def _on_udp_video_frame(self, payload: bytes, rotation_deg: int, is_keyframe: bool) -> None:
+        if self._callbacks.on_video_frame:
+            self._callbacks.on_video_frame(payload, rotation_deg, is_keyframe)
+
+    def _on_udp_pli_request(self) -> None:
+        self.send_control(ControlCommand.request_keyframe())
 
     def _send_raw(self, data: bytes) -> bool:
         with self._client_lock:
@@ -185,6 +217,11 @@ class VcamTcpServer:
         parser = FrameParser()
         last_activity = time.monotonic()
 
+        if self._udp_server.is_running and self._udp_server.bound_port > 0:
+            session_id = random.randint(1, 0xFFFE)
+            self._udp_server.set_session(session_id)
+            self.send_control(ControlCommand.udp_ready(self._udp_server.bound_port, session_id))
+
         if self._callbacks.on_connected:
             self._callbacks.on_connected(peer)
 
@@ -238,7 +275,6 @@ class VcamTcpServer:
             if self._callbacks.on_video_frame:
                 self._callbacks.on_video_frame(pkt.payload, pkt.rotation_deg, pkt.is_keyframe)
         elif pkt.msg_type == MsgType.HEARTBEAT:
-            # Always serialize outbound writes through _send_raw to prevent interleaving with CONTROL frames
             self._send_raw(pack_frame(MsgType.HEARTBEAT, pkt.payload))
         elif pkt.msg_type == MsgType.STATUS:
             try:
