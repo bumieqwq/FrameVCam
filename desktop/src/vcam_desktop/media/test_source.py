@@ -98,6 +98,7 @@ class SyntheticH264Streamer:
 
         self._state_lock = threading.Lock()
         self._reconfig_needed = False
+        self._status_dirty = False
         self._running = False
         self._thread: threading.Thread | None = None
 
@@ -221,8 +222,10 @@ class SyntheticH264Streamer:
                 self._reconfig_needed = True
             elif cmd == "set_zoom":
                 self._zoom = float(obj.get("ratio", 1.0))
+                self._status_dirty = True
             elif cmd == "set_torch":
                 self._torch = bool(obj.get("enabled", False))
+                self._status_dirty = True
             elif cmd == "switch_camera":
                 self._facing = "front" if self._facing == "back" else "back"
                 if self._facing == "front":
@@ -258,6 +261,8 @@ class SyntheticH264Streamer:
                 with self._state_lock:
                     need_reconfig = self._reconfig_needed
                     self._reconfig_needed = False
+                    status_dirty = self._status_dirty
+                    self._status_dirty = False
                     cur_w, cur_h, cur_fps = self._width, self._height, self._fps
                     cur_rot = self._rotation
                     cur_rot_mode = self._rotation_mode
@@ -293,9 +298,10 @@ class SyntheticH264Streamer:
                     sock.sendall(pack_frame(MsgType.VIDEO_FRAME, data, flags=flags))
 
                 now = time.monotonic()
-                if now - last_status >= 1.5:
+                if status_dirty or now - last_status >= 1.5:
                     st = StatusMessage(
                         fps=float(cur_fps),
+                        target_fps=cur_fps,
                         bitrate_kbps=cur_br,
                         facing=cur_facing,
                         torch=cur_torch,
