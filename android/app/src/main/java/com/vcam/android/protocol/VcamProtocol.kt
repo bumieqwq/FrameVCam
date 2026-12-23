@@ -169,9 +169,19 @@ object VcamProtocol {
         torch: Boolean = false,
         zoom: Float = 1.0f,
         capabilities: CameraCapabilityProfile? = null,
+        transportMode: String = "auto",
+        activeTransport: String = "tcp",
+        bitrateMode: String = "auto",
+        activeBitrateKbps: Int = 0,
+        cameraState: String = "active",
     ): ByteArray {
         val safeDevice = device.replace("\\", "\\\\").replace("\"", "\\\"")
-        val sb = StringBuilder(256)
+        val safeTransMode = if (transportMode in listOf("auto", "udp", "tcp")) transportMode else "auto"
+        val safeActiveTrans = if (activeTransport == "udp") "udp" else "tcp"
+        val safeBrMode = if (bitrateMode == "manual") "manual" else "auto"
+        val safeActiveBr = if (activeBitrateKbps > 0) activeBitrateKbps else bitrateKbps
+        val safeCamState = if (cameraState == "preempted") "preempted" else "active"
+        val sb = StringBuilder(320)
         sb.append('{')
         sb.append("\"device\":\"").append(safeDevice).append("\",")
         sb.append("\"width\":").append(width).append(',')
@@ -183,7 +193,12 @@ object VcamProtocol {
         sb.append("\"rotation_mode\":\"").append(if (rotationMode == "manual") "manual" else "auto").append("\",")
         sb.append("\"facing\":\"").append(if (facing == "front") "front" else "back").append("\",")
         sb.append("\"torch\":").append(torch).append(',')
-        sb.append("\"zoom\":").append(((zoom * 100f).toInt()) / 100.0)
+        sb.append("\"zoom\":").append(((zoom * 100f).toInt()) / 100.0).append(',')
+        sb.append("\"transport_mode\":\"").append(safeTransMode).append("\",")
+        sb.append("\"active_transport\":\"").append(safeActiveTrans).append("\",")
+        sb.append("\"bitrate_mode\":\"").append(safeBrMode).append("\",")
+        sb.append("\"active_bitrate_kbps\":").append(safeActiveBr).append(',')
+        sb.append("\"camera_state\":\"").append(safeCamState).append('"')
 
         if (capabilities != null) {
             sb.append(",\"capabilities\":{")
@@ -239,14 +254,24 @@ object VcamProtocol {
         height: Int = 0,
         rttMs: Int = -1,
         lossPct: Double = -1.0,
+        cameraState: String = "active",
+        transportMode: String = "auto",
+        activeTransport: String = "tcp",
+        bitrateMode: String = "auto",
+        activeBitrateKbps: Int = 0,
     ): ByteArray {
         val fpsRounded = ((fps * 10.0).toInt()) / 10.0
         val zoomRounded = ((zoom * 100f).toInt()) / 100.0
         val lossRounded = if (lossPct < 0.0) -1.0 else ((lossPct * 10.0).toInt()) / 10.0
         val mode = if (rotationMode == "manual") "manual" else "auto"
         val rot = ((rotation % 360) + 360) % 360
+        val safeCam = if (cameraState == "preempted") "preempted" else "active"
+        val safeTMode = if (transportMode in listOf("auto", "udp", "tcp")) transportMode else "auto"
+        val safeATrans = if (activeTransport == "udp") "udp" else "tcp"
+        val safeBMode = if (bitrateMode == "manual") "manual" else "auto"
+        val safeABr = if (activeBitrateKbps > 0) activeBitrateKbps else bitrateKbps
         val json =
-            """{"fps":$fpsRounded,"target_fps":$targetFps,"bitrate_kbps":$bitrateKbps,"facing":"$facing","torch":$torch,"zoom":$zoomRounded,"rotation_mode":"$mode","rotation":$rot,"width":$width,"height":$height,"rtt_ms":$rttMs,"loss_pct":$lossRounded}"""
+            """{"fps":$fpsRounded,"target_fps":$targetFps,"bitrate_kbps":$bitrateKbps,"facing":"$facing","torch":$torch,"zoom":$zoomRounded,"rotation_mode":"$mode","rotation":$rot,"width":$width,"height":$height,"rtt_ms":$rttMs,"loss_pct":$lossRounded,"camera_state":"$safeCam","transport_mode":"$safeTMode","active_transport":"$safeATrans","bitrate_mode":"$safeBMode","active_bitrate_kbps":$safeABr}"""
         return json.toByteArray(StandardCharsets.UTF_8)
     }
 

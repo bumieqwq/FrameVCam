@@ -37,6 +37,7 @@ import com.vcam.android.camera.DeviceOrientationTracker
 import com.vcam.android.camera.H264Encoder
 import com.vcam.android.data.PrefsRepository
 import com.vcam.android.databinding.ActivityMainBinding
+import com.vcam.android.net.AdaptiveBitrateController
 import com.vcam.android.net.StreamClient
 import com.vcam.android.protocol.VcamProtocol
 import com.vcam.android.ui.ZoomArcDialView
@@ -52,6 +53,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var streamClient: StreamClient
     private lateinit var orientationTracker: DeviceOrientationTracker
     private lateinit var sensorManager: SensorManager
+    private val abrController = AdaptiveBitrateController()
 
     private var gyroSensor: Sensor? = null
     private var gyroActive = false
@@ -66,6 +68,7 @@ class MainActivity : AppCompatActivity() {
     private val sentFrameCounter = AtomicInteger(0)
 
     private var isStreaming = false
+    private var cameraPreempted = false
     private var drawerExpanded = true
     private var zoomDialOpen = false
     private var minimapIsLive = false
@@ -74,6 +77,9 @@ class MainActivity : AppCompatActivity() {
     private var selectedHeight = 1080
     private var selectedFps = 30
     private var selectedBitrateKbps = 6000
+    private var activeBitrateKbps = 6000
+    private var bitrateMode = "auto" // "auto" | "manual"
+    private var transportMode = "auto" // "auto" | "udp" | "tcp"
     private var rotationMode = "auto" // "auto" | "manual"
     private var manualRotationDeg = 0
     private var manualUiRotate = false
@@ -106,12 +112,11 @@ class MainActivity : AppCompatActivity() {
             lastGyroTs = ts
             if (dt <= 0f || dt > 0.25f) return
 
-            val wx = event.values[0] // pitch rate around +X (right)
-            val wy = event.values[1] // yaw rate around +Y (up)
+            val wx = event.values[0]
+            val wy = event.values[1]
             gyroPanDegX -= Math.toDegrees((wy * dt).toDouble()).toFloat()
             gyroPanDegY -= Math.toDegrees((wx * dt).toDouble()).toFloat()
 
-            // Portrait viewfinder horizontal FOV is sensor's vertical FOV, and vice versa
             val profile = currentProfile
             val portraitFovW = (profile?.fovVerticalDeg ?: 40f).coerceAtLeast(20f)
             val portraitFovH = (profile?.fovHorizontalDeg ?: 65f).coerceAtLeast(30f)
@@ -127,10 +132,24 @@ class MainActivity : AppCompatActivity() {
     private val telemetryRunnable = object : Runnable {
         override fun run() {
             if (isStreaming) {
-                val fps = sentFrameCounter.getAndSet(0) / 2.0
-                binding.tvTelemetry.text = String.format("%.1f FPS", fps)
+                val fps = sentFrameCounter.getAndSet(0) / 1.5
+                if (bitrateMode == "auto" && !cameraPreempted) {
+                    val nextKbps = abrController.onMetrics(
+                        rttMs = streamClient.latestRttMs,
+                        lossPct = streamClient.latestLossPct,
+                        queueFillRatio = streamClient.queueFillRatio,
+                        nowMs = System.currentTimeMillis(),
+                    )
+                    if (nextKbps != null) {
+                        activeBitrateKbps = nextKbps
+                        encoder?.updateBitrateBps(nextKbps * 1000)
+                    }
+                }
+                val brStr = String.format("%.1fM", activeBitrateKbps / 1000.0)
+                binding.tvTelemetry.text = if (cameraPreempted) "待机" else String.format("%.1f FPS · %s", fps, brStr)
+                positionStatusPillForOrientation(currentUiIconAngle)
                 pushStatusToPc(fps)
-                mainHandler.postDelayed(this, 2000L)
+                mainHandler.postDelayed(this, 1500L)
             }
         }
     }
@@ -176,9 +195,18 @@ class MainActivity : AppCompatActivity() {
         selectedHeight = prefs.streamHeight
         selectedFps = prefs.streamFps
         selectedBitrateKbps = prefs.streamBitrateKbps
+        activeBitrateKbps = selectedBitrateKbps
+        bitrateMode = prefs.bitrateMode
+        transportMode = prefs.transportMode
         rotationMode = prefs.rotationMode
         manualRotationDeg = prefs.manualRotationDeg
         manualUiRotate = prefs.manualUiRotate
+
+        abrController.configureBounds(
+            minKbps = (selectedBitrateKbps / 4).coerceIn(800, 2000),
+            maxKbps = selectedBitrateKbps,
+            resetCurrent = true,
+        )
 
         binding.etHost.setText(prefs.host)
         binding.etPort.setText(prefs.port.toString())
@@ -190,6 +218,7 @@ class MainActivity : AppCompatActivity() {
             },
             onPreviewSizeChanged = { chosenSize ->
                 runOnUiThread {
+                    binding.previewSurface.setSensorOrientation(cameraEngine.sensorOrientation)
                     binding.previewSurface.setBufferSize(chosenSize.width, chosenSize.height)
                 }
             },
@@ -203,6 +232,12 @@ class MainActivity : AppCompatActivity() {
             onCameraError = { err ->
                 runOnUiThread { Toast.makeText(this, err, Toast.LENGTH_SHORT).show() }
             },
+            onCameraPreempted = { reason ->
+                runOnUiThread { handleCameraPreempted(reason) }
+            },
+            onCameraRecovered = {
+                runOnUiThread { handleCameraRecovered() }
+            },
         )
         cameraEngine.setBackCamera(prefs.useBackCamera)
         cameraEngine.desiredStreamWidth = selectedWidth
@@ -214,7 +249,14 @@ class MainActivity : AppCompatActivity() {
             onDisconnected = { reason -> runOnUiThread { onStreamDisconnected(reason) } },
             onControlCommand = { cmd, json -> runOnUiThread { handlePcControlCommand(cmd, json) } },
             onLinkMetrics = { rttMs, lossPct -> runOnUiThread { updateLinkMetricsUi(rttMs, lossPct) } },
+            onTransportChanged = { _ ->
+                runOnUiThread {
+                    updateSpecPillText()
+                    if (isStreaming) pushStatusToPc(0.0)
+                }
+            },
         )
+        streamClient.setTransportMode(transportMode)
 
         orientationTracker = DeviceOrientationTracker(this) { _ ->
             runOnUiThread { applyCurrentUiRotation() }
@@ -234,12 +276,53 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         orientationTracker.enable()
         updateGyroTrackingState()
+        if (cameraPreempted && hasCameraPermission()) {
+            // Auto-attempt smooth recovery when returning to foreground
+            cameraEngine.reacquireCamera()
+        }
     }
 
     override fun onPause() {
         super.onPause()
         orientationTracker.disable()
         stopGyroTracking()
+    }
+
+    // ------------------------------------------------------------------ Camera Preemption Recovery
+    private fun handleCameraPreempted(reason: String) {
+        cameraPreempted = true
+        val oldEnc = encoder
+        encoder = null
+        oldEnc?.stop()
+
+        binding.cameraPreemptedOverlay.visibility = View.VISIBLE
+        binding.tvPreemptedTitle.text = reason
+        binding.tvPreemptedAction.text = getString(R.string.preempted_action)
+        binding.preemptedCard.rotation = currentUiIconAngle
+
+        if (isStreaming) {
+            setStatusUi(getString(R.string.status_preempted), R.drawable.ic_ms_videocam_off_outline, R.color.vcam_warn)
+            binding.tvTelemetry.text = "待机"
+            pushStatusToPc(0.0)
+        }
+    }
+
+    private fun handleCameraRecovered() {
+        cameraPreempted = false
+        binding.cameraPreemptedOverlay.visibility = View.GONE
+        if (isStreaming) {
+            setStatusUi(getString(R.string.status_streaming), R.drawable.ic_ms_wifi, R.color.vcam_success)
+            hotReconfigureStream(selectedWidth, selectedHeight, selectedFps, activeBitrateKbps)
+        }
+    }
+
+    private fun triggerReacquireCamera() {
+        if (!hasCameraPermission()) {
+            ensureCameraPermission()
+            return
+        }
+        binding.tvPreemptedAction.text = "正在重新获取摄像头..."
+        cameraEngine.reacquireCamera()
     }
 
     // ------------------------------------------------------------------ Capabilities & Pill Builders
@@ -252,6 +335,7 @@ class MainActivity : AppCompatActivity() {
             ?: profile.resolutions.firstOrNull { it.width == 1280 && it.height == 720 }
             ?: profile.resolutions.first()
 
+        val specAdjusted = (selectedWidth != matchedRes.width || selectedHeight != matchedRes.height)
         selectedWidth = matchedRes.width
         selectedHeight = matchedRes.height
 
@@ -261,7 +345,14 @@ class MainActivity : AppCompatActivity() {
         if (selectedBitrateKbps !in profile.bitrateKbpsOptions) {
             selectedBitrateKbps = CameraCapabilities.recommendedBitrateKbps(selectedWidth, selectedHeight, selectedFps)
         }
+        activeBitrateKbps = selectedBitrateKbps
+        abrController.configureBounds(
+            minKbps = (selectedBitrateKbps / 4).coerceIn(800, 2000),
+            maxKbps = selectedBitrateKbps,
+            resetCurrent = true,
+        )
 
+        binding.previewSurface.setSensorOrientation(cameraEngine.sensorOrientation)
         binding.previewSurface.setAspectRatio(selectedHeight, selectedWidth)
         binding.zoomArcDial.configure(profile.zoomMin, profile.zoomMax, cameraEngine.currentZoom)
 
@@ -271,9 +362,10 @@ class MainActivity : AppCompatActivity() {
         updateTorchUi()
         updateSpecPillText()
 
-        // If streaming was active across a camera switch, cleanly rebuild encoder for the new lens
-        if (isStreaming) {
-            hotReconfigureStream(selectedWidth, selectedHeight, selectedFps, selectedBitrateKbps)
+        if (isStreaming && !cameraPreempted) {
+            hotReconfigureStream(selectedWidth, selectedHeight, selectedFps, activeBitrateKbps)
+        } else if (specAdjusted) {
+            cameraEngine.reconfigureStreaming(selectedWidth, selectedHeight, selectedFps, null)
         }
     }
 
@@ -300,18 +392,42 @@ class MainActivity : AppCompatActivity() {
             binding.llFpsPills.addView(pill)
         }
 
+        rebuildBitratePills(profile)
+        rebuildTransportPills()
+        rebuildRotationPills()
+    }
+
+    private fun rebuildBitratePills(profile: CameraCapabilityProfile) {
         binding.llBitratePills.removeAllViews()
+        binding.llBitratePills.addView(
+            makePillButton(getString(R.string.bitrate_auto), bitrateMode == "auto") {
+                setBitrateMode("auto", selectedBitrateKbps)
+            },
+        )
         for (br in profile.bitrateKbpsOptions) {
-            val active = (br == selectedBitrateKbps)
+            val active = (bitrateMode == "manual" && br == selectedBitrateKbps)
             val label = if (br % 1000 == 0) "${br / 1000}M" else String.format("%.1fM", br / 1000.0)
             val pill = makePillButton(label, active) {
-                if (selectedBitrateKbps == br) return@makePillButton
-                applyStreamSpecSelection(selectedWidth, selectedHeight, selectedFps, br)
+                setBitrateMode("manual", br)
             }
             binding.llBitratePills.addView(pill)
         }
+    }
 
-        rebuildRotationPills()
+    private fun rebuildTransportPills() {
+        binding.llTransportPills.removeAllViews()
+        val items = listOf(
+            "auto" to getString(R.string.transport_auto),
+            "udp" to getString(R.string.transport_udp),
+            "tcp" to getString(R.string.transport_tcp),
+        )
+        for ((mode, label) in items) {
+            binding.llTransportPills.addView(
+                makePillButton(label, transportMode == mode) {
+                    setTransportMode(mode)
+                },
+            )
+        }
     }
 
     private fun rebuildRotationPills() {
@@ -446,7 +562,6 @@ class MainActivity : AppCompatActivity() {
         mainHandler.removeCallbacks(autoCollapseDialRunnable)
         zoomDialOpen = open
         binding.zoomArcDial.visibility = if (open) View.VISIBLE else View.GONE
-        // Hide zoom capsule while arc dial is expanded; restore when closed
         binding.zoomCapsule.visibility = if (open) View.GONE else View.VISIBLE
         if (open) {
             binding.zoomArcDial.setZoom(cameraEngine.currentZoom)
@@ -497,7 +612,6 @@ class MainActivity : AppCompatActivity() {
                 prePeekZoom = cameraEngine.currentZoom
                 cameraEngine.setZoomRatio(1.0f)
             } else {
-                // Grab a fresh wide reference snapshot right before snapping back to high zoom!
                 captureWideReferenceSnapshot()
                 cameraEngine.setZoomRatio(prePeekZoom)
                 binding.zoomMinimap.setZoom(cameraEngine.currentZoom)
@@ -508,10 +622,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * Double-tap minimap: briefly samples a fresh 1x wide reference frame, zeroes gyro pan offset,
-     * and snaps right back to the user's active high zoom while preserving minimap screen position.
-     */
     private fun refreshMinimapQuickReset() {
         val savedZoom = cameraEngine.currentZoom
         if (minimapIsLive) {
@@ -603,10 +713,10 @@ class MainActivity : AppCompatActivity() {
         ViewCompat.setOnApplyWindowInsetsListener(binding.root) { _, insets ->
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
             binding.topBar.setPadding(
-                (14 * dp).toInt(),
-                bars.top + (10 * dp).toInt(),
-                (14 * dp).toInt(),
-                (10 * dp).toInt(),
+                (12 * dp).toInt(),
+                bars.top + (6 * dp).toInt(),
+                (12 * dp).toInt(),
+                (6 * dp).toInt(),
             )
             binding.bottomBar.setPadding(
                 (32 * dp).toInt(),
@@ -634,6 +744,10 @@ class MainActivity : AppCompatActivity() {
 
         binding.drawerRotator.onOutsideTap = {
             if (drawerExpanded) setDrawerExpanded(false)
+        }
+
+        binding.cameraPreemptedOverlay.setOnClickListener {
+            triggerReacquireCamera()
         }
 
         binding.zoomArcDial.onZoomChanged = { ratio, isFinal ->
@@ -667,6 +781,8 @@ class MainActivity : AppCompatActivity() {
                 encoder?.stop()
                 encoder = null
             }
+            cameraPreempted = false
+            binding.cameraPreemptedOverlay.visibility = View.GONE
             cameraEngine.switchCamera()
             prefs.useBackCamera = cameraEngine.useBackCamera
             setZoomDialOpen(false)
@@ -729,6 +845,10 @@ class MainActivity : AppCompatActivity() {
             this,
             object : GestureDetector.SimpleOnGestureListener() {
                 override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
+                    if (cameraPreempted) {
+                        triggerReacquireCamera()
+                        return true
+                    }
                     if (drawerExpanded) {
                         setDrawerExpanded(false)
                         return true
@@ -758,6 +878,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupTextureView() {
+        binding.viewfinderHost.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            positionStatusPillForOrientation(currentUiIconAngle)
+        }
+        binding.statusPill.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            positionStatusPillForOrientation(currentUiIconAngle)
+        }
         binding.previewSurface.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
             val lp = binding.viewfinderOverlay.layoutParams
             if (lp.width != v.width || lp.height != v.height) {
@@ -765,6 +891,7 @@ class MainActivity : AppCompatActivity() {
                 lp.height = v.height
                 binding.viewfinderOverlay.layoutParams = lp
             }
+            binding.previewSurface.enforceSurfaceBufferSize()
             binding.previewSurface.applyBufferTransform()
         }
 
@@ -776,6 +903,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+                binding.previewSurface.enforceSurfaceBufferSize()
                 binding.previewSurface.applyBufferTransform()
             }
 
@@ -789,7 +917,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ------------------------------------------------------------------ Full UI Orientation Handling
+    // ------------------------------------------------------------------ Full Cinema HUD Orientation Handling
     private fun shouldRotateUi(): Boolean {
         return rotationMode == "auto" || manualUiRotate
     }
@@ -814,19 +942,62 @@ class MainActivity : AppCompatActivity() {
             add(binding.btnScanQr)
             add(binding.btnSwitchCam)
             add(binding.ivStreamAction)
-            add(binding.ivStatusIcon)
+            add(binding.preemptedCard)
             add(binding.tvBlackoutHint)
             addAll(zoomChipViews)
         }
         for (view in rotatableViews) {
             animateShortestRotation(view, targetUiAngle)
         }
+        positionStatusPillForOrientation(targetUiAngle)
         binding.zoomArcDial.labelRotationDeg = targetUiAngle
         binding.zoomMinimap.setBadgeRotation(targetUiAngle)
 
         if (isStreaming && rotationMode == "auto") {
             pushStatusToPc(0.0)
         }
+    }
+
+    /**
+     * Rotates the entire statusPill and anchors it cleanly to the physical top-left corner
+     * of the user's current viewing orientation with sub-pixel precision (zero clipping).
+     */
+    private fun positionStatusPillForOrientation(targetUiAngle: Float) {
+        val hostW = binding.viewfinderHost.width.toFloat()
+        val hostH = binding.viewfinderHost.height.toFloat()
+        val pw = binding.statusPill.width.toFloat()
+        val ph = binding.statusPill.height.toFloat()
+        if (hostW <= 0f || hostH <= 0f || pw <= 0f || ph <= 0f) return
+
+        val m = 12f * resources.displayMetrics.density
+        val deg = ((targetUiAngle.toInt() % 360) + 360) % 360
+        val tx: Float
+        val ty: Float
+        when (deg) {
+            90 -> {
+                // Physical top-left in CCW landscape is portrait top-right corner
+                tx = hostW - m - (pw + ph) * 0.5f
+                ty = m + (pw - ph) * 0.5f
+            }
+            270 -> {
+                // Physical top-left in CW landscape is portrait bottom-left corner
+                tx = m + (ph - pw) * 0.5f
+                ty = hostH - m - (pw + ph) * 0.5f
+            }
+            180 -> {
+                tx = hostW - m - pw
+                ty = hostH - m - ph
+            }
+            else -> {
+                tx = m
+                ty = m
+            }
+        }
+        binding.statusPill.pivotX = pw * 0.5f
+        binding.statusPill.pivotY = ph * 0.5f
+        binding.statusPill.translationX = tx
+        binding.statusPill.translationY = ty
+        animateShortestRotation(binding.statusPill, deg.toFloat())
     }
 
     private fun animateShortestRotation(view: View, targetDeg: Float) {
@@ -860,6 +1031,38 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun setTransportMode(mode: String) {
+        val safe = if (mode in listOf("auto", "udp", "tcp")) mode else "auto"
+        transportMode = safe
+        prefs.transportMode = safe
+        streamClient.setTransportMode(safe)
+        rebuildTransportPills()
+        updateSpecPillText()
+        if (isStreaming) {
+            pushStatusToPc(0.0)
+        }
+    }
+
+    private fun setBitrateMode(mode: String, bitrateKbps: Int) {
+        val safeMode = if (mode == "manual") "manual" else "auto"
+        bitrateMode = safeMode
+        selectedBitrateKbps = bitrateKbps.coerceIn(500, 30000)
+        activeBitrateKbps = selectedBitrateKbps
+        prefs.bitrateMode = safeMode
+        prefs.streamBitrateKbps = selectedBitrateKbps
+
+        abrController.configureBounds(
+            minKbps = (selectedBitrateKbps / 4).coerceIn(800, 2000),
+            maxKbps = selectedBitrateKbps,
+            resetCurrent = true,
+        )
+        currentProfile?.let { rebuildBitratePills(it) }
+        if (isStreaming && !cameraPreempted) {
+            encoder?.updateBitrateBps(activeBitrateKbps * 1000)
+            pushStatusToPc(0.0)
+        }
+    }
+
     private fun updateRotationModeUi() {
         val isAuto = rotationMode == "auto"
         binding.btnRotMode.setImageResource(
@@ -879,18 +1082,25 @@ class MainActivity : AppCompatActivity() {
         selectedHeight = height
         selectedFps = fps
         selectedBitrateKbps = bitrateKbps
+        activeBitrateKbps = bitrateKbps
 
         prefs.streamWidth = width
         prefs.streamHeight = height
         prefs.streamFps = fps
         prefs.streamBitrateKbps = bitrateKbps
 
+        abrController.configureBounds(
+            minKbps = (bitrateKbps / 4).coerceIn(800, 2000),
+            maxKbps = bitrateKbps,
+            resetCurrent = true,
+        )
+
         binding.previewSurface.setAspectRatio(height, width)
         currentProfile?.let { rebuildSettingsPills(it) }
         updateSpecPillText()
 
-        if (isStreaming) {
-            hotReconfigureStream(width, height, fps, bitrateKbps)
+        if (isStreaming && !cameraPreempted) {
+            hotReconfigureStream(width, height, fps, activeBitrateKbps)
         } else {
             cameraEngine.reconfigureStreaming(width, height, fps, null)
         }
@@ -903,7 +1113,6 @@ class MainActivity : AppCompatActivity() {
             val newSurface = newEnc.start()
             encoder = newEnc
 
-            // Single atomic Camera2 session rebuild on bgHandler; stop old encoder cleanly after swap
             cameraEngine.reconfigureStreaming(width, height, fps, newSurface) {
                 oldEncoder?.stop()
             }
@@ -947,6 +1156,11 @@ class MainActivity : AppCompatActivity() {
             torch = cameraEngine.torchEnabled,
             zoom = cameraEngine.currentZoom,
             capabilities = currentProfile,
+            transportMode = transportMode,
+            activeTransport = streamClient.activeTransport,
+            bitrateMode = bitrateMode,
+            activeBitrateKbps = activeBitrateKbps,
+            cameraState = if (cameraPreempted) "preempted" else "active",
         )
     }
 
@@ -963,6 +1177,9 @@ class MainActivity : AppCompatActivity() {
             rotation = effectiveStreamRotation(),
             width = selectedWidth,
             height = selectedHeight,
+            cameraState = if (cameraPreempted) "preempted" else "active",
+            bitrateMode = bitrateMode,
+            activeBitrateKbps = activeBitrateKbps,
         )
     }
 
@@ -987,22 +1204,31 @@ class MainActivity : AppCompatActivity() {
         binding.etHost.isEnabled = false
         binding.etPort.isEnabled = false
 
-        encoder = createEncoder(selectedWidth, selectedHeight, selectedFps, selectedBitrateKbps)
+        if (!cameraPreempted) {
+            encoder = createEncoder(selectedWidth, selectedHeight, selectedFps, activeBitrateKbps)
+        }
         streamClient.connect(host, port, buildHelloPayload())
     }
 
     private fun onStreamConnected() {
-        val enc = encoder ?: return
         try {
-            val encSurface = enc.start()
-            cameraEngine.reconfigureStreaming(selectedWidth, selectedHeight, selectedFps, encSurface)
+            if (!cameraPreempted) {
+                val enc = encoder ?: createEncoder(selectedWidth, selectedHeight, selectedFps, activeBitrateKbps).also {
+                    encoder = it
+                }
+                val encSurface = enc.start()
+                cameraEngine.reconfigureStreaming(selectedWidth, selectedHeight, selectedFps, encSurface)
+                setStatusUi(getString(R.string.status_streaming), R.drawable.ic_ms_wifi, R.color.vcam_success)
+            } else {
+                setStatusUi(getString(R.string.status_preempted), R.drawable.ic_ms_videocam_off_outline, R.color.vcam_warn)
+            }
             isStreaming = true
             sentFrameCounter.set(0)
-            setStatusUi(getString(R.string.status_streaming), R.drawable.ic_ms_wifi, R.color.vcam_success)
             setStreamButtonState(StreamBtnState.STREAMING)
             setDrawerExpanded(false)
             binding.llLinkMetrics.visibility = View.VISIBLE
             updateLinkMetricsUi(streamClient.latestRttMs, streamClient.latestLossPct)
+            updateSpecPillText()
             pushStatusToPc(0.0)
             mainHandler.removeCallbacks(telemetryRunnable)
             mainHandler.postDelayed(telemetryRunnable, 1000L)
@@ -1031,6 +1257,7 @@ class MainActivity : AppCompatActivity() {
         setStatusUi(reason ?: getString(R.string.status_idle), R.drawable.ic_ms_wifi_off, R.color.vcam_text_muted)
         binding.tvTelemetry.text = ""
         binding.llLinkMetrics.visibility = View.INVISIBLE
+        updateSpecPillText()
     }
 
     private fun updateLinkMetricsUi(rttMs: Int, lossPct: Double) {
@@ -1070,6 +1297,8 @@ class MainActivity : AppCompatActivity() {
                     encoder?.stop()
                     encoder = null
                 }
+                cameraPreempted = false
+                binding.cameraPreemptedOverlay.visibility = View.GONE
                 cameraEngine.switchCamera()
                 prefs.useBackCamera = cameraEngine.useBackCamera
                 setZoomDialOpen(false)
@@ -1106,6 +1335,18 @@ class MainActivity : AppCompatActivity() {
                 val rot = if (json.has("rotation")) json.optInt("rotation", manualRotationDeg) else manualRotationDeg
                 setRotationMode(mode, rot)
             }
+            "set_transport_mode" -> {
+                val mode = json.optString("mode", "auto")
+                setTransportMode(mode)
+            }
+            "set_bitrate_mode" -> {
+                val mode = json.optString("mode", "auto")
+                val br = json.optInt("bitrate_kbps", selectedBitrateKbps)
+                setBitrateMode(mode, br)
+            }
+            "reacquire_camera" -> {
+                triggerReacquireCamera()
+            }
         }
     }
 
@@ -1136,6 +1377,9 @@ class MainActivity : AppCompatActivity() {
         binding.ivDrawerArrow.setImageResource(
             if (expanded) R.drawable.ic_ms_keyboard_arrow_up else R.drawable.ic_ms_keyboard_arrow_down,
         )
+        if (!expanded) {
+            binding.statusPill.post { positionStatusPillForOrientation(currentUiIconAngle) }
+        }
         if (expanded && zoomDialOpen) {
             setZoomDialOpen(false)
         }
@@ -1149,29 +1393,44 @@ class MainActivity : AppCompatActivity() {
             selectedWidth >= 1200 -> "720p"
             else -> "480p"
         }
+        val activeProto = if (isStreaming) streamClient.activeTransport.uppercase() else transportMode.uppercase()
+        binding.tvTransportTag.text = activeProto
+        val protoColor = when {
+            isStreaming && streamClient.activeTransport == "udp" -> R.color.vcam_success
+            isStreaming -> R.color.vcam_accent
+            else -> R.color.vcam_text_muted
+        }
+        binding.tvTransportTag.setTextColor(ContextCompat.getColor(this, protoColor))
+
         val dp = resources.displayMetrics.density
         val isLandscapeUi = (currentUiIconAngle.toInt() == 90 || currentUiIconAngle.toInt() == 270)
+        val tagLp = binding.tvTransportTag.layoutParams as LinearLayout.LayoutParams
         val arrowLp = binding.ivDrawerArrow.layoutParams as LinearLayout.LayoutParams
         if (isLandscapeUi) {
-            // Compact vertical badge (~46dp x 46dp) so rotating 90/270 deg stays completely inside topBar
+            // Compact vertical Cinema HUD micro-badge (fits completely inside 56dp fixed topBarRow with zero text clipping)
             binding.btnDrawerToggle.orientation = LinearLayout.VERTICAL
-            binding.btnDrawerToggle.setPadding((8 * dp).toInt(), (3 * dp).toInt(), (8 * dp).toInt(), (2 * dp).toInt())
-            binding.tvSpecPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            binding.btnDrawerToggle.setPadding((8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (3 * dp).toInt())
+            binding.tvTransportTag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
+            tagLp.marginEnd = 0
+            tagLp.bottomMargin = (1 * dp).toInt()
+            binding.tvSpecPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
             binding.tvSpecPill.text = "$label\n${selectedFps}f"
             arrowLp.marginStart = 0
-            arrowLp.topMargin = 0
-            arrowLp.width = (14 * dp).toInt()
-            arrowLp.height = (14 * dp).toInt()
+            arrowLp.width = (12 * dp).toInt()
+            arrowLp.height = (12 * dp).toInt()
         } else {
             binding.btnDrawerToggle.orientation = LinearLayout.HORIZONTAL
-            binding.btnDrawerToggle.setPadding((12 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt(), (4 * dp).toInt())
-            binding.tvSpecPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            binding.tvSpecPill.text = "$label · ${selectedFps}fps"
-            arrowLp.marginStart = (3 * dp).toInt()
-            arrowLp.topMargin = 0
-            arrowLp.width = (18 * dp).toInt()
-            arrowLp.height = (18 * dp).toInt()
+            binding.btnDrawerToggle.setPadding((10 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
+            binding.tvTransportTag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            tagLp.marginEnd = (5 * dp).toInt()
+            tagLp.bottomMargin = 0
+            binding.tvSpecPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            binding.tvSpecPill.text = "$label · ${selectedFps}f"
+            arrowLp.marginStart = (2 * dp).toInt()
+            arrowLp.width = (16 * dp).toInt()
+            arrowLp.height = (16 * dp).toInt()
         }
+        binding.tvTransportTag.layoutParams = tagLp
         binding.ivDrawerArrow.layoutParams = arrowLp
     }
 
@@ -1192,6 +1451,7 @@ class MainActivity : AppCompatActivity() {
         binding.tvStatus.text = text
         binding.ivStatusIcon.setImageResource(iconRes)
         binding.ivStatusIcon.setColorFilter(ContextCompat.getColor(this, tintRes))
+        binding.statusPill.post { positionStatusPillForOrientation(currentUiIconAngle) }
     }
 
     private fun enterBlackoutMode() {

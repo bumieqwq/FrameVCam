@@ -1,4 +1,4 @@
-"""Main desktop application window orchestrating server, decoder, ROI crop box, phone sync, and virtual camera."""
+"""Main desktop application window (v0.6.0): Hybrid UDP/TCP, ABR, Standby Card, Custom Res, Dual-Tab UI."""
 
 from __future__ import annotations
 
@@ -19,9 +19,9 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
-    QScrollArea,
     QSlider,
     QSpinBox,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -37,6 +37,7 @@ from vcam_desktop.media import (
     detect_available_backends,
 )
 from vcam_desktop.media.pipeline import orient_frame
+from vcam_desktop.media.standby_pattern import render_standby_frame
 from vcam_desktop.media.test_source import SyntheticH264Streamer
 from vcam_desktop.net import ClientCallbacks, NetworkInterface, VcamTcpServer, get_network_interfaces
 from vcam_desktop.protocol import ControlCommand, DeviceCapabilities, HelloMessage, StatusMessage
@@ -48,13 +49,28 @@ from vcam_desktop.ui.theme import DARK_STYLESHEET
 logger = logging.getLogger(__name__)
 
 OUTPUT_PRESETS: list[tuple[str, int, int]] = [
+    ("3840 x 2160 (4K 16:9)", 3840, 2160),
+    ("2560 x 1440 (2K 16:9)", 2560, 1440),
+    ("1920 x 1080 (1080p 16:9)", 1920, 1080),
+    ("1600 x 900 (900p 16:9)", 1600, 900),
     ("1280 x 720 (720p 推荐)", 1280, 720),
-    ("1920 x 1080 (1080p)", 1920, 1080),
-    ("960 x 540 (省流)", 960, 540),
-    ("640 x 480 (4:3)", 640, 480),
+    ("1024 x 768 (4:3)", 1024, 768),
+    ("960 x 540 (540p 省流)", 960, 540),
+    ("800 x 600 (4:3)", 800, 600),
+    ("640 x 480 (VGA 4:3)", 640, 480),
+    ("1080 x 1920 (竖屏 9:16)", 1080, 1920),
+    ("720 x 1280 (竖屏 9:16)", 720, 1280),
+    ("1080 x 1080 (方形 1:1)", 1080, 1080),
+    ("720 x 720 (方形 1:1)", 720, 720),
 ]
 
+CUSTOM_RES_TAG = "custom"
 ZOOM_SLIDER_MAX = 1000
+
+
+def _align_even_res(val: int, lo: int = 160, hi: int = 3840) -> int:
+    clamped = max(lo, min(hi, int(val)))
+    return clamped - (clamped % 2)
 
 
 def _format_res_label(w: int, h: int) -> str:
@@ -88,7 +104,7 @@ def _slider_to_zoom(pos: int, z_min: float, z_max: float) -> float:
 
 
 class MainWindow(QMainWindow):
-    """VCam Desktop primary window (Windows & macOS 12.7 x86_64)."""
+    """VCam Desktop primary window (Windows & macOS 12.7 x86_64) with Zero-Scroll Dual-Tab Sidebar."""
 
     sig_client_connected = Signal(str)
     sig_client_disconnected = Signal(str)
@@ -102,7 +118,7 @@ class MainWindow(QMainWindow):
 
         self.setWindowTitle("VCam Desktop - 无线虚拟摄像头")
         self.setWindowIcon(load_icon("videocam-outline", "#38BDF8", 24))
-        self.resize(1220, 780)
+        self.resize(1240, 760)
         self.setStyleSheet(DARK_STYLESHEET)
 
         # Runtime state
@@ -119,8 +135,8 @@ class MainWindow(QMainWindow):
             rotation_deg=self._cfg.rotation_deg,
             mirror_h=self._cfg.mirror_h,
             fit_mode="stretch" if self._cfg.fit_mode == "stretch" else "letterbox",
-            out_width=self._cfg.out_width,
-            out_height=self._cfg.out_height,
+            out_width=_align_even_res(self._cfg.out_width),
+            out_height=_align_even_res(self._cfg.out_height),
         )
 
         self._decoder = create_decoder()
@@ -144,6 +160,11 @@ class MainWindow(QMainWindow):
 
         self._torch_enabled = False
         self._connected_device = ""
+        self._camera_preempted = False
+        self._active_transport = "tcp"
+        self._remote_transport_mode = self._cfg.transport_mode
+        self._remote_bitrate_mode = "auto"
+        self._remote_active_br_kbps = 6000
         self._source_res_text = "-"
         self._last_source_size: tuple[int, int] = (0, 0)
         self._remote_rot_mode: str = "auto"
@@ -154,6 +175,7 @@ class MainWindow(QMainWindow):
         self._pending_zoom_send: float | None = None
         self._dragging_zoom_slider = False
         self._syncing_remote_ui = False
+        self._syncing_res_ui = False
         self._remote_edit_guard_until: dict[str, float] = {}
 
         self._rx_frame_count = 0
@@ -176,7 +198,7 @@ class MainWindow(QMainWindow):
         self._update_preview_timer_interval()
         self._ui_timer.start()
 
-    # ------------------------------------------------------------------ UI Construction
+    # ------------------------------------------------------------------ UI Construction (Scheme 2 Dual-Tab)
     def _build_ui(self) -> None:
         root = QWidget(self)
         self.setCentralWidget(root)
@@ -188,8 +210,8 @@ class MainWindow(QMainWindow):
         top_bar = QWidget()
         top_bar.setObjectName("TopBar")
         top_layout = QHBoxLayout(top_bar)
-        top_layout.setContentsMargins(14, 10, 14, 10)
-        top_layout.setSpacing(10)
+        top_layout.setContentsMargins(14, 9, 14, 9)
+        top_layout.setSpacing(9)
 
         self._wifi_icon_label = QLabel()
         self._wifi_icon_label.setPixmap(load_icon("wifi-off", "#94A3B8", 20).pixmap(20, 20))
@@ -197,32 +219,33 @@ class MainWindow(QMainWindow):
 
         top_layout.addWidget(QLabel("本机网卡:"))
         self._ip_combo = QComboBox()
-        self._ip_combo.setMinimumWidth(235)
-        self._ip_combo.setMaximumWidth(320)
+        self._ip_combo.setMinimumWidth(220)
+        self._ip_combo.setMaximumWidth(300)
         top_layout.addWidget(self._ip_combo)
 
         self._refresh_ip_btn = QPushButton()
         self._refresh_ip_btn.setToolTip("刷新本机网卡与 IP 列表")
         self._refresh_ip_btn.setIcon(load_icon("refresh", "#E2E8F0", 18))
         self._refresh_ip_btn.setIconSize(icon_size(18))
-        self._refresh_ip_btn.setFixedWidth(36)
+        self._refresh_ip_btn.setFixedWidth(34)
         top_layout.addWidget(self._refresh_ip_btn)
 
         top_layout.addWidget(QLabel("端口:"))
         self._port_spin = QSpinBox()
         self._port_spin.setRange(1024, 65535)
         self._port_spin.setValue(self._cfg.port)
-        self._port_spin.setFixedWidth(82)
+        self._port_spin.setFixedWidth(78)
         top_layout.addWidget(self._port_spin)
 
-        self._copy_btn = QPushButton("复制地址")
-        self._copy_btn.setIcon(load_icon("content-copy", "#E2E8F0", 17))
-        self._copy_btn.setIconSize(icon_size(17))
+        self._copy_btn = QPushButton("复制")
+        self._copy_btn.setToolTip("复制 IP:端口")
+        self._copy_btn.setIcon(load_icon("content-copy", "#E2E8F0", 16))
+        self._copy_btn.setIconSize(icon_size(16))
         top_layout.addWidget(self._copy_btn)
 
         self._qr_btn = QPushButton("扫码连接")
-        self._qr_btn.setIcon(load_icon("qr-code-2", "#E2E8F0", 18))
-        self._qr_btn.setIconSize(icon_size(18))
+        self._qr_btn.setIcon(load_icon("qr-code-2", "#E2E8F0", 17))
+        self._qr_btn.setIconSize(icon_size(17))
         top_layout.addWidget(self._qr_btn)
 
         top_layout.addStretch(1)
@@ -231,7 +254,11 @@ class MainWindow(QMainWindow):
         self._conn_badge.setObjectName("StatusBadgeIdle")
         top_layout.addWidget(self._conn_badge)
 
-        # Color-coded link latency & loss metrics (units only, color encodes health)
+        self._proto_badge = QLabel("TCP")
+        self._proto_badge.setObjectName("ProtoBadgeIdle")
+        self._proto_badge.setToolTip("当前视频流传输协议 (支持自动/UDP/TCP)")
+        top_layout.addWidget(self._proto_badge)
+
         self._rtt_badge = QLabel("--ms")
         self._rtt_badge.setToolTip("无线链路往返延迟 (RTT)")
         self._rtt_badge.setStyleSheet("color: #64748B; font-weight: 700; font-family: Consolas, monospace;")
@@ -252,57 +279,91 @@ class MainWindow(QMainWindow):
 
         # Center Body
         body = QHBoxLayout()
-        body.setContentsMargins(12, 12, 12, 12)
+        body.setContentsMargins(12, 10, 12, 10)
         body.setSpacing(12)
 
-        # Left Canvas Area
+        # Left Canvas Area + Quick Aspect/Sync Toolbar
         canvas_col = QVBoxLayout()
         canvas_col.setSpacing(8)
 
         mode_row = QHBoxLayout()
-        self._edit_mode_btn = QPushButton("裁剪框编辑视图")
+        mode_row.setSpacing(6)
+        self._edit_mode_btn = QPushButton("裁剪框编辑")
         self._edit_mode_btn.setCheckable(True)
         self._edit_mode_btn.setChecked(True)
-        self._edit_mode_btn.setIcon(load_icon("crop", "#E2E8F0", 17))
-        self._edit_mode_btn.setIconSize(icon_size(17))
+        self._edit_mode_btn.setIcon(load_icon("crop", "#E2E8F0", 16))
+        self._edit_mode_btn.setIconSize(icon_size(16))
 
-        self._out_mode_btn = QPushButton("虚拟摄像头输出预览")
+        self._out_mode_btn = QPushButton("输出预览")
         self._out_mode_btn.setCheckable(True)
-        self._out_mode_btn.setIcon(load_icon("visibility-outline", "#E2E8F0", 17))
-        self._out_mode_btn.setIconSize(icon_size(17))
+        self._out_mode_btn.setIcon(load_icon("visibility-outline", "#E2E8F0", 16))
+        self._out_mode_btn.setIconSize(icon_size(16))
 
         mode_row.addWidget(self._edit_mode_btn)
         mode_row.addWidget(self._out_mode_btn)
         mode_row.addStretch(1)
+
+        # Quick aspect ratio chips directly above canvas
+        self._aspect_chips: dict[str, QPushButton] = {}
+        for mode_key, label in (
+            ("match_output", "跟随输出"),
+            ("16:9", "16:9"),
+            ("9:16", "9:16"),
+            ("4:3", "4:3"),
+            ("1:1", "1:1"),
+            ("free", "自由"),
+        ):
+            chip = QPushButton(label)
+            chip.setObjectName("ChipBtn")
+            chip.setCheckable(True)
+            chip.clicked.connect(lambda _c=False, k=mode_key: self._select_aspect_mode(k))
+            mode_row.addWidget(chip)
+            self._aspect_chips[mode_key] = chip
+
+        self._sync_crop_res_btn = QPushButton("同步选框分辨率")
+        self._sync_crop_res_btn.setToolTip("将当前裁剪选框像素宽高同步设为虚拟摄像头自定义输出分辨率")
+        self._sync_crop_res_btn.setIcon(load_icon("aspect-ratio", "#38BDF8", 16))
+        self._sync_crop_res_btn.setIconSize(icon_size(16))
+        mode_row.addWidget(self._sync_crop_res_btn)
+
         canvas_col.addLayout(mode_row)
 
         self._canvas = CropCanvas(self)
-        self._canvas.set_output_target_size(self._cfg.out_width, self._cfg.out_height)
+        self._canvas.set_output_target_size(self._transform.out_width, self._transform.out_height)
         canvas_col.addWidget(self._canvas, stretch=1)
         body.addLayout(canvas_col, stretch=1)
 
-        # Right Control Sidebar
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setFixedWidth(366)
-        sidebar = QWidget()
-        side_layout = QVBoxLayout(sidebar)
-        side_layout.setContentsMargins(0, 0, 6, 0)
-        side_layout.setSpacing(10)
+        # Right Zero-Scroll Dual-Tab Sidebar (Scheme 2)
+        self._side_tabs = QTabWidget()
+        self._side_tabs.setObjectName("SideTabs")
+        self._side_tabs.setFixedWidth(374)
 
-        side_layout.addWidget(self._build_vcam_card())
-        side_layout.addWidget(self._build_remote_card())
-        side_layout.addWidget(self._build_crop_card())
-        side_layout.addWidget(self._build_debug_card())
-        side_layout.addStretch(1)
+        tab_out = QWidget()
+        tab_out_l = QVBoxLayout(tab_out)
+        tab_out_l.setContentsMargins(0, 2, 0, 0)
+        tab_out_l.setSpacing(10)
+        tab_out_l.addWidget(self._build_vcam_card())
+        tab_out_l.addWidget(self._build_crop_card())
+        tab_out_l.addWidget(self._build_debug_card())
+        tab_out_l.addStretch(1)
 
-        scroll.setWidget(sidebar)
-        body.addWidget(scroll)
+        tab_remote = QWidget()
+        tab_remote_l = QVBoxLayout(tab_remote)
+        tab_remote_l.setContentsMargins(0, 2, 0, 0)
+        tab_remote_l.setSpacing(10)
+        tab_remote_l.addWidget(self._build_remote_card())
+        tab_remote_l.addWidget(self._build_network_card())
+        self._set_remote_controls_enabled(False)
+        tab_remote_l.addStretch(1)
+
+        self._side_tabs.addTab(tab_out, load_icon("videocam-outline", "#E2E8F0", 16), "输出与裁剪")
+        self._side_tabs.addTab(tab_remote, load_icon("tune", "#E2E8F0", 16), "手机联动与网络")
+
+        body.addWidget(self._side_tabs)
         outer.addLayout(body, stretch=1)
 
         # Status Bar
-        self._status_left = QLabel("就绪 | 方案一 TCP + H.264")
+        self._status_left = QLabel("就绪 | 混合 TCP+UDP & 动态码率")
         self._status_right = QLabel("来源: - | FPS: 0.0")
         self.statusBar().addWidget(self._status_left, 1)
         self.statusBar().addPermanentWidget(self._status_right)
@@ -311,8 +372,8 @@ class MainWindow(QMainWindow):
         card = QFrame()
         card.setObjectName("Card")
         v = QVBoxLayout(card)
-        v.setContentsMargins(12, 12, 12, 12)
-        v.setSpacing(9)
+        v.setContentsMargins(12, 11, 12, 11)
+        v.setSpacing(8)
 
         header = QHBoxLayout()
         ic = QLabel()
@@ -333,11 +394,41 @@ class MainWindow(QMainWindow):
         self._res_combo = QComboBox()
         for label, w, h in OUTPUT_PRESETS:
             self._res_combo.addItem(label, (w, h))
+        self._res_combo.addItem("自定义分辨率...", CUSTOM_RES_TAG)
         res_row.addWidget(self._res_combo, 1)
         v.addLayout(res_row)
 
+        # Inline Custom W x H Row (auto-even aligned for OBS / UnityCapture)
+        self._custom_res_row_widget = QWidget()
+        crow = QHBoxLayout(self._custom_res_row_widget)
+        crow.setContentsMargins(0, 0, 0, 0)
+        crow.setSpacing(6)
+        crow.addWidget(QLabel("自定义:"))
+
+        self._custom_w_spin = QSpinBox()
+        self._custom_w_spin.setRange(160, 3840)
+        self._custom_w_spin.setSingleStep(2)
+        self._custom_w_spin.setValue(self._transform.out_width)
+        self._custom_w_spin.setSuffix("px")
+        crow.addWidget(self._custom_w_spin, 1)
+
+        crow.addWidget(QLabel("x"))
+
+        self._custom_h_spin = QSpinBox()
+        self._custom_h_spin.setRange(160, 3840)
+        self._custom_h_spin.setSingleStep(2)
+        self._custom_h_spin.setValue(self._transform.out_height)
+        self._custom_h_spin.setSuffix("px")
+        crow.addWidget(self._custom_h_spin, 1)
+
+        self._apply_custom_res_btn = QPushButton("应用")
+        self._apply_custom_res_btn.setFixedWidth(54)
+        crow.addWidget(self._apply_custom_res_btn)
+        self._custom_res_row_widget.setVisible(False)
+        v.addWidget(self._custom_res_row_widget)
+
         fps_row = QHBoxLayout()
-        fps_row.addWidget(QLabel("输出帧率"))
+        fps_row.addWidget(QLabel("帧率"))
         self._fps_combo = QComboBox()
         for fps in (60, 30, 24, 15):
             self._fps_combo.addItem(f"{fps} FPS", fps)
@@ -363,11 +454,63 @@ class MainWindow(QMainWindow):
         v.addWidget(self._vcam_status_lbl)
         return card
 
+    def _build_crop_card(self) -> QFrame:
+        card, v = self._make_card("裁剪框与本地画面微调", "crop")
+
+        aspect_row = QHBoxLayout()
+        aspect_row.addWidget(QLabel("选框比例"))
+        self._aspect_combo = QComboBox()
+        self._aspect_combo.addItem("跟随输出分辨率比例", "match_output")
+        self._aspect_combo.addItem("锁定 16:9", "16:9")
+        self._aspect_combo.addItem("锁定 9:16 (竖屏)", "9:16")
+        self._aspect_combo.addItem("锁定 4:3", "4:3")
+        self._aspect_combo.addItem("锁定 1:1", "1:1")
+        self._aspect_combo.addItem("自由比例", "free")
+        aspect_row.addWidget(self._aspect_combo, 1)
+        v.addLayout(aspect_row)
+
+        fit_row = QHBoxLayout()
+        fit_row.addWidget(QLabel("适配方式"))
+        self._fit_combo = QComboBox()
+        self._fit_combo.addItem("等比补黑边 (不变形)", "letterbox")
+        self._fit_combo.addItem("拉伸填满输出", "stretch")
+        fit_row.addWidget(self._fit_combo, 1)
+        v.addLayout(fit_row)
+
+        act_row1 = QHBoxLayout()
+        self._reset_crop_btn = QPushButton("重置全屏")
+        self._reset_crop_btn.setIcon(load_icon("restart-alt", "#E2E8F0", 16))
+        self._reset_crop_btn.setIconSize(icon_size(16))
+
+        self._center_crop_btn = QPushButton("居中选框")
+        self._center_crop_btn.setIcon(load_icon("center-focus-strong-outline", "#E2E8F0", 16))
+        self._center_crop_btn.setIconSize(icon_size(16))
+        act_row1.addWidget(self._reset_crop_btn)
+        act_row1.addWidget(self._center_crop_btn)
+        v.addLayout(act_row1)
+
+        act_row2 = QHBoxLayout()
+        self._rotate_btn = QPushButton("本地旋转 90°")
+        self._rotate_btn.setIcon(load_icon("rotate-right", "#E2E8F0", 16))
+        self._rotate_btn.setIconSize(icon_size(16))
+
+        self._mirror_btn = QPushButton("水平镜像")
+        self._mirror_btn.setCheckable(True)
+        self._mirror_btn.setIcon(load_icon("flip", "#E2E8F0", 16))
+        self._mirror_btn.setIconSize(icon_size(16))
+        act_row2.addWidget(self._rotate_btn)
+        act_row2.addWidget(self._mirror_btn)
+        v.addLayout(act_row2)
+
+        self._eco_check = QCheckBox("省电预览 20fps (推荐老 Mac)")
+        v.addWidget(self._eco_check)
+        return card
+
     def _build_remote_card(self) -> QFrame:
-        card, v = self._make_card("手机采集联动控制 (双向实时同步)", "tune")
+        card, v = self._make_card("手机镜头与规格控制", "tune")
 
         r1 = QHBoxLayout()
-        r1.addWidget(QLabel("手机分辨率"))
+        r1.addWidget(QLabel("采集分辨率"))
         self._remote_res_combo = QComboBox()
         r1.addWidget(self._remote_res_combo, 1)
         v.addLayout(r1)
@@ -390,7 +533,6 @@ class MainWindow(QMainWindow):
         self._remote_rot_mode_btn.setIconSize(icon_size(16))
 
         self._remote_rot_step_btn = QPushButton("当前 0°")
-        self._remote_rot_step_btn.setToolTip("手动挡下切换手机输出旋转角 (0/90/180/270°)")
         self._remote_rot_step_btn.setIcon(load_icon("rotate-right", "#E2E8F0", 16))
         self._remote_rot_step_btn.setIconSize(icon_size(16))
 
@@ -398,7 +540,7 @@ class MainWindow(QMainWindow):
         r3.addWidget(self._remote_rot_step_btn)
         v.addLayout(r3)
 
-        # Continuous logarithmic zoom slider + readout + quick preset buttons
+        # Continuous logarithmic zoom slider + quick preset buttons
         z_hdr = QHBoxLayout()
         z_hdr.addWidget(QLabel("连续变焦"))
         z_hdr.addStretch(1)
@@ -419,93 +561,69 @@ class MainWindow(QMainWindow):
 
         row = QHBoxLayout()
         self._switch_cam_btn = QPushButton("切镜头")
-        self._switch_cam_btn.setIcon(load_icon("cameraswitch-outline", "#E2E8F0", 17))
-        self._switch_cam_btn.setIconSize(icon_size(17))
+        self._switch_cam_btn.setIcon(load_icon("cameraswitch-outline", "#E2E8F0", 16))
+        self._switch_cam_btn.setIconSize(icon_size(16))
 
         self._torch_btn = QPushButton("补光灯")
         self._torch_btn.setCheckable(True)
-        self._torch_btn.setIcon(load_icon("flash-off", "#E2E8F0", 17))
-        self._torch_btn.setIconSize(icon_size(17))
+        self._torch_btn.setIcon(load_icon("flash-off", "#E2E8F0", 16))
+        self._torch_btn.setIconSize(icon_size(16))
 
         self._keyframe_btn = QPushButton("关键帧")
-        self._keyframe_btn.setToolTip("花屏时请求手机立即发送关键帧")
-        self._keyframe_btn.setIcon(load_icon("refresh", "#E2E8F0", 17))
-        self._keyframe_btn.setIconSize(icon_size(17))
+        self._keyframe_btn.setIcon(load_icon("refresh", "#E2E8F0", 16))
+        self._keyframe_btn.setIconSize(icon_size(16))
 
         row.addWidget(self._switch_cam_btn)
         row.addWidget(self._torch_btn)
         row.addWidget(self._keyframe_btn)
         v.addLayout(row)
 
-        self._remote_info_lbl = QLabel("连接手机后自动识别该镜头支持的分辨率、帧率与连续变焦范围")
+        self._reacquire_cam_btn = QPushButton("通知手机重新获取摄像头")
+        self._reacquire_cam_btn.setIcon(load_icon("videocam-outline", "#F59E0B", 16))
+        self._reacquire_cam_btn.setIconSize(icon_size(16))
+        self._reacquire_cam_btn.setVisible(False)
+        v.addWidget(self._reacquire_cam_btn)
+
+        self._remote_info_lbl = QLabel("连接手机后自动识别该镜头支持的分辨率、帧率与变焦范围")
         self._remote_info_lbl.setObjectName("MutedLabel")
         self._remote_info_lbl.setWordWrap(True)
         v.addWidget(self._remote_info_lbl)
-
-        self._set_remote_controls_enabled(False)
         return card
 
-    def _build_crop_card(self) -> QFrame:
-        card, v = self._make_card("裁剪框与本地画面微调", "crop")
+    def _build_network_card(self) -> QFrame:
+        card, v = self._make_card("低延迟传输与动态码率", "wifi")
 
-        aspect_row = QHBoxLayout()
-        aspect_row.addWidget(QLabel("选框比例"))
-        self._aspect_combo = QComboBox()
-        self._aspect_combo.addItem("锁定 16:9", "16:9")
-        self._aspect_combo.addItem("锁定 4:3", "4:3")
-        self._aspect_combo.addItem("锁定 1:1", "1:1")
-        self._aspect_combo.addItem("自由比例", "free")
-        aspect_row.addWidget(self._aspect_combo, 1)
-        v.addLayout(aspect_row)
+        t_row = QHBoxLayout()
+        t_row.addWidget(QLabel("传输协议"))
+        self._transport_combo = QComboBox()
+        self._transport_combo.addItem("自动 (优先 UDP 低延迟)", "auto")
+        self._transport_combo.addItem("UDP (强制超低延迟)", "udp")
+        self._transport_combo.addItem("TCP (稳定兼容 / USB)", "tcp")
+        t_row.addWidget(self._transport_combo, 1)
+        v.addLayout(t_row)
 
-        fit_row = QHBoxLayout()
-        fit_row.addWidget(QLabel("适配方式"))
-        self._fit_combo = QComboBox()
-        self._fit_combo.addItem("等比补黑边 (不变形)", "letterbox")
-        self._fit_combo.addItem("拉伸填满输出", "stretch")
-        fit_row.addWidget(self._fit_combo, 1)
-        v.addLayout(fit_row)
+        b_row = QHBoxLayout()
+        self._abr_check = QCheckBox("开启自动动态码率 (ABR)")
+        self._abr_check.setChecked(True)
+        b_row.addWidget(self._abr_check)
+        b_row.addStretch(1)
+        self._live_br_lbl = QLabel("-- Mbps")
+        self._live_br_lbl.setStyleSheet("color: #38BDF8; font-weight: 600; font-family: Consolas, monospace;")
+        b_row.addWidget(self._live_br_lbl)
+        v.addLayout(b_row)
 
-        act_row1 = QHBoxLayout()
-        self._reset_crop_btn = QPushButton("重置全屏")
-        self._reset_crop_btn.setIcon(load_icon("restart-alt", "#E2E8F0", 17))
-        self._reset_crop_btn.setIconSize(icon_size(17))
-
-        self._center_crop_btn = QPushButton("居中选框")
-        self._center_crop_btn.setIcon(load_icon("center-focus-strong-outline", "#E2E8F0", 17))
-        self._center_crop_btn.setIconSize(icon_size(17))
-        act_row1.addWidget(self._reset_crop_btn)
-        act_row1.addWidget(self._center_crop_btn)
-        v.addLayout(act_row1)
-
-        act_row2 = QHBoxLayout()
-        self._rotate_btn = QPushButton("本地旋转 90°")
-        self._rotate_btn.setIcon(load_icon("rotate-right", "#E2E8F0", 17))
-        self._rotate_btn.setIconSize(icon_size(17))
-
-        self._mirror_btn = QPushButton("水平镜像")
-        self._mirror_btn.setCheckable(True)
-        self._mirror_btn.setIcon(load_icon("flip", "#E2E8F0", 17))
-        self._mirror_btn.setIconSize(icon_size(17))
-        act_row2.addWidget(self._rotate_btn)
-        act_row2.addWidget(self._mirror_btn)
-        v.addLayout(act_row2)
-
-        self._eco_check = QCheckBox("省电预览 20fps (推荐老 Mac)")
-        v.addWidget(self._eco_check)
+        hint = QLabel("自动模式下先探测 UDP 连通性，遇防火墙或 USB 转发自动无感回落 TCP；拥塞时动态调节编码码率不卡顿。")
+        hint.setObjectName("MutedLabel")
+        hint.setWordWrap(True)
+        v.addWidget(hint)
         return card
 
     def _build_debug_card(self) -> QFrame:
         card, v = self._make_card("本地自测工具", "settings-outline")
         self._sim_btn = QPushButton("启动本地模拟 H.264 推流")
-        self._sim_btn.setIcon(load_icon("play-arrow", "#E2E8F0", 17))
-        self._sim_btn.setIconSize(icon_size(17))
+        self._sim_btn.setIcon(load_icon("play-arrow", "#E2E8F0", 16))
+        self._sim_btn.setIconSize(icon_size(16))
         v.addWidget(self._sim_btn)
-
-        tip = QLabel("无需手机即可测试 TCP+H.264 解码、规格/变焦双向联动、选框裁剪与虚拟摄像头输出。")
-        tip.setObjectName("MutedLabel")
-        tip.setWordWrap(True)
-        v.addWidget(tip)
         return card
 
     # ------------------------------------------------------------------ Signals & Config
@@ -518,9 +636,10 @@ class MainWindow(QMainWindow):
 
         self._edit_mode_btn.clicked.connect(lambda: self._set_view_mode(False))
         self._out_mode_btn.clicked.connect(lambda: self._set_view_mode(True))
+        self._sync_crop_res_btn.clicked.connect(self._sync_crop_size_to_output)
 
         self._canvas.crop_changed.connect(self._on_crop_changed)
-        self._aspect_combo.currentIndexChanged.connect(self._on_aspect_changed)
+        self._aspect_combo.currentIndexChanged.connect(self._on_aspect_combo_changed)
         self._fit_combo.currentIndexChanged.connect(self._on_fit_changed)
         self._reset_crop_btn.clicked.connect(self._canvas.reset_crop)
         self._center_crop_btn.clicked.connect(self._canvas.center_crop)
@@ -529,14 +648,20 @@ class MainWindow(QMainWindow):
         self._eco_check.toggled.connect(self._on_eco_toggled)
 
         self._res_combo.currentIndexChanged.connect(self._on_output_preset_changed)
+        self._apply_custom_res_btn.clicked.connect(self._on_apply_custom_resolution)
         self._vcam_btn.clicked.connect(self._toggle_vcam)
 
-        # Remote phone sync controls
+        # Remote phone & network sync controls
         self._remote_res_combo.currentIndexChanged.connect(self._on_remote_stream_config_changed)
         self._remote_fps_combo.currentIndexChanged.connect(self._on_remote_stream_config_changed)
         self._remote_br_combo.currentIndexChanged.connect(self._on_remote_stream_config_changed)
         self._remote_rot_mode_btn.clicked.connect(self._on_remote_rot_mode_toggled)
         self._remote_rot_step_btn.clicked.connect(self._on_remote_rot_step_clicked)
+        self._transport_combo.currentIndexChanged.connect(self._on_transport_mode_changed)
+        self._abr_check.toggled.connect(self._on_abr_toggled)
+        self._reacquire_cam_btn.clicked.connect(
+            lambda: self._server.send_control(ControlCommand.reacquire_camera())
+        )
 
         self._remote_zoom_slider.sliderPressed.connect(self._on_zoom_slider_pressed)
         self._remote_zoom_slider.sliderReleased.connect(self._on_zoom_slider_released)
@@ -558,27 +683,89 @@ class MainWindow(QMainWindow):
         self.sig_error.connect(self._on_error)
 
     def _apply_config_to_controls(self) -> None:
-        idx = self._aspect_combo.findData(self._cfg.aspect_mode)
-        if idx >= 0:
-            self._aspect_combo.setCurrentIndex(idx)
+        self._select_aspect_mode(self._cfg.aspect_mode, adjust_now=False)
+
         idx = self._fit_combo.findData(self._cfg.fit_mode)
         if idx >= 0:
             self._fit_combo.setCurrentIndex(idx)
-        for i in range(self._res_combo.count()):
-            if self._res_combo.itemData(i) == (self._cfg.out_width, self._cfg.out_height):
-                self._res_combo.setCurrentIndex(i)
-                break
+
+        self._apply_output_resolution_ui(self._transform.out_width, self._transform.out_height)
+
         idx = self._fps_combo.findData(self._cfg.out_fps)
         if idx >= 0:
             self._fps_combo.setCurrentIndex(idx)
         idx = self._backend_combo.findData(self._cfg.preferred_backend)
         if idx >= 0:
             self._backend_combo.setCurrentIndex(idx)
+        idx = self._transport_combo.findData(self._cfg.transport_mode)
+        if idx >= 0:
+            self._transport_combo.setCurrentIndex(idx)
 
         self._mirror_btn.setChecked(self._cfg.mirror_h)
         self._eco_check.setChecked(self._cfg.eco_preview_fps)
-        self._canvas.set_aspect_mode(self._cfg.aspect_mode, adjust_now=False)
         self._canvas.set_crop_rect(self._transform.crop, emit_signal=False)
+
+    def _apply_output_resolution_ui(self, w: int, h: int) -> None:
+        w = _align_even_res(w)
+        h = _align_even_res(h)
+        self._syncing_res_ui = True
+        try:
+            matched_idx = -1
+            for i in range(self._res_combo.count()):
+                if self._res_combo.itemData(i) == (w, h):
+                    matched_idx = i
+                    break
+            if matched_idx >= 0:
+                self._res_combo.setCurrentIndex(matched_idx)
+                self._custom_res_row_widget.setVisible(False)
+            else:
+                custom_idx = self._res_combo.findData(CUSTOM_RES_TAG)
+                if custom_idx >= 0:
+                    self._res_combo.setCurrentIndex(custom_idx)
+                self._custom_res_row_widget.setVisible(True)
+            self._custom_w_spin.setValue(w)
+            self._custom_h_spin.setValue(h)
+        finally:
+            self._syncing_res_ui = False
+
+    def _commit_output_resolution(self, w: int, h: int, reopen_if_running: bool = False) -> None:
+        w = _align_even_res(w)
+        h = _align_even_res(h)
+        self._cfg.out_width, self._cfg.out_height = w, h
+        with self._transform_lock:
+            self._transform.out_width = w
+            self._transform.out_height = h
+        self._canvas.set_output_target_size(w, h)
+        self._last_rendered_seq = -1
+
+        if reopen_if_running and self._vcam_running:
+            self._stop_vcam()
+            self._toggle_vcam()
+
+    def _sync_crop_size_to_output(self) -> None:
+        px = self._canvas.get_crop_pixel_size()
+        if px is None:
+            self._status_left.setText("当前无画面帧，连接手机或开启模拟推流后即可同步选框分辨率")
+            return
+        cw, ch = _align_even_res(px[0]), _align_even_res(px[1])
+        self._apply_output_resolution_ui(cw, ch)
+        self._commit_output_resolution(cw, ch, reopen_if_running=True)
+        self._status_left.setText(f"已同步选框分辨率至虚拟摄像头输出: {cw}x{ch}")
+
+    def _select_aspect_mode(self, mode: str, adjust_now: bool = True) -> None:
+        if mode not in self._aspect_chips:
+            mode = "match_output"
+        self._cfg.aspect_mode = mode
+        for k, chip in self._aspect_chips.items():
+            chip.blockSignals(True)
+            chip.setChecked(k == mode)
+            chip.blockSignals(False)
+        self._aspect_combo.blockSignals(True)
+        idx = self._aspect_combo.findData(mode)
+        if idx >= 0:
+            self._aspect_combo.setCurrentIndex(idx)
+        self._aspect_combo.blockSignals(False)
+        self._canvas.set_aspect_mode(mode, adjust_now=adjust_now)
 
     def _selected_ip(self) -> str:
         ip = self._ip_combo.currentData()
@@ -649,6 +836,8 @@ class MainWindow(QMainWindow):
             self._switch_cam_btn,
             self._torch_btn,
             self._keyframe_btn,
+            self._transport_combo,
+            self._abr_check,
         ):
             w.setEnabled(enabled)
         for btn in self._zoom_preset_buttons:
@@ -661,6 +850,8 @@ class MainWindow(QMainWindow):
             self._server.stop()
             self._frame_buf.clear()
             self._canvas.set_frame(None)
+            self._camera_preempted = False
+            self._reacquire_cam_btn.setVisible(False)
             self._server_btn.setText("启动监听")
             self._server_btn.setObjectName("PrimaryBtn")
             self._server_btn.setIcon(load_icon("play-arrow", "#FFFFFF", 18))
@@ -690,7 +881,8 @@ class MainWindow(QMainWindow):
         self._conn_badge.setObjectName("StatusBadgeWarn")
         self._port_spin.setEnabled(False)
         self._repolish(self._server_btn, self._conn_badge)
-        self._status_left.setText(f"正在监听 {self._selected_ip()}:{bound}")
+        udp_hint = f" (UDP:{self._server.udp_port})" if self._server.udp_port else ""
+        self._status_left.setText(f"正在监听 {self._selected_ip()}:{bound}{udp_hint}")
 
     def _on_video_config(self, sps_pps: bytes) -> None:
         self._decoder.configure(sps_pps)
@@ -698,6 +890,7 @@ class MainWindow(QMainWindow):
     def _on_video_frame(self, data: bytes, rotation_deg: int, is_keyframe: bool) -> None:
         rgb = self._decoder.decode(data)
         if rgb is not None:
+            self._camera_preempted = False
             self._frame_buf.put(rgb, stream_rotation=rotation_deg)
             self._rx_frame_count += 1
 
@@ -706,22 +899,27 @@ class MainWindow(QMainWindow):
         self._frame_buf.clear()
         self._last_source_size = (0, 0)
         self._connected_device = peer
+        self._camera_preempted = False
+        self._reacquire_cam_btn.setVisible(False)
         self._wifi_icon_label.setPixmap(load_icon("wifi", "#22C55E", 20).pixmap(20, 20))
         self._conn_badge.setText(f"已连接 {peer}")
         self._conn_badge.setObjectName("StatusBadgeOk")
         self._repolish(self._conn_badge)
         self._set_remote_controls_enabled(True)
+        self._update_proto_badge("tcp")
         self._status_left.setText(f"手机已接入: {peer}")
 
     def _on_client_disconnected(self, peer: str) -> None:
         self._frame_buf.clear()
         self._canvas.set_frame(None)
         self._connected_device = ""
+        self._camera_preempted = False
+        self._reacquire_cam_btn.setVisible(False)
         self._source_res_text = "-"
         self._last_source_size = (0, 0)
         self._set_remote_controls_enabled(False)
         self._reset_link_metrics_ui()
-        self._remote_info_lbl.setText("连接手机后自动识别该镜头支持的分辨率、帧率与连续变焦范围")
+        self._remote_info_lbl.setText("连接手机后自动识别该镜头支持的分辨率、帧率与变焦范围")
         if self._server.is_running:
             self._wifi_icon_label.setPixmap(load_icon("wifi", "#38BDF8", 20).pixmap(20, 20))
             self._conn_badge.setText(f"等待连接 :{self._server.bound_port}")
@@ -738,10 +936,39 @@ class MainWindow(QMainWindow):
 
         self._connected_device = msg.device
         self._source_res_text = f"{msg.width}x{msg.height}"
+        self._apply_camera_preempted_ui(msg.camera_state == "preempted")
+        self._update_proto_badge(msg.active_transport)
         self._populate_remote_capabilities(msg)
         self._status_left.setText(
-            f"已连接: {msg.device} ({msg.width}x{msg.height} @ {msg.fps}fps {msg.bitrate_kbps // 1000}M)"
+            f"已连接: {msg.device} ({msg.width}x{msg.height} @ {msg.fps}fps {msg.active_transport.upper()})"
         )
+
+    def _apply_camera_preempted_ui(self, preempted: bool) -> None:
+        self._camera_preempted = preempted
+        self._reacquire_cam_btn.setVisible(preempted)
+        if not self._connected_device:
+            return
+        if preempted:
+            self._conn_badge.setText("摄像头被占用 (待机测试图)")
+            self._conn_badge.setObjectName("StatusBadgeWarn")
+            self._status_left.setText("手机摄像头被其他应用占用，连接保持中，已自动切换至待机测试图")
+        else:
+            self._conn_badge.setText(f"已连接 {self._connected_device}")
+            self._conn_badge.setObjectName("StatusBadgeOk")
+        self._repolish(self._conn_badge)
+
+    def _update_proto_badge(self, active_transport: str) -> None:
+        self._active_transport = "udp" if active_transport == "udp" else "tcp"
+        if not self._connected_device:
+            self._proto_badge.setText("TCP")
+            self._proto_badge.setObjectName("ProtoBadgeIdle")
+        elif self._active_transport == "udp":
+            self._proto_badge.setText("UDP")
+            self._proto_badge.setObjectName("ProtoBadgeUdp")
+        else:
+            self._proto_badge.setText("TCP")
+            self._proto_badge.setObjectName("ProtoBadgeTcp")
+        self._repolish(self._proto_badge)
 
     def _select_combo_value(self, combo: QComboBox, target) -> None:
         for i in range(combo.count()):
@@ -801,22 +1028,28 @@ class MainWindow(QMainWindow):
                 self._remote_br_combo.addItem(label, br)
             self._select_combo_value(self._remote_br_combo, msg.bitrate_kbps)
 
+            self._remote_transport_mode = msg.transport_mode
+            self._select_combo_value(self._transport_combo, msg.transport_mode)
+            self._remote_bitrate_mode = msg.bitrate_mode
+            self._abr_check.setChecked(msg.bitrate_mode == "auto")
+            self._remote_active_br_kbps = msg.active_bitrate_kbps or msg.bitrate_kbps
+            self._live_br_lbl.setText(f"{self._remote_active_br_kbps / 1000:.1f} Mbps")
+
             self._remote_zoom_min = max(0.3, float(caps.zoom_min))
             self._remote_zoom_max = max(self._remote_zoom_min, float(caps.zoom_max))
             self._rebuild_zoom_preset_buttons(caps.zoom_presets)
             self._sync_zoom_ui(msg.zoom)
-
             self._update_remote_rot_ui(msg.rotation_mode, msg.rotation)
 
             self._torch_btn.setEnabled(caps.has_flash)
             self._torch_btn.setChecked(msg.torch)
             self._torch_btn.setIcon(
-                load_icon("flash-on" if msg.torch else "flash-off", "#FFFFFF" if msg.torch else "#E2E8F0", 17)
+                load_icon("flash-on" if msg.torch else "flash-off", "#FFFFFF" if msg.torch else "#E2E8F0", 16)
             )
 
             lens_label = "后置摄像头" if msg.facing == "back" else "前置摄像头"
             self._remote_info_lbl.setText(
-                f"当前镜头: {lens_label} | 连续变焦 {self._remote_zoom_min:g}x~{self._remote_zoom_max:g}x"
+                f"当前镜头: {lens_label} | 变焦 {self._remote_zoom_min:g}x~{self._remote_zoom_max:g}x"
             )
         finally:
             self._syncing_remote_ui = False
@@ -851,46 +1084,53 @@ class MainWindow(QMainWindow):
         return time.monotonic() < self._remote_edit_guard_until.get(key, 0.0)
 
     def _reset_link_metrics_ui(self) -> None:
+        self._proto_badge.setText("TCP")
+        self._proto_badge.setObjectName("ProtoBadgeIdle")
+        self._repolish(self._proto_badge)
         self._rtt_badge.setText("--ms")
         self._rtt_badge.setStyleSheet("color: #64748B; font-weight: 700; font-family: Consolas, monospace;")
         self._loss_badge.setText("--%")
         self._loss_badge.setStyleSheet("color: #64748B; font-weight: 700; font-family: Consolas, monospace;")
+        self._live_br_lbl.setText("-- Mbps")
 
     def _update_link_metrics_ui(self, rtt_ms: int, loss_pct: float) -> None:
         if rtt_ms >= 0:
-            if rtt_ms < 40:
-                rtt_color = "#22C55E"
-            elif rtt_ms <= 120:
-                rtt_color = "#F59E0B"
-            else:
-                rtt_color = "#EF4444"
+            rtt_color = "#22C55E" if rtt_ms < 40 else ("#F59E0B" if rtt_ms <= 120 else "#EF4444")
             self._rtt_badge.setText(f"{rtt_ms}ms")
             self._rtt_badge.setStyleSheet(f"color: {rtt_color}; font-weight: 700; font-family: Consolas, monospace;")
 
-        if loss_pct >= 0.0:
-            if loss_pct < 1.0:
-                loss_color = "#22C55E"
-            elif loss_pct <= 5.0:
-                loss_color = "#F59E0B"
-            else:
-                loss_color = "#EF4444"
-            self._loss_badge.setText(f"{loss_pct:.1f}%")
+        # Combine sender congestion drop rate with real UDP receiver loss when on UDP
+        eff_loss = max(loss_pct, self._server.udp_loss_pct) if self._active_transport == "udp" else loss_pct
+        if eff_loss >= 0.0:
+            loss_color = "#22C55E" if eff_loss < 1.0 else ("#F59E0B" if eff_loss <= 5.0 else "#EF4444")
+            self._loss_badge.setText(f"{eff_loss:.1f}%")
             self._loss_badge.setStyleSheet(f"color: {loss_color}; font-weight: 700; font-family: Consolas, monospace;")
 
     def _on_status(self, st: StatusMessage) -> None:
-        """Full bidirectional sync whenever the phone modifies any parameter locally."""
+        self._update_proto_badge(st.active_transport)
         self._update_link_metrics_ui(st.rtt_ms, st.loss_pct)
+        self._apply_camera_preempted_ui(st.camera_state == "preempted")
+
+        if st.active_bitrate_kbps > 0:
+            self._remote_active_br_kbps = st.active_bitrate_kbps
+            prefix = "ABR " if st.bitrate_mode == "auto" else ""
+            self._live_br_lbl.setText(f"{prefix}{st.active_bitrate_kbps / 1000:.1f} Mbps")
+
         self._syncing_remote_ui = True
         try:
             if not self._is_remote_guarded("torch"):
                 self._torch_btn.setChecked(st.torch)
                 self._torch_btn.setIcon(
-                    load_icon("flash-on" if st.torch else "flash-off", "#FFFFFF" if st.torch else "#E2E8F0", 17)
+                    load_icon("flash-on" if st.torch else "flash-off", "#FFFFFF" if st.torch else "#E2E8F0", 16)
                 )
             if not self._is_remote_guarded("rotation"):
                 self._update_remote_rot_ui(st.rotation_mode, st.rotation)
             if not self._is_remote_guarded("zoom"):
                 self._sync_zoom_ui(st.zoom)
+            if not self._is_remote_guarded("transport"):
+                self._select_combo_value(self._transport_combo, st.transport_mode)
+            if not self._is_remote_guarded("bitrate_mode"):
+                self._abr_check.setChecked(st.bitrate_mode == "auto")
             if not self._is_remote_guarded("stream_config"):
                 if st.width > 0 and st.height > 0:
                     self._source_res_text = f"{st.width}x{st.height}"
@@ -919,6 +1159,26 @@ class MainWindow(QMainWindow):
         cmd = ControlCommand.set_stream_config(width=w, height=h, fps=int(fps), bitrate_kbps=int(br))
         if self._server.send_control(cmd):
             self._status_left.setText(f"已下发手机规格切换: {w}x{h} @ {fps}fps ({int(br)//1000}M)")
+
+    def _on_transport_mode_changed(self) -> None:
+        if self._syncing_remote_ui:
+            return
+        mode = str(self._transport_combo.currentData() or "auto")
+        self._cfg.transport_mode = mode
+        if not self._connected_device:
+            return
+        self._mark_remote_edit("transport", 1.0)
+        self._server.send_control(ControlCommand.set_transport_mode(mode))
+        self._status_left.setText(f"已切换传输协议模式: {mode.upper()}")
+
+    def _on_abr_toggled(self, checked: bool) -> None:
+        if self._syncing_remote_ui or not self._connected_device:
+            return
+        br = int(self._remote_br_combo.currentData() or 6000)
+        mode = "auto" if checked else "manual"
+        self._mark_remote_edit("bitrate_mode", 1.0)
+        self._server.send_control(ControlCommand.set_bitrate_mode(mode, br))
+        self._status_left.setText("已开启自动动态码率 (ABR)" if checked else f"已切换为固定码率 {br // 1000}M")
 
     def _on_remote_rot_mode_toggled(self) -> None:
         if self._syncing_remote_ui or not self._connected_device:
@@ -978,7 +1238,7 @@ class MainWindow(QMainWindow):
         self._mark_remote_edit("torch", 0.85)
         self._torch_enabled = checked
         self._torch_btn.setIcon(
-            load_icon("flash-on" if checked else "flash-off", "#FFFFFF" if checked else "#E2E8F0", 17)
+            load_icon("flash-on" if checked else "flash-off", "#FFFFFF" if checked else "#E2E8F0", 16)
         )
         self._server.send_control(ControlCommand.set_torch(checked))
 
@@ -990,10 +1250,9 @@ class MainWindow(QMainWindow):
         self._cfg.crop_w, self._cfg.crop_h = crop.w, crop.h
         self._last_rendered_seq = -1
 
-    def _on_aspect_changed(self) -> None:
+    def _on_aspect_combo_changed(self) -> None:
         mode = str(self._aspect_combo.currentData())
-        self._cfg.aspect_mode = mode
-        self._canvas.set_aspect_mode(mode, adjust_now=True)
+        self._select_aspect_mode(mode, adjust_now=True)
 
     def _on_fit_changed(self) -> None:
         fit = str(self._fit_combo.currentData())
@@ -1024,31 +1283,46 @@ class MainWindow(QMainWindow):
         self._ui_timer.setInterval(50 if self._cfg.eco_preview_fps else 28)
 
     def _on_output_preset_changed(self) -> None:
+        if self._syncing_res_ui:
+            return
         data = self._res_combo.currentData()
+        if data == CUSTOM_RES_TAG:
+            self._custom_res_row_widget.setVisible(True)
+            return
         if not data:
             return
+        self._custom_res_row_widget.setVisible(False)
         w, h = data
-        self._cfg.out_width, self._cfg.out_height = w, h
-        with self._transform_lock:
-            self._transform.out_width = w
-            self._transform.out_height = h
-        self._canvas.set_output_target_size(w, h)
+        self._custom_w_spin.setValue(w)
+        self._custom_h_spin.setValue(h)
+        self._commit_output_resolution(w, h, reopen_if_running=False)
+
+    def _on_apply_custom_resolution(self) -> None:
+        w = _align_even_res(self._custom_w_spin.value())
+        h = _align_even_res(self._custom_h_spin.value())
+        self._custom_w_spin.setValue(w)
+        self._custom_h_spin.setValue(h)
+        self._commit_output_resolution(w, h, reopen_if_running=True)
+        self._status_left.setText(f"已应用自定义虚拟摄像头分辨率: {w}x{h}")
+
+    def _current_target_output_size(self) -> tuple[int, int]:
+        data = self._res_combo.currentData()
+        if data == CUSTOM_RES_TAG or not isinstance(data, tuple):
+            return _align_even_res(self._custom_w_spin.value()), _align_even_res(self._custom_h_spin.value())
+        return _align_even_res(data[0]), _align_even_res(data[1])
 
     def _toggle_vcam(self) -> None:
         if self._vcam_running:
             self._stop_vcam()
             return
 
-        w, h = self._res_combo.currentData()
+        w, h = self._current_target_output_size()
         fps = int(self._fps_combo.currentData())
         backend = str(self._backend_combo.currentData())
 
-        self._cfg.out_width, self._cfg.out_height = w, h
+        self._commit_output_resolution(w, h, reopen_if_running=False)
         self._cfg.out_fps = fps
         self._cfg.preferred_backend = backend
-        with self._transform_lock:
-            self._transform.out_width = w
-            self._transform.out_height = h
 
         try:
             dev_info = self._vcam.open(width=w, height=h, fps=fps, preferred_backend=backend)
@@ -1071,6 +1345,9 @@ class MainWindow(QMainWindow):
         self._repolish(self._vcam_btn)
         self._vcam_status_lbl.setText(f"输出中: {dev_info} | {w}x{h}@{fps}fps")
         self._res_combo.setEnabled(False)
+        self._custom_w_spin.setEnabled(False)
+        self._custom_h_spin.setEnabled(False)
+        self._apply_custom_res_btn.setEnabled(False)
         self._fps_combo.setEnabled(False)
         self._backend_combo.setEnabled(False)
 
@@ -1086,26 +1363,32 @@ class MainWindow(QMainWindow):
         self._repolish(self._vcam_btn)
         self._vcam_status_lbl.setText("未开启输出")
         self._res_combo.setEnabled(True)
+        self._custom_w_spin.setEnabled(True)
+        self._custom_h_spin.setEnabled(True)
+        self._apply_custom_res_btn.setEnabled(True)
         self._fps_combo.setEnabled(True)
         self._backend_combo.setEnabled(True)
 
     def _vcam_push_loop(self, out_w: int, out_h: int, fps: int) -> None:
-        standby = np.zeros((out_h, out_w, 3), dtype=np.uint8)
+        idle_black = np.zeros((out_h, out_w, 3), dtype=np.uint8)
         while self._vcam_running and self._vcam.is_open:
-            _, frame, stream_rot = self._frame_buf.get()
-            if frame is None:
-                out_frame = standby
+            if self._camera_preempted:
+                out_frame = render_standby_frame(out_w, out_h)
             else:
-                with self._transform_lock:
-                    cfg = TransformConfig(
-                        crop=self._transform.crop,
-                        rotation_deg=(self._transform.rotation_deg + stream_rot) % 360,
-                        mirror_h=self._transform.mirror_h,
-                        fit_mode=self._transform.fit_mode,
-                        out_width=out_w,
-                        out_height=out_h,
-                    )
-                out_frame = apply_transform(frame, cfg)
+                _, frame, stream_rot = self._frame_buf.get()
+                if frame is None:
+                    out_frame = idle_black
+                else:
+                    with self._transform_lock:
+                        cfg = TransformConfig(
+                            crop=self._transform.crop,
+                            rotation_deg=(self._transform.rotation_deg + stream_rot) % 360,
+                            mirror_h=self._transform.mirror_h,
+                            fit_mode=self._transform.fit_mode,
+                            out_width=out_w,
+                            out_height=out_h,
+                        )
+                    out_frame = apply_transform(frame, cfg)
             try:
                 self._vcam.send(out_frame)
                 self._vcam.sleep_until_next_frame()
@@ -1133,14 +1416,14 @@ class MainWindow(QMainWindow):
         )
         self._synthetic.start()
         self._sim_btn.setText("停止本地模拟推流")
-        self._sim_btn.setIcon(load_icon("stop", "#E2E8F0", 17))
+        self._sim_btn.setIcon(load_icon("stop", "#E2E8F0", 16))
 
     def _stop_synthetic_stream(self) -> None:
         if self._synthetic is not None:
             self._synthetic.stop()
             self._synthetic = None
         self._sim_btn.setText("启动本地模拟 H.264 推流")
-        self._sim_btn.setIcon(load_icon("play-arrow", "#E2E8F0", 17))
+        self._sim_btn.setIcon(load_icon("play-arrow", "#E2E8F0", 16))
 
     # ------------------------------------------------------------------ Preview Timer & Shutdown
     def _on_ui_tick(self) -> None:
@@ -1150,7 +1433,14 @@ class MainWindow(QMainWindow):
             self._rx_fps = self._rx_frame_count / elapsed
             self._rx_frame_count = 0
             self._last_fps_ts = now
-            self._status_right.setText(f"来源: {self._source_res_text} | FPS: {self._rx_fps:.1f}")
+            proto = self._active_transport.upper() if self._connected_device else "-"
+            self._status_right.setText(f"来源: {self._source_res_text} | {proto} | FPS: {self._rx_fps:.1f}")
+
+        if self._camera_preempted:
+            with self._transform_lock:
+                ow, oh = self._transform.out_width, self._transform.out_height
+            self._canvas.set_frame(render_standby_frame(ow, oh, phase_sec=now))
+            return
 
         seq, frame, stream_rot = self._frame_buf.get()
         if frame is None or seq == self._last_rendered_seq:

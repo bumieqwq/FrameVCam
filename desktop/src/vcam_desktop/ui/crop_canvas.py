@@ -11,8 +11,10 @@ from vcam_desktop.media.pipeline import MIN_CROP_FRACTION, CropRect
 from vcam_desktop.ui.icons import load_pixmap
 
 ASPECT_RATIOS: dict[str, float | None] = {
+    "match_output": None,  # dynamically resolved from _out_target_size
     "free": None,
     "16:9": 16.0 / 9.0,
+    "9:16": 9.0 / 16.0,
     "4:3": 4.0 / 3.0,
     "1:1": 1.0,
 }
@@ -48,8 +50,27 @@ class CropCanvas(QWidget):
     def crop_rect(self) -> CropRect:
         return self._crop
 
+    def _active_aspect_ratio(self) -> float | None:
+        if self._aspect_mode == "match_output":
+            ow, oh = self._out_target_size
+            return float(ow) / float(max(1, oh))
+        return ASPECT_RATIOS.get(self._aspect_mode)
+
+    def get_crop_pixel_size(self) -> tuple[int, int] | None:
+        if self._frame_rgb is None:
+            return None
+        src_h, src_w = self._frame_rgb.shape[:2]
+        x0, y0, x1, y1 = self._crop.to_pixel_box(src_w, src_h)
+        return x1 - x0, y1 - y0
+
     def set_output_target_size(self, width: int, height: int) -> None:
         self._out_target_size = (max(16, width), max(16, height))
+        if self._aspect_mode == "match_output" and self._frame_rgb is not None:
+            h, w = self._frame_rgb.shape[:2]
+            ratio = self._active_aspect_ratio()
+            if ratio is not None:
+                self._crop = self._crop.fitted_to_aspect(ratio, w, h)
+                self.crop_changed.emit(self._crop)
         self.update()
 
     def set_preview_output_only(self, enabled: bool) -> None:
@@ -62,7 +83,7 @@ class CropCanvas(QWidget):
         if mode not in ASPECT_RATIOS:
             mode = "free"
         self._aspect_mode = mode
-        ratio = ASPECT_RATIOS[mode]
+        ratio = self._active_aspect_ratio()
         if adjust_now and ratio is not None and self._frame_rgb is not None:
             h, w = self._frame_rgb.shape[:2]
             self._crop = self._crop.fitted_to_aspect(ratio, w, h)
@@ -76,7 +97,7 @@ class CropCanvas(QWidget):
         self.update()
 
     def reset_crop(self) -> None:
-        ratio = ASPECT_RATIOS.get(self._aspect_mode)
+        ratio = self._active_aspect_ratio()
         if ratio is not None and self._frame_rgb is not None:
             h, w = self._frame_rgb.shape[:2]
             self._crop = CropRect(0.0, 0.0, 1.0, 1.0).fitted_to_aspect(ratio, w, h)
@@ -214,7 +235,7 @@ class CropCanvas(QWidget):
         if "b" in self._drag_mode:
             bottom = min(1.0, max(top + MIN_CROP_FRACTION, sc.y + sc.h + dy))
 
-        ratio = ASPECT_RATIOS.get(self._aspect_mode)
+        ratio = self._active_aspect_ratio()
         if ratio is not None and self._frame_rgb is not None:
             src_h, src_w = self._frame_rgb.shape[:2]
             # Convert normalized dimensions to pixel space, enforce ratio, then back
