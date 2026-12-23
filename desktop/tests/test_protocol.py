@@ -11,6 +11,7 @@ from vcam_desktop.protocol import (
     MAGIC,
     PROTOCOL_VERSION,
     ControlCommand,
+    DeviceCapabilities,
     FrameParser,
     HelloMessage,
     MsgType,
@@ -95,5 +96,38 @@ def test_rotation_flags_and_connect_uri() -> None:
 def test_control_commands_and_max_payload_guard() -> None:
     cmd = ControlCommand.set_torch(True)
     assert b'"set_torch"' in cmd.to_bytes()
+
+    cfg_cmd = ControlCommand.set_stream_config(2560, 1440, 60, 12000)
+    assert b'"set_stream_config"' in cfg_cmd.to_bytes()
+    assert b'2560' in cfg_cmd.to_bytes()
+
+    rot_cmd = ControlCommand.set_rotation_mode("manual", 90)
+    assert b'"manual"' in rot_cmd.to_bytes() and b'90' in rot_cmd.to_bytes()
+
+    caps = DeviceCapabilities(
+        resolutions=[(1280, 720), (1920, 1080), (3840, 2160)],
+        fps=[24, 30, 60],
+        bitrates_kbps=[4000, 10000, 20000],
+        zoom_min=0.6,
+        zoom_max=10.0,
+        zoom_presets=[0.6, 1.0, 2.0, 3.2],
+        has_flash=True,
+    )
+    hello = HelloMessage(
+        device="Android Phone",
+        width=1920,
+        height=1080,
+        fps=60,
+        bitrate_kbps=10000,
+        rotation_mode="auto",
+        zoom=0.6,
+        capabilities=caps,
+    )
+    parsed = HelloMessage.from_bytes(hello.to_bytes())
+    assert parsed.capabilities is not None
+    assert (3840, 2160) in parsed.capabilities.resolutions
+    assert 60 in parsed.capabilities.fps
+    assert parsed.capabilities.zoom_min == 0.6
+
     with pytest.raises(ValueError):
-        pack_frame(MsgType.VIDEO_FRAME, b"\x00" * (5 * 1024 * 1024))
+        pack_frame(MsgType.VIDEO_FRAME, b"\x00" * (9 * 1024 * 1024))
