@@ -3,6 +3,7 @@ package com.vcam.android.camera
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Rect
+import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
@@ -17,19 +18,18 @@ import android.os.HandlerThread
 import android.util.Log
 import android.util.Size
 import android.view.Surface
-import android.view.SurfaceHolder
 
 /**
- * Camera2 engine with:
- * - Aspect-ratio matched preview buffer sizing (zero viewfinder distortion)
- * - Dynamic per-lens CameraCapabilities probing (up to 4K & 60 FPS + ultra-wide zoom)
- * - Zero-copy MediaCodec InputSurface hot-attachment
- * - Real coordinate tap-to-focus (CONTROL_AF_REGIONS / CONTROL_AE_REGIONS)
+ * Race-free Camera2 engine backed by TextureView SurfaceTexture:
+ * - Synchronously configures SurfaceTexture buffer size before creating Surface & CaptureSession (zero distortion).
+ * - Atomic `reconfigureStreaming()` on bgHandler eliminates double-session races on hot-reconfig.
+ * - Pre-checks physical multi-cam dual-stream with landscape sizes and API 29+ isSessionConfigurationSupported.
  */
 class Camera2StreamEngine(
     context: Context,
     private val onCapabilitiesReady: (CameraCapabilityProfile, Size) -> Unit,
-    private val onMinimapModeChanged: (liveAvailable: Boolean) -> Unit,
+    private val onPreviewSizeChanged: (Size) -> Unit,
+    private val onMinimapModeChanged: (liveAvailable: Boolean, minimapBufferSize: Size) -> Unit,
     private val onCameraError: (String) -> Unit,
 ) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -40,14 +40,19 @@ class Camera2StreamEngine(
     private var captureSession: CameraCaptureSession? = null
     private var requestBuilder: CaptureRequest.Builder? = null
 
-    private var previewHolder: SurfaceHolder? = null
+    private var previewTexture: SurfaceTexture? = null
+    private var previewSurface: Surface? = null
     private var encoderSurface: Surface? = null
+
+    private var minimapTexture: SurfaceTexture? = null
     private var minimapSurface: Surface? = null
     private var widePhysicalCameraId: String? = null
+    private var minimapBufferSize: Size = Size(640, 360)
     private var liveMinimapSupported: Boolean = false
 
     private var activeArraySize: Rect? = null
     private var currentCharacteristics: CameraCharacteristics? = null
+    private var currentPreviewSize: Size = Size(1280, 720)
 
     var capabilities: CameraCapabilityProfile? = null
         private set
@@ -79,7 +84,12 @@ class Camera2StreamEngine(
     }
 
     fun stopAll() {
-        closeCamera()
+        val h = bgHandler
+        if (h != null) {
+            h.post { closeCameraInternal() }
+        } else {
+            closeCameraInternal()
+        }
         bgThread?.quitSafely()
         try {
             bgThread?.join(1000)
@@ -89,58 +99,96 @@ class Camera2StreamEngine(
         bgHandler = null
     }
 
-    fun attachPreview(holder: SurfaceHolder) {
-        previewHolder = holder
-        openCamera(useBackCamera)
-    }
-
-    fun detachPreview() {
-        previewHolder = null
-        closeCamera()
-    }
-
-    fun updateStreamGeometry(width: Int, height: Int, fps: Int) {
-        desiredStreamWidth = width
-        desiredStreamHeight = height
-        targetFps = fps
-        val chars = currentCharacteristics
-        val holder = previewHolder
-        if (chars != null && holder != null) {
-            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-            val previewSizes = map?.getOutputSizes(SurfaceHolder::class.java)?.toList().orEmpty()
-            val chosen = CameraCapabilities.chooseBestPreviewSize(previewSizes, width, height)
-            holder.setFixedSize(chosen.width, chosen.height)
+    fun attachPreview(surfaceTexture: SurfaceTexture) {
+        startThread()
+        bgHandler?.post {
+            previewTexture = surfaceTexture
+            openCameraInternal(useBackCamera)
         }
     }
 
-    fun setEncoderSurface(surface: Surface?) {
-        encoderSurface = surface
-        if (cameraDevice != null && previewHolder?.surface?.isValid == true) {
-            createSession()
+    fun detachPreview() {
+        bgHandler?.post {
+            previewTexture = null
+            encoderSurface = null
+            minimapSurface = null
+            closeCameraInternal()
         }
     }
 
     /**
-     * Optionally attaches a wide-angle physical-camera minimap surface (API 28+ multi-cam).
-     * Automatically falls back without disturbing preview/encoder if OEM HAL rejects dual streams.
+     * Atomically updates preview buffer size, FPS range, and optional MediaCodec encoderSurface
+     * inside a single serialized CaptureSession rebuild on bgHandler (zero double-session race).
      */
-    fun setMinimapSurface(surface: Surface?) {
-        if (surface != null && (!liveMinimapSupported || widePhysicalCameraId == null)) {
-            onMinimapModeChanged(false)
-            return
-        }
-        if (minimapSurface === surface) return
-        minimapSurface = surface
-        if (cameraDevice != null && previewHolder?.surface?.isValid == true) {
-            createSession()
+    fun reconfigureStreaming(
+        width: Int,
+        height: Int,
+        fps: Int,
+        newEncoderSurface: Surface?,
+        onDone: (() -> Unit)? = null,
+    ) {
+        startThread()
+        bgHandler?.post {
+            desiredStreamWidth = width
+            desiredStreamHeight = height
+            targetFps = fps
+            encoderSurface = newEncoderSurface
+
+            val chars = currentCharacteristics
+            if (chars != null) {
+                val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                val previewSizes = map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
+                val chosen = CameraCapabilities.chooseBestPreviewSize(previewSizes, width, height)
+                if (chosen != currentPreviewSize) {
+                    currentPreviewSize = chosen
+                    rebuildPreviewSurface()
+                    onPreviewSizeChanged(chosen)
+                }
+            }
+
+            if (cameraDevice != null && previewSurface?.isValid == true) {
+                createSessionInternal()
+            }
+            onDone?.invoke()
         }
     }
 
+    fun setMinimapTexture(surfaceTexture: SurfaceTexture?) {
+        bgHandler?.post {
+            minimapTexture = surfaceTexture
+            releaseMinimapSurface()
+            if (surfaceTexture == null) {
+                if (cameraDevice != null && previewSurface?.isValid == true) {
+                    createSessionInternal()
+                }
+                return@post
+            }
+            if (!liveMinimapSupported || widePhysicalCameraId == null) {
+                onMinimapModeChanged(false, minimapBufferSize)
+                return@post
+            }
+            surfaceTexture.setDefaultBufferSize(minimapBufferSize.width, minimapBufferSize.height)
+            minimapSurface = Surface(surfaceTexture)
+            if (cameraDevice != null && previewSurface?.isValid == true) {
+                createSessionInternal()
+            }
+        }
+    }
+
+    /**
+     * Safely switches front/back camera: detaches old encoderSurface first so the new lens
+     * never tries to configure an unsupported resolution from the previous lens.
+     */
     fun switchCamera() {
-        useBackCamera = !useBackCamera
-        torchEnabled = false
-        currentZoom = 1.0f
-        openCamera(useBackCamera)
+        startThread()
+        bgHandler?.post {
+            useBackCamera = !useBackCamera
+            torchEnabled = false
+            currentZoom = 1.0f
+            encoderSurface = null
+            releaseMinimapSurface()
+            openCameraInternal(useBackCamera)
+        }
     }
 
     fun setBackCamera(back: Boolean) {
@@ -157,67 +205,68 @@ class Camera2StreamEngine(
             return false
         }
         torchEnabled = enabled
-        updateRepeatingRequest()
+        bgHandler?.post { updateRepeatingRequestInternal() }
         return torchEnabled
     }
 
     fun setZoomRatio(ratio: Float) {
         currentZoom = ratio.coerceIn(zoomMin, zoomMax)
-        updateRepeatingRequest()
+        bgHandler?.post { updateRepeatingRequestInternal() }
     }
 
-    /**
-     * Triggers real coordinate-based AF + AE metering on the normalized viewfinder tap (nx, ny in 0..1).
-     */
     fun triggerTapFocus(nx: Float, ny: Float) {
-        val session = captureSession ?: return
-        val builder = requestBuilder ?: return
-        val handler = bgHandler ?: return
-        val rect = activeArraySize ?: return
+        bgHandler?.post {
+            val session = captureSession ?: return@post
+            val builder = requestBuilder ?: return@post
+            val handler = bgHandler ?: return@post
+            val rect = activeArraySize ?: return@post
 
-        try {
-            // Map portrait viewfinder coordinates onto landscape sensor active array
-            val sensorX: Int
-            val sensorY: Int
-            if (sensorOrientation == 90) {
-                sensorX = (ny * rect.width()).toInt()
-                sensorY = ((1f - nx) * rect.height()).toInt()
-            } else if (sensorOrientation == 270) {
-                sensorX = ((1f - ny) * rect.width()).toInt()
-                sensorY = (nx * rect.height()).toInt()
-            } else {
-                sensorX = (nx * rect.width()).toInt()
-                sensorY = (ny * rect.height()).toInt()
+            try {
+                val sensorX: Int
+                val sensorY: Int
+                when (sensorOrientation) {
+                    90 -> {
+                        sensorX = (ny * rect.width()).toInt()
+                        sensorY = ((1f - nx) * rect.height()).toInt()
+                    }
+                    270 -> {
+                        sensorX = ((1f - ny) * rect.width()).toInt()
+                        sensorY = (nx * rect.height()).toInt()
+                    }
+                    else -> {
+                        sensorX = (nx * rect.width()).toInt()
+                        sensorY = (ny * rect.height()).toInt()
+                    }
+                }
+
+                val half = (minOf(rect.width(), rect.height()) * 0.08f).toInt().coerceAtLeast(64)
+                val left = (sensorX - half).coerceIn(0, (rect.width() - 2).coerceAtLeast(0))
+                val top = (sensorY - half).coerceIn(0, (rect.height() - 2).coerceAtLeast(0))
+                val right = (sensorX + half).coerceIn(left + 1, rect.width())
+                val bottom = (sensorY + half).coerceIn(top + 1, rect.height())
+                val metering = arrayOf(
+                    MeteringRectangle(left, top, right - left, bottom - top, MeteringRectangle.METERING_WEIGHT_MAX - 1),
+                )
+
+                builder.set(CaptureRequest.CONTROL_AF_REGIONS, metering)
+                builder.set(CaptureRequest.CONTROL_AE_REGIONS, metering)
+                builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                session.capture(builder.build(), null, handler)
+
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+                builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                session.setRepeatingRequest(builder.build(), null, handler)
+            } catch (e: Exception) {
+                Log.w(TAG, "triggerTapFocus warning: ${e.message}")
             }
-
-            val half = (minOf(rect.width(), rect.height()) * 0.08f).toInt().coerceAtLeast(64)
-            val left = (sensorX - half).coerceIn(0, (rect.width() - 2).coerceAtLeast(0))
-            val top = (sensorY - half).coerceIn(0, (rect.height() - 2).coerceAtLeast(0))
-            val right = (sensorX + half).coerceIn(left + 1, rect.width())
-            val bottom = (sensorY + half).coerceIn(top + 1, rect.height())
-            val metering = arrayOf(MeteringRectangle(left, top, right - left, bottom - top, MeteringRectangle.METERING_WEIGHT_MAX - 1))
-
-            builder.set(CaptureRequest.CONTROL_AF_REGIONS, metering)
-            builder.set(CaptureRequest.CONTROL_AE_REGIONS, metering)
-            builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
-            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
-            session.capture(builder.build(), null, handler)
-
-            builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
-            builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-            session.setRepeatingRequest(builder.build(), null, handler)
-        } catch (e: Exception) {
-            Log.w(TAG, "triggerTapFocus warning: ${e.message}")
         }
     }
 
     @SuppressLint("MissingPermission")
-    fun openCamera(back: Boolean) {
-        startThread()
-        closeCamera()
-        val holder = previewHolder ?: return
-        val pSurface = holder.surface
-        if (pSurface == null || !pSurface.isValid) return
+    private fun openCameraInternal(back: Boolean) {
+        closeCameraInternal()
+        if (previewTexture == null) return
 
         val cameraId = selectCameraId(back) ?: run {
             onCameraError("未找到可用的手机摄像头")
@@ -228,10 +277,17 @@ class Camera2StreamEngine(
         currentCharacteristics = chars
         widePhysicalCameraId = detectWidePhysicalCameraId(chars)
         liveMinimapSupported = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && widePhysicalCameraId != null)
-        minimapSurface = null
+        if (widePhysicalCameraId != null) {
+            try {
+                val pChars = cameraManager.getCameraCharacteristics(widePhysicalCameraId!!)
+                minimapBufferSize = CameraCapabilities.chooseBestMinimapSize(pChars)
+            } catch (_: Exception) {
+                minimapBufferSize = Size(640, 360)
+            }
+        }
+
         val profile = CameraCapabilities.probe(chars)
         capabilities = profile
-
         hasFlash = profile.hasFlash
         sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         activeArraySize = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
@@ -240,9 +296,11 @@ class Camera2StreamEngine(
         currentZoom = currentZoom.coerceIn(zoomMin, zoomMax)
 
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        val previewSizes = map?.getOutputSizes(SurfaceHolder::class.java)?.toList().orEmpty()
+        val previewSizes = map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
         val chosenPreview = CameraCapabilities.chooseBestPreviewSize(previewSizes, desiredStreamWidth, desiredStreamHeight)
-        holder.setFixedSize(chosenPreview.width, chosenPreview.height)
+        currentPreviewSize = chosenPreview
+        rebuildPreviewSurface()
+        onPreviewSizeChanged(chosenPreview)
         onCapabilitiesReady(profile, chosenPreview)
 
         try {
@@ -251,7 +309,7 @@ class Camera2StreamEngine(
                 object : CameraDevice.StateCallback() {
                     override fun onOpened(camera: CameraDevice) {
                         cameraDevice = camera
-                        createSession()
+                        createSessionInternal()
                     }
 
                     override fun onDisconnected(camera: CameraDevice) {
@@ -270,6 +328,26 @@ class Camera2StreamEngine(
         } catch (e: Exception) {
             onCameraError("打开摄像头失败: ${e.message}")
         }
+    }
+
+    private fun rebuildPreviewSurface() {
+        try {
+            previewSurface?.release()
+        } catch (_: Exception) {
+        }
+        previewSurface = null
+        val st = previewTexture ?: return
+        // Synchronous buffer size setup BEFORE creating Surface -> eliminates SurfaceView async distortion race
+        st.setDefaultBufferSize(currentPreviewSize.width, currentPreviewSize.height)
+        previewSurface = Surface(st)
+    }
+
+    private fun releaseMinimapSurface() {
+        try {
+            minimapSurface?.release()
+        } catch (_: Exception) {
+        }
+        minimapSurface = null
     }
 
     private fun selectCameraId(preferBack: Boolean): String? {
@@ -296,14 +374,12 @@ class Camera2StreamEngine(
         }
         val physicalIds = chars.physicalCameraIds
         if (physicalIds.size < 2) return null
-        // Pick the physical sensor with the widest focal length (or closest to standard 1x)
         var bestId: String? = null
         var bestFocal = Float.MAX_VALUE
         for (pid in physicalIds) {
             try {
                 val pChars = cameraManager.getCameraCharacteristics(pid)
-                val focals = pChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-                val f = focals?.firstOrNull() ?: continue
+                val f = pChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: continue
                 if (f < bestFocal) {
                     bestFocal = f
                     bestId = pid
@@ -315,68 +391,42 @@ class Camera2StreamEngine(
     }
 
     @Suppress("DEPRECATION")
-    private fun createSession() {
+    private fun createSessionInternal() {
         val device = cameraDevice ?: return
-        val pSurface = previewHolder?.surface ?: return
+        val pSurface = previewSurface ?: return
         if (!pSurface.isValid) return
 
-        val targets = mutableListOf(pSurface)
-        val enc = encoderSurface
-        if (enc != null && enc.isValid) {
-            targets.add(enc)
-        }
-        val mini = minimapSurface
-        val useLiveMini = (
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
-                liveMinimapSupported &&
-                widePhysicalCameraId != null &&
-                mini != null &&
-                mini.isValid
-            )
-        if (useLiveMini && mini != null) {
-            targets.add(mini)
-        }
+        val enc = encoderSurface?.takeIf { it.isValid }
+        var mini = minimapSurface?.takeIf { it.isValid && liveMinimapSupported && widePhysicalCameraId != null }
 
         try {
             captureSession?.close()
             captureSession = null
 
-            val template = if (enc != null) {
-                CameraDevice.TEMPLATE_RECORD
-            } else {
-                CameraDevice.TEMPLATE_PREVIEW
-            }
-            val builder = device.createCaptureRequest(template)
-            targets.forEach { builder.addTarget(it) }
-            requestBuilder = builder
-
             val callback = object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
                     if (cameraDevice == null) return
                     captureSession = session
-                    onMinimapModeChanged(useLiveMini)
-                    updateRepeatingRequest()
+                    onMinimapModeChanged(mini != null, minimapBufferSize)
+                    updateRepeatingRequestInternal()
                 }
 
                 override fun onConfigureFailed(session: CameraCaptureSession) {
-                    if (useLiveMini) {
-                        // Graceful OEM HAL fallback: disable live dual-stream minimap and recreate cleanly
-                        Log.w(TAG, "OEM HAL rejected physical minimap stream; falling back to snapshot mode")
+                    if (mini != null) {
+                        Log.w(TAG, "Physical minimap stream rejected by HAL; falling back to gyro-tracked minimap")
                         liveMinimapSupported = false
-                        minimapSurface = null
-                        onMinimapModeChanged(false)
-                        createSession()
+                        releaseMinimapSurface()
+                        onMinimapModeChanged(false, minimapBufferSize)
+                        createSessionInternal()
                     } else {
                         onCameraError("相机采集会话配置失败（请尝试降低分辨率或帧率）")
                     }
                 }
             }
 
-            if (useLiveMini && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && mini != null) {
+            if (mini != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val configs = mutableListOf(OutputConfiguration(pSurface))
-                if (enc != null && enc.isValid) {
-                    configs.add(OutputConfiguration(enc))
-                }
+                if (enc != null) configs.add(OutputConfiguration(enc))
                 val miniCfg = OutputConfiguration(mini).apply {
                     setPhysicalCameraId(widePhysicalCameraId)
                 }
@@ -387,23 +437,46 @@ class Camera2StreamEngine(
                     { r -> bgHandler?.post(r) ?: r.run() },
                     callback,
                 )
-                device.createCaptureSession(sessionConfig)
-            } else {
-                device.createCaptureSession(targets, callback, bgHandler)
+
+                // API 29+ pre-check avoids triggering HAL errors on OEMs that block 3rd-party multi-cam
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !device.isSessionConfigurationSupported(sessionConfig)) {
+                    Log.i(TAG, "Device reports multi-cam minimap unsupported; using gyro-tracked minimap")
+                    liveMinimapSupported = false
+                    releaseMinimapSurface()
+                    mini = null
+                    onMinimapModeChanged(false, minimapBufferSize)
+                } else {
+                    val template = if (enc != null) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
+                    val builder = device.createCaptureRequest(template)
+                    builder.addTarget(pSurface)
+                    if (enc != null) builder.addTarget(enc)
+                    builder.addTarget(mini)
+                    requestBuilder = builder
+                    device.createCaptureSession(sessionConfig)
+                    return
+                }
             }
+
+            val targets = mutableListOf(pSurface)
+            if (enc != null) targets.add(enc)
+            val template = if (enc != null) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW
+            val builder = device.createCaptureRequest(template)
+            targets.forEach { builder.addTarget(it) }
+            requestBuilder = builder
+            device.createCaptureSession(targets, callback, bgHandler)
         } catch (e: Exception) {
-            if (useLiveMini) {
+            if (mini != null) {
                 liveMinimapSupported = false
-                minimapSurface = null
-                onMinimapModeChanged(false)
-                createSession()
+                releaseMinimapSurface()
+                onMinimapModeChanged(false, minimapBufferSize)
+                createSessionInternal()
             } else {
                 onCameraError("创建相机采集会话异常: ${e.message}")
             }
         }
     }
 
-    private fun updateRepeatingRequest() {
+    private fun updateRepeatingRequestInternal() {
         val session = captureSession ?: return
         val builder = requestBuilder ?: return
         val handler = bgHandler ?: return
@@ -441,7 +514,7 @@ class Camera2StreamEngine(
         }
     }
 
-    private fun closeCamera() {
+    private fun closeCameraInternal() {
         try {
             captureSession?.close()
         } catch (_: Exception) {
@@ -453,6 +526,12 @@ class Camera2StreamEngine(
         } catch (_: Exception) {
         }
         cameraDevice = null
+        try {
+            previewSurface?.release()
+        } catch (_: Exception) {
+        }
+        previewSurface = null
+        releaseMinimapSurface()
     }
 
     companion object {

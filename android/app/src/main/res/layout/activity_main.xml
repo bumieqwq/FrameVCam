@@ -105,7 +105,7 @@
             android:layout_weight="1"
             android:background="@color/vcam_black">
 
-            <com.vcam.android.ui.AutoFitSurfaceView
+            <com.vcam.android.ui.AutoFitTextureView
                 android:id="@+id/previewSurface"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"

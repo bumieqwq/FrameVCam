@@ -1,46 +1,97 @@
 package com.vcam.android.camera
 
 import android.content.Context
-import android.view.OrientationEventListener
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.hypot
 
 /**
- * Hysteresis-stabilized physical orientation tracker (0, 90, 180, 270 degrees)
- * used to smoothly rotate UI controls and optionally auto-sync stream rotation to PC.
+ * Direct Gravity/Accelerometer physical orientation tracker (replaces AOSP OrientationEventListener).
+ *
+ * Advantages over OrientationEventListener:
+ * 1. Works 100% reliably even when Android Screen Rotation Lock is enabled.
+ * 2. Works down to ~13 deg from flat (desk/tripod/overhead shooting), avoiding AOSP's harsh 63 deg cutoff.
+ * 3. Fires immediately on launch/resume (~60ms SENSOR_DELAY_UI) with EMA low-pass filtering and clean hysteresis.
  */
 class DeviceOrientationTracker(
     context: Context,
     private val onOrientationChanged: (deviceTiltDeg: Int) -> Unit,
-) {
+) : SensorEventListener {
+
+    private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
+    private val orientationSensor: Sensor? =
+        sensorManager.getDefaultSensor(Sensor.TYPE_GRAVITY)
+            ?: sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+
     private var currentTilt = 0
-    private val listener = object : OrientationEventListener(context) {
-        override fun onOrientationChanged(orientation: Int) {
-            if (orientation == ORIENTATION_UNKNOWN) return
-            val next = quantizeWithHysteresis(orientation, currentTilt)
-            if (next != currentTilt) {
-                currentTilt = next
-                onOrientationChanged(next)
-            }
-        }
-    }
+    private var filteredGx = 0f
+    private var filteredGy = 9.8f
+    private var hasFilterInit = false
+    private var registered = false
 
     val deviceTiltDeg: Int
         get() = currentTilt
 
     fun enable() {
-        if (listener.canDetectOrientation()) {
-            listener.enable()
-        }
+        if (registered || orientationSensor == null) return
+        hasFilterInit = false
+        sensorManager.registerListener(this, orientationSensor, SensorManager.SENSOR_DELAY_UI)
+        registered = true
     }
 
     fun disable() {
-        listener.disable()
+        if (!registered) return
+        sensorManager.unregisterListener(this)
+        registered = false
     }
 
+    override fun onSensorChanged(event: SensorEvent) {
+        if (event.values.size < 2) return
+        val gx = event.values[0]
+        val gy = event.values[1]
+
+        if (!hasFilterInit) {
+            filteredGx = gx
+            filteredGy = gy
+            hasFilterInit = true
+        } else {
+            val alpha = 0.45f
+            filteredGx += alpha * (gx - filteredGx)
+            filteredGy += alpha * (gy - filteredGy)
+        }
+
+        val next = computeBucketFromGravity(filteredGx, filteredGy, currentTilt) ?: return
+        if (next != currentTilt) {
+            currentTilt = next
+            onOrientationChanged(next)
+        }
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+
     companion object {
-        private const val HYSTERESIS_DEG = 15
+        private const val HYSTERESIS_DEG = 8
+        private const val MIN_PLANE_GRAVITY_MS2 = 2.2f // ~13 deg from completely flat
 
         /**
-         * Quantizes raw 0..359 clockwise phone tilt to 0/90/180/270 with +/-15 deg hysteresis around 45 deg boundaries.
+         * Computes quantized physical tilt (0/90/180/270) directly from (gx, gy) gravity vector.
+         * Returns null when the device is nearly completely flat (< 2.2 m/s^2 in XY plane).
+         */
+        fun computeBucketFromGravity(gx: Float, gy: Float, previousBucket: Int): Int? {
+            if (hypot(gx.toDouble(), gy.toDouble()) < MIN_PLANE_GRAVITY_MS2) {
+                return null
+            }
+            val rawDeg = ((atan2(-gx.toDouble(), gy.toDouble()) * 180.0 / PI) % 360.0 + 360.0) % 360.0
+            return quantizeWithHysteresis(rawDeg.toInt(), previousBucket)
+        }
+
+        /**
+         * Quantizes raw 0..359 clockwise phone tilt to 0/90/180/270 with +/-8 deg hysteresis around 45 deg boundaries.
          */
         fun quantizeWithHysteresis(rawDeg: Int, previousBucket: Int): Int {
             val norm = ((rawDeg % 360) + 360) % 360
@@ -57,7 +108,7 @@ class DeviceOrientationTracker(
         }
 
         private fun angularDistance(a: Int, b: Int): Int {
-            val d = kotlin.math.abs(a - b) % 360
+            val d = abs(a - b) % 360
             return if (d > 180) 360 - d else d
         }
 
@@ -73,7 +124,7 @@ class DeviceOrientationTracker(
         }
 
         /**
-         * Computes UI icon rotation angle in portrait-locked Activity so icons stay upright when tilting the phone.
+         * Computes UI rotation angle in portrait-locked Activity so controls stay upright when tilting the phone.
          */
         fun computeUiIconRotation(deviceTiltDeg: Int): Float {
             return ((360 - deviceTiltDeg) % 360).toFloat()

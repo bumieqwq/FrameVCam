@@ -81,10 +81,17 @@ class VcamProtocolTest {
 
     @Test
     fun orientationHysteresisAndAutoStreamRotationMath() {
-        // Hysteresis prevents jitter near 45 degrees
+        // Hysteresis prevents jitter near 45 degrees (threshold 45 + 8 = 53 deg)
         assertEquals(0, DeviceOrientationTracker.quantizeWithHysteresis(50, previousBucket = 0))
-        assertEquals(90, DeviceOrientationTracker.quantizeWithHysteresis(75, previousBucket = 0))
-        assertEquals(270, DeviceOrientationTracker.quantizeWithHysteresis(280, previousBucket = 0))
+        assertEquals(90, DeviceOrientationTracker.quantizeWithHysteresis(65, previousBucket = 0))
+        assertEquals(270, DeviceOrientationTracker.quantizeWithHysteresis(285, previousBucket = 0))
+
+        // Direct gravity vector detection works even when phone is tilted nearly flat (desk angle)
+        assertEquals(0, DeviceOrientationTracker.computeBucketFromGravity(0f, 9.8f, 0))
+        assertEquals(270, DeviceOrientationTracker.computeBucketFromGravity(9.8f, 0f, 0))
+        assertEquals(270, DeviceOrientationTracker.computeBucketFromGravity(4.5f, 0f, 0)) // desk-tilted!
+        assertEquals(90, DeviceOrientationTracker.computeBucketFromGravity(-9.8f, 0f, 0))
+        assertNull(DeviceOrientationTracker.computeBucketFromGravity(0.5f, 0.5f, 0)) // completely flat
 
         // Back camera (sensor 90): portrait -> 90 CW, landscape-left (tilt 270) -> 0 CW
         assertEquals(90, DeviceOrientationTracker.computeAutoStreamRotation(90, 0, isFrontCamera = false))
@@ -113,16 +120,25 @@ class VcamProtocolTest {
     }
 
     @Test
-    fun protocolResyncsAfterGarbageBytesAndZoomLogScaleRoundTrip() {
+    fun protocolResyncsAfterGarbageBytesAndFragmentedStream() {
         val valid = VcamProtocol.packFrame(
             VcamProtocol.MSG_CONTROL,
             """{"cmd":"set_zoom","ratio":4.8}""".toByteArray(StandardCharsets.UTF_8),
         )
         val corruptedPrefix = byteArrayOf(0x11, 0x22, 'V'.code.toByte(), 0x33, 0x44)
         val combined = corruptedPrefix + valid
-        val frame = VcamProtocol.readFrame(ByteArrayInputStream(combined))
-        assertNotNull(frame)
-        assertEquals(VcamProtocol.MSG_CONTROL, frame!!.msgType)
+
+        // Feed 3 bytes at a time via StreamFrameReader (simulates TCP fragmentation + timeouts)
+        val reader = VcamProtocol.StreamFrameReader()
+        val parsed = mutableListOf<VcamProtocol.Frame>()
+        var offset = 0
+        while (offset < combined.size) {
+            val end = minOf(offset + 3, combined.size)
+            parsed.addAll(reader.feed(combined.copyOfRange(offset, end)))
+            offset = end
+        }
+        assertEquals(1, parsed.size)
+        assertEquals(VcamProtocol.MSG_CONTROL, parsed[0].msgType)
 
         // Logarithmic zoom mapping roundtrip across 0.6x..70x
         for (z in listOf(0.6f, 1.0f, 2.0f, 4.8f, 12.8f, 70.0f)) {
