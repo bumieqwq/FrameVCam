@@ -664,9 +664,10 @@ class MainWindow(QMainWindow):
                 res_list.append((msg.width, msg.height))
             for w, h in res_list:
                 self._remote_res_combo.addItem(_format_res_label(w, h), (w, h))
-            idx = self._remote_res_combo.findData((msg.width, msg.height))
-            if idx >= 0:
-                self._remote_res_combo.setCurrentIndex(idx)
+            for i in range(self._remote_res_combo.count()):
+                if self._remote_res_combo.itemData(i) == (msg.width, msg.height):
+                    self._remote_res_combo.setCurrentIndex(i)
+                    break
 
             self._remote_fps_combo.clear()
             fps_list = list(caps.fps)
