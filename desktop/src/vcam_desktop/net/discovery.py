@@ -20,8 +20,19 @@ def _ip_priority(ip: str) -> tuple[int, str]:
         return (10, ip)
     if ip.startswith("10."):
         return (15, ip)
-    # Deprioritize common Docker/WSL/VirtualBox/VPN ranges
-    if ip.startswith(("172.17.", "172.18.", "172.19.", "172.20.", "172.21.", "198.18.", "100.64.")):
+    # Deprioritize common Docker/WSL/VirtualBox/VPN/TUN ranges (incl. Clash 198.18.0.0/15)
+    if ip.startswith(
+        (
+            "172.17.",
+            "172.18.",
+            "172.19.",
+            "172.20.",
+            "172.21.",
+            "198.18.",
+            "198.19.",
+            "100.64.",
+        )
+    ):
         return (50, ip)
     if addr.is_private:
         return (20, ip)
@@ -62,7 +73,8 @@ def get_lan_ips() -> list[str]:
         pass
 
     ordered = sorted(candidates, key=_ip_priority)
-    if primary and primary in ordered:
+    # Only promote primary route IP if it is a genuine LAN IP (not a VPN/TUN interface)
+    if primary and primary in ordered and _ip_priority(primary)[0] < 40:
         ordered.remove(primary)
         ordered.insert(0, primary)
 
