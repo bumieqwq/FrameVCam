@@ -148,7 +148,8 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements-mac12.txt pyinstaller
-          pip install -e .
+          pip install --no-deps -e .
+          python -c "import numpy; v = tuple(int(x) for x in numpy.__version__.split('.')[:2]); print('macOS numpy:', numpy.__version__); assert v < (2, 0), f'Expected numpy<2.0 for macOS 12 compatibility, got {numpy.__version__}'"
 
       - name: Run Desktop unit tests
         working-directory: desktop
@@ -162,8 +163,13 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: "12.0"
         shell: bash
         run: |
+          set -euo pipefail
+          VERSION="${{ steps.meta.outputs.tag }}"
+          SHORT_VERSION="${VERSION#v}"
+
           pyinstaller --noconfirm --clean --onedir --windowed \
             --name VCamDesktop \
+            --osx-bundle-identifier com.vcam.desktop \
             --paths src \
             --add-data "src/vcam_desktop/assets/icons:vcam_desktop/assets/icons" \
             --collect-submodules av \
@@ -171,9 +177,71 @@ jobs:
             --collect-submodules pyvirtualcam \
             --collect-binaries pyvirtualcam \
             pyinstaller_entry.py
-          cp ../LICENSE dist/VCamDesktop.app/Contents/Resources/LICENSE
+
+          PLIST="dist/VCamDesktop.app/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${SHORT_VERSION}" "$PLIST" || \
+            /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string ${SHORT_VERSION}" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${SHORT_VERSION}" "$PLIST" || \
+            /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string ${SHORT_VERSION}" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion 12.0" "$PLIST" || \
+            /usr/libexec/PlistBuddy -c "Add :LSMinimumSystemVersion string 12.0" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :NSHighResolutionCapable true" "$PLIST" || \
+            /usr/libexec/PlistBuddy -c "Add :NSHighResolutionCapable bool true" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Set :NSLocalNetworkUsageDescription VCam requires local network access to receive video streams from your Android phone." "$PLIST" || \
+            /usr/libexec/PlistBuddy -c "Add :NSLocalNetworkUsageDescription string VCam requires local network access to receive video streams from your Android phone." "$PLIST"
+
+          # Re-sign the complete .app AFTER all Info.plist updates (never mutate .app after signing)
+          codesign --force --deep --sign - dist/VCamDesktop.app
+          codesign --verify --deep --strict --verbose=2 dist/VCamDesktop.app
+
+          # Gate 1: Verify every x86_64 Mach-O binary targets macOS <= 12.7
+          python ../scripts/verify_macos_bundle.py dist/VCamDesktop.app --max-macos 12.7
+
+          # Gate 2: Launch smoke-test on the frozen executable
+          QT_QPA_PLATFORM=offscreen dist/VCamDesktop.app/Contents/MacOS/VCamDesktop --smoke-test
+
+          # Stage DMG with Applications shortcut, LICENSE, and first-open guide (outside .app)
+          STAGE_DIR="dist/dmg-staging"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR"
+          ditto dist/VCamDesktop.app "$STAGE_DIR/VCamDesktop.app"
+          ln -s /Applications "$STAGE_DIR/Applications"
+          cp ../LICENSE "$STAGE_DIR/LICENSE"
+          cat > "$STAGE_DIR/macOS首次打开说明.txt" <<'EOF'
+          VCam Desktop (macOS 12.7+ Intel x86_64) 首次打开说明
+          ==================================================
+
+          1. 将 VCamDesktop.app 拖入右侧「Applications（应用程序）」文件夹。
+          2. 由于本开源项目未使用苹果付费开发者公证证书，首次打开时若系统提示
+             「无法验证开发者」或「已损坏，无法打开」，请任选以下一种方式放行：
+
+             方式一（推荐，一条命令彻底解除下载隔离属性）：
+             打开「终端（Terminal）」，粘贴运行：
+               xattr -cr /Applications/VCamDesktop.app
+             完成后直接双击打开即可。
+
+             方式二：
+             在「应用程序」中按住 Control 键点击 VCamDesktop.app -> 选择「打开」-> 再次点击「打开」。
+
+          3. 虚拟摄像头前提：
+             请安装支持 macOS 12 Intel 的 OBS Studio（推荐 29.1.3 / 30.2.x Intel 版），
+             首次打开 OBS 点击一次「启动虚拟摄像机」再点击「停止虚拟摄像机」后完全退出 OBS。
+          EOF
+
+          codesign --verify --deep --strict --verbose=2 "$STAGE_DIR/VCamDesktop.app"
+
           mkdir -p ../release-dist
-          ditto -c -k --sequesterRsrc --keepParent dist/VCamDesktop.app "../release-dist/vcam-desktop-macos-intel-${{ steps.meta.outputs.tag }}.zip"
+          DMG_OUT="../release-dist/vcam-desktop-macos-intel-${VERSION}.dmg"
+          for attempt in 1 2 3; do
+            if hdiutil create -volname "VCam Desktop ${VERSION}" -srcfolder "$STAGE_DIR" -ov -format UDZO "$DMG_OUT"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "hdiutil create failed after 3 attempts" >&2
+              exit 1
+            fi
+            sleep 3
+          done
 
       - name: Upload macOS Intel artifact
         uses: actions/upload-artifact@v4
@@ -236,8 +304,13 @@ jobs:
           ### 下载文件说明
           - **Android 客户端**：\`vcam-android-${TAG}.apk\`（适用于 Android 7.0 及以上）
           - **Windows 桌面端 (x64)**：\`vcam-desktop-windows-x64-${TAG}.zip\`（解压后运行 \`VCamDesktop.exe\`）
-          - **macOS 桌面端 (Intel x86_64)**：\`vcam-desktop-macos-intel-${TAG}.zip\`（适用于 macOS 12.7+ Intel，解压后打开 \`VCamDesktop.app\`）
+          - **macOS 桌面端 (Intel x86_64)**：\`vcam-desktop-macos-intel-${TAG}.dmg\`（适用于 macOS 12.7+ Intel，双击挂载并将 \`VCamDesktop.app\` 拖入「应用程序」）
           - **完整性校验**：\`SHA256SUMS.txt\`
+
+          > **macOS 首次打开提示**：由于开源项目未使用苹果付费开发者公证证书，如系统提示「无法验证开发者」或「已损坏」，在终端执行一次以下命令解除下载隔离属性后即可正常双击打开：
+          > \`\`\`bash
+          > xattr -cr /Applications/VCamDesktop.app
+          > \`\`\`
 
           ### 验证构建可信度
           \`\`\`bash

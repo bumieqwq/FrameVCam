@@ -20,6 +20,10 @@ def main() -> int:
     app.setOrganizationName("VCam")
 
     window = MainWindow()
+    if "--smoke-test" in sys.argv[1:]:
+        window.close()
+        app.processEvents()
+        return 0
     window.show()
     return app.exec()
 

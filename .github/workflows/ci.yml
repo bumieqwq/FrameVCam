@@ -42,7 +42,13 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install -r ${{ matrix.req-file }}
-          pip install -e .
+          pip install --no-deps -e .
+
+      - name: Verify macOS 12 compatible NumPy pin
+        if: runner.os == 'macOS'
+        working-directory: desktop
+        run: |
+          python -c "import numpy; v = tuple(int(x) for x in numpy.__version__.split('.')[:2]); print('macOS numpy:', numpy.__version__); assert v < (2, 0), f'Expected numpy<2.0 for macOS 12 compatibility, got {numpy.__version__}'"
 
       - name: Run Desktop unit tests
         working-directory: desktop
