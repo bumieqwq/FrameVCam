@@ -231,6 +231,17 @@ class MainWindow(QMainWindow):
         self._conn_badge.setObjectName("StatusBadgeIdle")
         top_layout.addWidget(self._conn_badge)
 
+        # Color-coded link latency & loss metrics (units only, color encodes health)
+        self._rtt_badge = QLabel("--ms")
+        self._rtt_badge.setToolTip("无线链路往返延迟 (RTT)")
+        self._rtt_badge.setStyleSheet("color: #64748B; font-weight: 700; font-family: Consolas, monospace;")
+        top_layout.addWidget(self._rtt_badge)
+
+        self._loss_badge = QLabel("--%")
+        self._loss_badge.setToolTip("推流丢包/丢帧率")
+        self._loss_badge.setStyleSheet("color: #64748B; font-weight: 700; font-family: Consolas, monospace;")
+        top_layout.addWidget(self._loss_badge)
+
         self._server_btn = QPushButton("启动监听")
         self._server_btn.setObjectName("PrimaryBtn")
         self._server_btn.setIcon(load_icon("play-arrow", "#FFFFFF", 18))
@@ -658,6 +669,7 @@ class MainWindow(QMainWindow):
             self._conn_badge.setObjectName("StatusBadgeIdle")
             self._port_spin.setEnabled(True)
             self._set_remote_controls_enabled(False)
+            self._reset_link_metrics_ui()
             self._repolish(self._server_btn, self._conn_badge)
             self._status_left.setText("监听服务已停止")
             return
@@ -708,6 +720,7 @@ class MainWindow(QMainWindow):
         self._source_res_text = "-"
         self._last_source_size = (0, 0)
         self._set_remote_controls_enabled(False)
+        self._reset_link_metrics_ui()
         self._remote_info_lbl.setText("连接手机后自动识别该镜头支持的分辨率、帧率与连续变焦范围")
         if self._server.is_running:
             self._wifi_icon_label.setPixmap(load_icon("wifi", "#38BDF8", 20).pixmap(20, 20))
@@ -837,8 +850,36 @@ class MainWindow(QMainWindow):
     def _is_remote_guarded(self, key: str) -> bool:
         return time.monotonic() < self._remote_edit_guard_until.get(key, 0.0)
 
+    def _reset_link_metrics_ui(self) -> None:
+        self._rtt_badge.setText("--ms")
+        self._rtt_badge.setStyleSheet("color: #64748B; font-weight: 700; font-family: Consolas, monospace;")
+        self._loss_badge.setText("--%")
+        self._loss_badge.setStyleSheet("color: #64748B; font-weight: 700; font-family: Consolas, monospace;")
+
+    def _update_link_metrics_ui(self, rtt_ms: int, loss_pct: float) -> None:
+        if rtt_ms >= 0:
+            if rtt_ms < 40:
+                rtt_color = "#22C55E"
+            elif rtt_ms <= 120:
+                rtt_color = "#F59E0B"
+            else:
+                rtt_color = "#EF4444"
+            self._rtt_badge.setText(f"{rtt_ms}ms")
+            self._rtt_badge.setStyleSheet(f"color: {rtt_color}; font-weight: 700; font-family: Consolas, monospace;")
+
+        if loss_pct >= 0.0:
+            if loss_pct < 1.0:
+                loss_color = "#22C55E"
+            elif loss_pct <= 5.0:
+                loss_color = "#F59E0B"
+            else:
+                loss_color = "#EF4444"
+            self._loss_badge.setText(f"{loss_pct:.1f}%")
+            self._loss_badge.setStyleSheet(f"color: {loss_color}; font-weight: 700; font-family: Consolas, monospace;")
+
     def _on_status(self, st: StatusMessage) -> None:
         """Full bidirectional sync whenever the phone modifies any parameter locally."""
+        self._update_link_metrics_ui(st.rtt_ms, st.loss_pct)
         self._syncing_remote_ui = True
         try:
             if not self._is_remote_guarded("torch"):

@@ -146,5 +146,33 @@ class VcamProtocolTest {
             val back = ZoomArcDialView.normalizedToZoom(norm, 0.6f, 70.0f)
             assertEquals(z, back, 0.08f)
         }
+
+        // Heartbeat 8-byte timestamp RTT roundtrip + STATUS rtt_ms / loss_pct serialization
+        val ts = 1798012345678L
+        val hb = VcamProtocol.packHeartbeat(ts)
+        val hbFrame = VcamProtocol.readFrame(ByteArrayInputStream(hb))
+        assertNotNull(hbFrame)
+        assertEquals(VcamProtocol.MSG_HEARTBEAT, hbFrame!!.msgType)
+        assertEquals(ts, VcamProtocol.parseHeartbeatTimestamp(hbFrame.payload))
+
+        val stJson = String(
+            VcamProtocol.buildStatusPayload(
+                fps = 29.5,
+                targetFps = 30,
+                bitrateKbps = 6000,
+                facing = "back",
+                torch = false,
+                zoom = 2.0f,
+                rotationMode = "auto",
+                rotation = 90,
+                width = 1920,
+                height = 1080,
+                rttMs = 15,
+                lossPct = 0.5,
+            ),
+            StandardCharsets.UTF_8,
+        )
+        assertTrue(stJson.contains("\"rtt_ms\":15"))
+        assertTrue(stJson.contains("\"loss_pct\":0.5"))
     }
 }

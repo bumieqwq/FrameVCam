@@ -13,6 +13,7 @@ import android.os.Looper
 import android.util.AttributeSet
 import android.util.Size
 import android.util.TypedValue
+import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.TextureView
 import android.view.View
@@ -57,14 +58,31 @@ class ZoomMinimapView @JvmOverloads constructor(
     var onLiveTextureDestroyed: (() -> Unit)? = null
     var onPositionChanged: ((xFrac: Float, yFrac: Float) -> Unit)? = null
     var onPeekWideChanged: ((peeking: Boolean) -> Unit)? = null
+    var onDoubleTapReset: (() -> Unit)? = null
 
     private val handler = Handler(Looper.getMainLooper())
     private var isPeeking = false
     private var isDragging = false
+    private var refreshHintUntilMs = 0L
     private var downRawX = 0f
     private var downRawY = 0f
     private var startViewX = 0f
     private var startViewY = 0f
+
+    private val gestureDetector = GestureDetector(
+        context,
+        object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                handler.removeCallbacks(peekRunnable)
+                if (isPeeking) {
+                    isPeeking = false
+                    onPeekWideChanged?.invoke(false)
+                }
+                onDoubleTapReset?.invoke()
+                return true
+            }
+        },
+    )
 
     private val peekRunnable = Runnable {
         if (!isDragging && !isLiveMode) {
@@ -187,9 +205,16 @@ class ZoomMinimapView @JvmOverloads constructor(
         invalidate()
     }
 
+    fun showRefreshedHint() {
+        refreshHintUntilMs = System.currentTimeMillis() + 1200L
+        invalidate()
+        handler.postDelayed({ invalidate() }, 1250L)
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val parentView = parent as? View ?: return super.onTouchEvent(event)
         val dragSlop = 8f * dp
+        gestureDetector.onTouchEvent(event)
 
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
@@ -279,9 +304,10 @@ class ZoomMinimapView @JvmOverloads constructor(
         canvas.drawRect(0f, h - stripH, w, h, shadePaint)
         val caption = when {
             isPeeking -> "1x 定位中"
+            System.currentTimeMillis() < refreshHintUntilMs -> "已刷新重置"
             isLiveMode -> "实时 ${ZoomArcDialView.formatZoomText(currentZoom)}"
-            outOfBounds -> "按住刷新1x"
-            else -> "${ZoomArcDialView.formatZoomText(currentZoom)} · 追踪"
+            outOfBounds -> "双击刷新1x"
+            else -> "${ZoomArcDialView.formatZoomText(currentZoom)} · 双击刷新"
         }
         canvas.drawText(caption, w * 0.5f, h - 5f * dp, labelPaint)
     }

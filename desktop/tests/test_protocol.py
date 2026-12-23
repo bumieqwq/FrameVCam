@@ -67,7 +67,10 @@ def test_resync_after_corrupted_prefix_and_bad_header() -> None:
     garbage = b"\xff\x11junk_bytes"
     bad_ver = struct.pack(HEADER_FMT, MAGIC, 99, MsgType.HEARTBEAT, 0, 0)
     oversize = struct.pack(HEADER_FMT, MAGIC, PROTOCOL_VERSION, MsgType.VIDEO_FRAME, 0, 99_000_000)
-    valid = pack_frame(MsgType.STATUS, StatusMessage(fps=29.5, bitrate_kbps=3200, facing="front", torch=True).to_bytes())
+    valid = pack_frame(
+        MsgType.STATUS,
+        StatusMessage(fps=29.5, target_fps=30, bitrate_kbps=3200, facing="front", torch=True, rtt_ms=16, loss_pct=0.4).to_bytes(),
+    )
 
     parser = FrameParser()
     packets = parser.feed(garbage + bad_ver + oversize + valid)
@@ -76,6 +79,8 @@ def test_resync_after_corrupted_prefix_and_bad_header() -> None:
     status = StatusMessage.from_bytes(packets[0].payload)
     assert status.facing == "front"
     assert status.torch is True
+    assert status.rtt_ms == 16
+    assert abs(status.loss_pct - 0.4) < 1e-6
     assert parser.dropped_bytes > 0
 
 

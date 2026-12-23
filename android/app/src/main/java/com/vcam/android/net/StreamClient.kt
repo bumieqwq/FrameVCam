@@ -13,17 +13,17 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Dual-queue wireless TCP client:
- * - High-priority `controlQueue` (HELLO / VIDEO_CONFIG / STATUS / HEARTBEAT) is NEVER dropped under video load.
- * - Bounded `videoQueue` drops stale P-frames under Wi-Fi congestion to keep latency low.
- * - Streaming `StreamFrameReader` safely preserves partial frames across SocketTimeoutException.
+ * Dual-queue wireless TCP client with real-time RTT latency (1s HEARTBEAT echo)
+ * and 3-second sliding window frame-drop rate calculation.
  */
 class StreamClient(
     private val onConnected: () -> Unit,
     private val onDisconnected: (String) -> Unit,
     private val onControlCommand: (String, JSONObject) -> Unit,
+    private val onLinkMetrics: (rttMs: Int, lossPct: Double) -> Unit = { _, _ -> },
 ) {
     private data class VideoPacket(
         val bytes: ByteArray,
@@ -35,6 +35,20 @@ class StreamClient(
     private val videoQueue = ArrayBlockingQueue<VideoPacket>(20)
     private val dataAvailable = Semaphore(0)
 
+    // 3-second sliding window counters for sender congestion drop rate
+    private val attemptedInWindow = AtomicInteger(0)
+    private val droppedInWindow = AtomicInteger(0)
+    private val recentBuckets = ArrayDeque<Pair<Int, Int>>(3)
+
+    @Volatile
+    var latestRttMs: Int = -1
+        private set
+
+    @Volatile
+    var latestLossPct: Double = 0.0
+        private set
+
+    private var smoothedRtt: Double = -1.0
     private var socket: Socket? = null
     private var writerThread: Thread? = null
     private var readerThread: Thread? = null
@@ -48,6 +62,7 @@ class StreamClient(
         controlQueue.clear()
         videoQueue.clear()
         dataAvailable.drainPermits()
+        resetMetrics()
 
         writerThread = Thread({
             var reason = "连接已断开"
@@ -60,6 +75,7 @@ class StreamClient(
 
                 val out = BufferedOutputStream(sock.getOutputStream(), 65536)
                 out.write(VcamProtocol.packFrame(VcamProtocol.MSG_HELLO, helloPayload))
+                out.write(VcamProtocol.packHeartbeat(System.currentTimeMillis()))
                 out.flush()
 
                 onConnected()
@@ -67,9 +83,9 @@ class StreamClient(
 
                 var lastHeartbeat = System.currentTimeMillis()
                 while (running.get() && !sock.isClosed) {
-                    dataAvailable.tryAcquire(350, TimeUnit.MILLISECONDS)
+                    dataAvailable.tryAcquire(250, TimeUnit.MILLISECONDS)
 
-                    // 1. Always drain ALL high-priority control/status/config packets first (zero loss!)
+                    // 1. Always drain ALL high-priority control/status/config packets first
                     var wroteAny = false
                     while (true) {
                         val ctrl = controlQueue.poll() ?: break
@@ -84,11 +100,13 @@ class StreamClient(
                         wroteAny = true
                     }
 
+                    // 3. Send 1s timestamped HEARTBEAT for live RTT + roll loss rate bucket
                     val now = System.currentTimeMillis()
-                    if (now - lastHeartbeat >= 3000L) {
-                        out.write(VcamProtocol.packFrame(VcamProtocol.MSG_HEARTBEAT))
+                    if (now - lastHeartbeat >= 1000L) {
+                        out.write(VcamProtocol.packHeartbeat(now))
                         wroteAny = true
                         lastHeartbeat = now
+                        rollLossWindowAndNotify()
                     }
 
                     if (wroteAny) {
@@ -102,6 +120,7 @@ class StreamClient(
             } finally {
                 val wasRunning = running.getAndSet(false)
                 closeSocket()
+                resetMetrics()
                 if (wasRunning) {
                     onDisconnected(reason)
                 }
@@ -110,6 +129,29 @@ class StreamClient(
             isDaemon = true
             start()
         }
+    }
+
+    private fun resetMetrics() {
+        attemptedInWindow.set(0)
+        droppedInWindow.set(0)
+        synchronized(recentBuckets) { recentBuckets.clear() }
+        smoothedRtt = -1.0
+        latestRttMs = -1
+        latestLossPct = 0.0
+    }
+
+    private fun rollLossWindowAndNotify() {
+        val att = attemptedInWindow.getAndSet(0)
+        val drp = droppedInWindow.getAndSet(0)
+        val pct = synchronized(recentBuckets) {
+            if (recentBuckets.size >= 3) recentBuckets.removeFirst()
+            recentBuckets.addLast(att to drp)
+            val totalAtt = recentBuckets.sumOf { it.first }
+            val totalDrp = recentBuckets.sumOf { it.second }
+            if (totalAtt <= 0) 0.0 else (100.0 * totalDrp / totalAtt).coerceIn(0.0, 100.0)
+        }
+        latestLossPct = pct
+        onLinkMetrics(latestRttMs, pct)
     }
 
     fun sendHello(helloPayload: ByteArray) {
@@ -122,19 +164,29 @@ class StreamClient(
 
     fun sendVideoFrame(naluBytes: ByteArray, rotationDeg: Int, isKeyframe: Boolean) {
         if (!running.get()) return
+        attemptedInWindow.incrementAndGet()
         val flags = VcamProtocol.encodeRotationFlags(rotationDeg, keyframe = isKeyframe)
         val pkt = VideoPacket(VcamProtocol.packFrame(VcamProtocol.MSG_VIDEO_FRAME, naluBytes, flags), isKeyframe)
         if (!videoQueue.offer(pkt)) {
-            if (!isKeyframe) return
+            if (!isKeyframe) {
+                droppedInWindow.incrementAndGet()
+                return
+            }
             // Evict oldest non-keyframe to preserve IDR keyframe
+            var evicted = false
             val it = videoQueue.iterator()
             while (it.hasNext()) {
                 if (!it.next().isKeyframe) {
                     it.remove()
+                    evicted = true
+                    droppedInWindow.incrementAndGet()
                     break
                 }
             }
-            videoQueue.offer(pkt)
+            if (!evicted || !videoQueue.offer(pkt)) {
+                droppedInWindow.incrementAndGet()
+                return
+            }
         }
         dataAvailable.release()
     }
@@ -162,6 +214,8 @@ class StreamClient(
             rotation = rotation,
             width = width,
             height = height,
+            rttMs = latestRttMs,
+            lossPct = latestLossPct,
         )
         enqueueControl(VcamProtocol.packFrame(VcamProtocol.MSG_STATUS, payload))
     }
@@ -195,16 +249,28 @@ class StreamClient(
                 if (n <= 0) continue
 
                 for (frame in parser.feed(chunk, n)) {
-                    if (frame.msgType == VcamProtocol.MSG_CONTROL && frame.payload.isNotEmpty()) {
-                        try {
-                            val json = JSONObject(String(frame.payload, StandardCharsets.UTF_8))
-                            val cmd = json.optString("cmd", "")
-                            if (cmd.isNotEmpty()) {
-                                Log.i(TAG, "Received PC control: $cmd")
-                                onControlCommand(cmd, json)
+                    when (frame.msgType) {
+                        VcamProtocol.MSG_HEARTBEAT -> {
+                            val sentTs = VcamProtocol.parseHeartbeatTimestamp(frame.payload)
+                            if (sentTs != null) {
+                                val sample = (System.currentTimeMillis() - sentTs).coerceIn(1L, 9999L).toDouble()
+                                smoothedRtt = if (smoothedRtt < 0.0) sample else smoothedRtt + 0.4 * (sample - smoothedRtt)
+                                latestRttMs = smoothedRtt.toInt().coerceAtLeast(1)
+                                onLinkMetrics(latestRttMs, latestLossPct)
                             }
-                        } catch (e: Exception) {
-                            Log.w(TAG, "Malformed control JSON: ${e.message}")
+                        }
+                        VcamProtocol.MSG_CONTROL -> {
+                            if (frame.payload.isNotEmpty()) {
+                                try {
+                                    val json = JSONObject(String(frame.payload, StandardCharsets.UTF_8))
+                                    val cmd = json.optString("cmd", "")
+                                    if (cmd.isNotEmpty()) {
+                                        onControlCommand(cmd, json)
+                                    }
+                                } catch (e: Exception) {
+                                    Log.w(TAG, "Malformed control JSON: ${e.message}")
+                                }
+                            }
                         }
                     }
                 }

@@ -11,12 +11,14 @@
         android:background="@color/vcam_black"
         android:orientation="vertical">
 
-        <!-- 1. Top Darkroom Camera Bar -->
+        <!-- 1. Top Darkroom Camera Bar (clipChildren=false so rotated badges never clip) -->
         <LinearLayout
             android:id="@+id/topBar"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:background="@color/vcam_black"
+            android:clipChildren="false"
+            android:clipToPadding="false"
             android:gravity="center_vertical"
             android:orientation="horizontal"
             android:paddingStart="14dp"
@@ -34,37 +36,68 @@
                 android:src="@drawable/ic_ms_flash_off"
                 app:tint="@color/vcam_white" />
 
-            <View
+            <!-- Link latency (ms) & drop rate (%) indicator between torch and spec pill (color-coded, no text labels) -->
+            <LinearLayout
+                android:id="@+id/llLinkMetrics"
                 android:layout_width="0dp"
-                android:layout_height="1dp"
-                android:layout_weight="1" />
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:gravity="center"
+                android:orientation="vertical"
+                android:visibility="invisible">
+
+                <TextView
+                    android:id="@+id/tvLatency"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="monospace"
+                    android:text="--ms"
+                    android:textColor="@color/vcam_text_muted"
+                    android:textSize="11sp"
+                    android:textStyle="bold" />
+
+                <TextView
+                    android:id="@+id/tvLoss"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:fontFamily="monospace"
+                    android:text="--%"
+                    android:textColor="@color/vcam_text_muted"
+                    android:textSize="10.5sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
 
             <LinearLayout
                 android:id="@+id/btnDrawerToggle"
                 android:layout_width="wrap_content"
-                android:layout_height="36dp"
+                android:layout_height="wrap_content"
+                android:minHeight="36dp"
                 android:background="@drawable/bg_zoom_capsule"
                 android:clickable="true"
                 android:focusable="true"
                 android:gravity="center"
                 android:orientation="horizontal"
-                android:paddingStart="14dp"
-                android:paddingEnd="10dp">
+                android:paddingStart="12dp"
+                android:paddingTop="4dp"
+                android:paddingEnd="10dp"
+                android:paddingBottom="4dp">
 
                 <TextView
                     android:id="@+id/tvSpecPill"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
+                    android:gravity="center"
+                    android:lineSpacingMultiplier="0.92"
                     android:text="1080p · 30fps"
                     android:textColor="@color/vcam_white"
-                    android:textSize="12sp"
+                    android:textSize="11.5sp"
                     android:textStyle="bold" />
 
                 <ImageView
                     android:id="@+id/ivDrawerArrow"
-                    android:layout_width="20dp"
-                    android:layout_height="20dp"
-                    android:layout_marginStart="4dp"
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:layout_marginStart="3dp"
                     android:contentDescription="@null"
                     android:src="@drawable/ic_ms_keyboard_arrow_down"
                     app:tint="@color/vcam_white" />
@@ -172,17 +205,17 @@
                 android:elevation="6dp"
                 android:visibility="gone" />
 
-            <!-- Continuous Logarithmic Arc Zoom Dial (expands above capsule) -->
+            <!-- Continuous Logarithmic Arc Zoom Dial (expands cleanly at bottom, hiding zoomCapsule) -->
             <com.vcam.android.ui.ZoomArcDialView
                 android:id="@+id/zoomArcDial"
                 android:layout_width="match_parent"
-                android:layout_height="168dp"
+                android:layout_height="176dp"
                 android:layout_gravity="bottom|center_horizontal"
-                android:layout_marginBottom="62dp"
+                android:layout_marginBottom="8dp"
                 android:visibility="gone" />
 
-            <!-- Floating Zoom Capsule (tap active chip or swipe horizontally to open arc dial) -->
-            <LinearLayout
+            <!-- Floating Zoom Capsule (tap active chip, 220ms long-press any chip, or swipe horizontally to open arc dial) -->
+            <com.vcam.android.ui.ZoomCapsuleLayout
                 android:id="@+id/zoomCapsule"
                 android:layout_width="wrap_content"
                 android:layout_height="44dp"
