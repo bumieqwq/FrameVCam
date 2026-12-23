@@ -1,4 +1,4 @@
-"""Main desktop application window (v0.6.0): Hybrid UDP/TCP, ABR, Standby Card, Custom Res, Dual-Tab UI."""
+"""Main desktop application window (v0.7.1): High-FPS, OBS Local Stream, USB Wired, Hybrid UDP/TCP."""
 
 from __future__ import annotations
 
@@ -39,7 +39,13 @@ from vcam_desktop.media import (
 from vcam_desktop.media.pipeline import orient_frame
 from vcam_desktop.media.standby_pattern import render_standby_frame
 from vcam_desktop.media.test_source import SyntheticH264Streamer
-from vcam_desktop.net import ClientCallbacks, NetworkInterface, VcamTcpServer, get_network_interfaces
+from vcam_desktop.net import (
+    ClientCallbacks,
+    NetworkInterface,
+    VcamTcpServer,
+    get_network_interfaces,
+    setup_usb_reverse,
+)
 from vcam_desktop.net.obs_stream_server import ObsStreamServer
 from vcam_desktop.protocol import ControlCommand, DeviceCapabilities, HelloMessage, StatusMessage
 from vcam_desktop.ui.clean_feed_window import CleanFeedWindow
@@ -256,6 +262,12 @@ class MainWindow(QMainWindow):
         self._qr_btn.setIcon(load_icon("qr-code-2", "#E2E8F0", 17))
         self._qr_btn.setIconSize(icon_size(17))
         top_layout.addWidget(self._qr_btn)
+
+        self._usb_btn = QPushButton("USB 有线")
+        self._usb_btn.setToolTip("一键配置 ADB USB 有线反向通道（多设备时自动优先真机，低延迟且不受 Wi-Fi 隔离限制）")
+        self._usb_btn.setIcon(load_icon("usb", "#38BDF8", 17))
+        self._usb_btn.setIconSize(icon_size(17))
+        top_layout.addWidget(self._usb_btn)
 
         top_layout.addStretch(1)
 
@@ -689,6 +701,7 @@ class MainWindow(QMainWindow):
         self._refresh_ip_btn.clicked.connect(self._refresh_ips)
         self._copy_btn.clicked.connect(self._copy_endpoint)
         self._qr_btn.clicked.connect(self._open_qr_dialog)
+        self._usb_btn.clicked.connect(self._setup_usb_wired)
         self._server_btn.clicked.connect(self._toggle_server)
 
         self._edit_mode_btn.clicked.connect(lambda: self._set_view_mode(False))
@@ -883,6 +896,30 @@ class MainWindow(QMainWindow):
         )
         dlg.host_selected.connect(self._select_ip)
         dlg.exec()
+
+    def _setup_usb_wired(self) -> None:
+        if not self._server.is_running:
+            self._toggle_server()
+            if not self._server.is_running:
+                return
+        port = int(self._port_spin.value())
+        ok, msg, device = setup_usb_reverse(port)
+        if ok:
+            endpoint = f"127.0.0.1:{port}"
+            QGuiApplication.clipboard().setText(endpoint)
+            self._status_left.setText(f"{msg} (已复制 {endpoint})")
+            dev_label = device.display_name if device else "Android"
+            QMessageBox.information(
+                self,
+                "USB 有线通道已就绪",
+                f"已为设备 {dev_label} 建立 USB 有线高速通道：\n\n"
+                f"  手机端 IP：127.0.0.1\n"
+                f"  手机端端口：{port}\n\n"
+                f"（地址 {endpoint} 已复制到剪贴板；使用 USB 有线时建议传输协议选“自动”或“TCP”）",
+            )
+        else:
+            self._status_left.setText(msg)
+            QMessageBox.warning(self, "USB 有线配置失败", msg)
 
     def _set_view_mode(self, output_only: bool) -> None:
         self._edit_mode_btn.setChecked(not output_only)
