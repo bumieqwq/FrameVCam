@@ -58,7 +58,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
@@ -66,7 +66,9 @@ jobs:
 
       - name: Grant execute permission for gradlew
         working-directory: android
-        run: chmod +x gradlew
+        run: |
+          sed -i 's/\r$//' gradlew
+          chmod +x gradlew
 
       - name: Run Android unit tests and assemble APK
         working-directory: android
