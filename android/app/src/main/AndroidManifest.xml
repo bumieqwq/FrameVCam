@@ -17,11 +17,12 @@
         android:theme="@style/Theme.VCam"
         android:usesCleartextTraffic="true">
 
+        <!-- Locked portrait like system camera so rotating phone never interrupts H.264 stream -->
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:exported="true"
-            android:screenOrientation="unspecified">
+            android:screenOrientation="portrait">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
