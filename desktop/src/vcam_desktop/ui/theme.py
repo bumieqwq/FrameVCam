@@ -4,8 +4,12 @@ DARK_STYLESHEET = """
 QMainWindow, QDialog {
     background-color: #0B1120;
     color: #E2E8F0;
-    font-family: "Segoe UI", "PingFang SC", "Helvetica Neue", Arial, sans-serif;
+    font-family: "Microsoft YaHei UI", "PingFang SC", "Segoe UI", "Helvetica Neue", Arial, sans-serif;
     font-size: 13px;
+}
+
+QLabel {
+    color: #CBD5E1;
 }
 
 QWidget#TopBar {
@@ -141,6 +145,30 @@ QCheckBox {
 QScrollArea {
     border: none;
     background: transparent;
+}
+
+QScrollArea > QWidget > QWidget {
+    background: transparent;
+}
+
+QScrollBar:vertical {
+    background: #0B1120;
+    width: 8px;
+    margin: 0px;
+}
+
+QScrollBar::handle:vertical {
+    background: #334155;
+    border-radius: 4px;
+    min-height: 24px;
+}
+
+QScrollBar::handle:vertical:hover {
+    background: #475569;
+}
+
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
 }
 
 QStatusBar {
