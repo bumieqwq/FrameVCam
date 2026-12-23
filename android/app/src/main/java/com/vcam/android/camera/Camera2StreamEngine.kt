@@ -7,6 +7,7 @@ import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
@@ -34,6 +35,7 @@ class Camera2StreamEngine(
     private val onCameraError: (String) -> Unit,
     private val onCameraPreempted: (String) -> Unit = {},
     private val onCameraRecovered: () -> Unit = {},
+    private val onHighSpeedFallback: (Int) -> Unit = {},
 ) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private var bgThread: HandlerThread? = null
@@ -150,15 +152,20 @@ class Camera2StreamEngine(
 
             val chars = currentCharacteristics
             if (chars != null) {
-                val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-                val previewSizes = map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
-                val chosen = CameraCapabilities.chooseBestPreviewSize(previewSizes, width, height)
+                val useHighSpeed = capabilities?.requiresHighSpeedSession(width, height, fps) == true
+                val chosen = if (useHighSpeed) {
+                    // Camera2 CONSTRAINED_HIGH_SPEED_VIDEO requires preview & encoder surfaces to share the exact high-speed size
+                    Size(width, height)
+                } else {
+                    val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                    val previewSizes = map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
+                    CameraCapabilities.chooseBestPreviewSize(previewSizes, width, height)
+                }
                 val changed = (chosen != currentPreviewSize)
                 currentPreviewSize = chosen
                 if (changed || previewSurface?.isValid != true) {
                     rebuildPreviewSurface()
                 } else {
-                    // Always re-assert SurfaceTexture defaultBufferSize against TextureView layout clobbering
                     try {
                         previewTexture?.setDefaultBufferSize(chosen.width, chosen.height)
                     } catch (_: Exception) {
@@ -277,7 +284,12 @@ class Camera2StreamEngine(
 
                 builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
                 builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                if (session is CameraConstrainedHighSpeedCaptureSession) {
+                val burst = session.createHighSpeedRequestList(builder.build())
+                session.setRepeatingBurst(burst, null, handler)
+            } else {
                 session.setRepeatingRequest(builder.build(), null, handler)
+            }
             } catch (e: Exception) {
                 Log.w(TAG, "triggerTapFocus warning: ${e.message}")
             }
@@ -449,7 +461,12 @@ class Camera2StreamEngine(
         if (!pSurface.isValid) return
 
         val enc = encoderSurface?.takeIf { it.isValid }
-        var mini = minimapSurface?.takeIf { it.isValid && liveMinimapSupported && widePhysicalCameraId != null }
+        val useHighSpeed = capabilities?.requiresHighSpeedSession(desiredStreamWidth, desiredStreamHeight, targetFps) == true
+        var mini = if (useHighSpeed) {
+            null // High-speed sessions allow at most 2 surfaces (preview + encoder)
+        } else {
+            minimapSurface?.takeIf { it.isValid && liveMinimapSupported && widePhysicalCameraId != null }
+        }
 
         try {
             captureSession?.close()
@@ -464,7 +481,12 @@ class Camera2StreamEngine(
                 }
 
                 override fun onConfigureFailed(session: CameraCaptureSession) {
-                    if (mini != null) {
+                    if (useHighSpeed) {
+                        Log.w(TAG, "High-speed session rejected by HAL at ${targetFps}fps; falling back to 60fps")
+                        targetFps = 60
+                        onHighSpeedFallback(60)
+                        createSessionInternal()
+                    } else if (mini != null) {
                         Log.w(TAG, "Physical minimap stream rejected by HAL; falling back to gyro-tracked minimap")
                         liveMinimapSupported = false
                         releaseMinimapSurface()
@@ -474,6 +496,27 @@ class Camera2StreamEngine(
                         onCameraError("相机采集会话配置失败（请尝试降低分辨率或帧率）")
                     }
                 }
+            }
+
+            if (useHighSpeed) {
+                val targets = mutableListOf(pSurface)
+                if (enc != null) targets.add(enc)
+                val builder = device.createCaptureRequest(CameraDevice.TEMPLATE_RECORD)
+                targets.forEach { builder.addTarget(it) }
+                requestBuilder = builder
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val configs = targets.map { OutputConfiguration(it) }
+                    val sessionConfig = SessionConfiguration(
+                        SessionConfiguration.SESSION_HIGH_SPEED,
+                        configs,
+                        { r -> bgHandler?.post(r) ?: r.run() },
+                        callback,
+                    )
+                    device.createCaptureSession(sessionConfig)
+                } else {
+                    device.createConstrainedHighSpeedCaptureSession(targets, callback, bgHandler)
+                }
+                return
             }
 
             if (mini != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -535,10 +578,16 @@ class Camera2StreamEngine(
 
         try {
             builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-            val bestRange = CameraCapabilities.chooseBestFpsRange(
-                targetFps,
-                capabilities?.fpsRanges.orEmpty(),
-            )
+            val isHighSpeed = session is CameraConstrainedHighSpeedCaptureSession
+            val bestRange = if (isHighSpeed) {
+                capabilities?.chooseHighSpeedFpsRange(desiredStreamWidth, desiredStreamHeight, targetFps)
+                    ?: android.util.Range(targetFps, targetFps)
+            } else {
+                CameraCapabilities.chooseBestFpsRange(
+                    targetFps,
+                    capabilities?.fpsRanges.orEmpty(),
+                )
+            }
             builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, bestRange)
             builder.set(
                 CaptureRequest.FLASH_MODE,
@@ -560,7 +609,12 @@ class Camera2StreamEngine(
                 }
             }
 
-            session.setRepeatingRequest(builder.build(), null, handler)
+            if (session is CameraConstrainedHighSpeedCaptureSession) {
+                val burst = session.createHighSpeedRequestList(builder.build())
+                session.setRepeatingBurst(burst, null, handler)
+            } else {
+                session.setRepeatingRequest(builder.build(), null, handler)
+            }
         } catch (e: Exception) {
             Log.w(TAG, "updateRepeatingRequest failed: ${e.message}")
         }

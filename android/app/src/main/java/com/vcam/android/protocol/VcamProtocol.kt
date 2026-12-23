@@ -212,7 +212,23 @@ object VcamProtocol {
                 if (idx > 0) sb.append(',')
                 sb.append(f)
             }
-            sb.append("],\"bitrates_kbps\":[")
+            if (capabilities.fpsByResolution.isNotEmpty()) {
+                sb.append("],\"fps_by_resolution\":{")
+                var firstEntry = true
+                for ((resKey, fpsList) in capabilities.fpsByResolution) {
+                    if (!firstEntry) sb.append(',')
+                    firstEntry = false
+                    sb.append('"').append(resKey).append("\":[")
+                    fpsList.forEachIndexed { fIdx, fv ->
+                        if (fIdx > 0) sb.append(',')
+                        sb.append(fv)
+                    }
+                    sb.append(']')
+                }
+                sb.append("},\"bitrates_kbps\":[")
+            } else {
+                sb.append("],\"bitrates_kbps\":[")
+            }
             capabilities.bitrateKbpsOptions.forEachIndexed { idx, b ->
                 if (idx > 0) sb.append(',')
                 sb.append(b)

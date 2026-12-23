@@ -40,7 +40,9 @@ from vcam_desktop.media.pipeline import orient_frame
 from vcam_desktop.media.standby_pattern import render_standby_frame
 from vcam_desktop.media.test_source import SyntheticH264Streamer
 from vcam_desktop.net import ClientCallbacks, NetworkInterface, VcamTcpServer, get_network_interfaces
+from vcam_desktop.net.obs_stream_server import ObsStreamServer
 from vcam_desktop.protocol import ControlCommand, DeviceCapabilities, HelloMessage, StatusMessage
+from vcam_desktop.ui.clean_feed_window import CleanFeedWindow
 from vcam_desktop.ui.crop_canvas import CropCanvas
 from vcam_desktop.ui.icons import icon_size, load_icon
 from vcam_desktop.ui.qr_dialog import QrConnectDialog
@@ -158,6 +160,13 @@ class MainWindow(QMainWindow):
         self._vcam_thread: threading.Thread | None = None
         self._synthetic: SyntheticH264Streamer | None = None
 
+        self._obs_server = ObsStreamServer(
+            get_cropped_frame=self._render_current_output_frame,
+            get_target_fps=lambda: int(self._cfg.out_fps),
+        )
+        self._clean_feed_win: CleanFeedWindow | None = None
+        self._remote_caps: DeviceCapabilities | None = None
+
         self._torch_enabled = False
         self._connected_device = ""
         self._camera_preempted = False
@@ -234,7 +243,7 @@ class MainWindow(QMainWindow):
         self._port_spin = QSpinBox()
         self._port_spin.setRange(1024, 65535)
         self._port_spin.setValue(self._cfg.port)
-        self._port_spin.setFixedWidth(78)
+        self._port_spin.setFixedWidth(86)
         top_layout.addWidget(self._port_spin)
 
         self._copy_btn = QPushButton("复制")
@@ -341,10 +350,10 @@ class MainWindow(QMainWindow):
         tab_out = QWidget()
         tab_out_l = QVBoxLayout(tab_out)
         tab_out_l.setContentsMargins(0, 2, 0, 0)
-        tab_out_l.setSpacing(10)
+        tab_out_l.setSpacing(8)
         tab_out_l.addWidget(self._build_vcam_card())
+        tab_out_l.addWidget(self._build_obs_capture_card())
         tab_out_l.addWidget(self._build_crop_card())
-        tab_out_l.addWidget(self._build_debug_card())
         tab_out_l.addStretch(1)
 
         tab_remote = QWidget()
@@ -430,7 +439,7 @@ class MainWindow(QMainWindow):
         fps_row = QHBoxLayout()
         fps_row.addWidget(QLabel("帧率"))
         self._fps_combo = QComboBox()
-        for fps in (60, 30, 24, 15):
+        for fps in (120, 60, 30, 24, 15):
             self._fps_combo.addItem(f"{fps} FPS", fps)
         fps_row.addWidget(self._fps_combo, 1)
 
@@ -452,6 +461,54 @@ class MainWindow(QMainWindow):
         self._vcam_status_lbl.setObjectName("MutedLabel")
         self._vcam_status_lbl.setWordWrap(True)
         v.addWidget(self._vcam_status_lbl)
+        return card
+
+    def _build_obs_capture_card(self) -> QFrame:
+        card, v = self._make_card("OBS 直播/录制捕获 (零冲突)", "visibility-outline")
+
+        m_row = QHBoxLayout()
+        self._obs_mode_combo = QComboBox()
+        self._obs_mode_combo.addItem("裁剪 MJPEG (媒体/浏览器源)", "cropped_mjpg")
+        self._obs_mode_combo.addItem("裁剪 H.264 TS (媒体源)", "cropped_ts")
+        self._obs_mode_combo.addItem("原画直通 TS (零损耗高帧率)", "raw_ts")
+        self._obs_mode_combo.addItem("网页包装 /view (浏览器源)", "browser_view")
+        m_row.addWidget(self._obs_mode_combo, 1)
+
+        self._obs_port_spin = QSpinBox()
+        self._obs_port_spin.setRange(1024, 65535)
+        self._obs_port_spin.setValue(self._cfg.obs_stream_port)
+        self._obs_port_spin.setFixedWidth(88)
+        self._obs_port_spin.setToolTip("本地 OBS 拉流服务端口")
+        m_row.addWidget(self._obs_port_spin)
+        v.addLayout(m_row)
+
+        btn_row = QHBoxLayout()
+        self._obs_stream_btn = QPushButton("后台拉流(不弹窗)")
+        self._obs_stream_btn.setCheckable(True)
+        self._obs_stream_btn.setToolTip("开启本机 HTTP 拉流服务，不弹出任何额外窗口，直接填入 OBS 媒体源或浏览器源")
+        self._obs_stream_btn.setIcon(load_icon("link", "#E2E8F0", 15))
+        self._obs_stream_btn.setIconSize(icon_size(15))
+
+        self._obs_copy_url_btn = QPushButton("复制URL")
+        self._obs_copy_url_btn.setToolTip("复制当前 OBS 拉流地址")
+        self._obs_copy_url_btn.setIcon(load_icon("content-copy", "#E2E8F0", 15))
+        self._obs_copy_url_btn.setIconSize(icon_size(15))
+
+        self._clean_feed_btn = QPushButton("纯净窗口")
+        self._clean_feed_btn.setCheckable(True)
+        self._clean_feed_btn.setToolTip("按需弹出无边框纯画面独立窗口，供 OBS 窗口采集零重编码抓取（默认关闭）")
+        self._clean_feed_btn.setIcon(load_icon("visibility-outline", "#E2E8F0", 15))
+        self._clean_feed_btn.setIconSize(icon_size(15))
+
+        btn_row.addWidget(self._obs_stream_btn, 1)
+        btn_row.addWidget(self._obs_copy_url_btn)
+        btn_row.addWidget(self._clean_feed_btn)
+        v.addLayout(btn_row)
+
+        self._obs_status_lbl = QLabel("未开启 | 后台拉流不弹窗口，可与 OBS 直播录制同时使用")
+        self._obs_status_lbl.setObjectName("MutedLabel")
+        self._obs_status_lbl.setWordWrap(True)
+        v.addWidget(self._obs_status_lbl)
         return card
 
     def _build_crop_card(self) -> QFrame:
@@ -502,8 +559,16 @@ class MainWindow(QMainWindow):
         act_row2.addWidget(self._mirror_btn)
         v.addLayout(act_row2)
 
-        self._eco_check = QCheckBox("省电预览 20fps (推荐老 Mac)")
-        v.addWidget(self._eco_check)
+        foot_row = QHBoxLayout()
+        self._eco_check = QCheckBox("省电预览 20fps")
+        self._eco_check.setToolTip("仅降低本窗口预览刷新率，不影响 OBS / 虚拟摄像头高帧率输出")
+        foot_row.addWidget(self._eco_check, 1)
+
+        self._sim_btn = QPushButton("本地模拟推流")
+        self._sim_btn.setIcon(load_icon("play-arrow", "#E2E8F0", 15))
+        self._sim_btn.setIconSize(icon_size(15))
+        foot_row.addWidget(self._sim_btn)
+        v.addLayout(foot_row)
         return card
 
     def _build_remote_card(self) -> QFrame:
@@ -618,14 +683,6 @@ class MainWindow(QMainWindow):
         v.addWidget(hint)
         return card
 
-    def _build_debug_card(self) -> QFrame:
-        card, v = self._make_card("本地自测工具", "settings-outline")
-        self._sim_btn = QPushButton("启动本地模拟 H.264 推流")
-        self._sim_btn.setIcon(load_icon("play-arrow", "#E2E8F0", 16))
-        self._sim_btn.setIconSize(icon_size(16))
-        v.addWidget(self._sim_btn)
-        return card
-
     # ------------------------------------------------------------------ Signals & Config
     def _bind_signals(self) -> None:
         self._ip_combo.currentIndexChanged.connect(self._on_ip_combo_changed)
@@ -651,8 +708,13 @@ class MainWindow(QMainWindow):
         self._apply_custom_res_btn.clicked.connect(self._on_apply_custom_resolution)
         self._vcam_btn.clicked.connect(self._toggle_vcam)
 
+        self._obs_mode_combo.currentIndexChanged.connect(self._on_obs_mode_changed)
+        self._obs_stream_btn.clicked.connect(self._toggle_obs_stream_server)
+        self._obs_copy_url_btn.clicked.connect(self._copy_obs_stream_url)
+        self._clean_feed_btn.clicked.connect(self._toggle_clean_feed_window)
+
         # Remote phone & network sync controls
-        self._remote_res_combo.currentIndexChanged.connect(self._on_remote_stream_config_changed)
+        self._remote_res_combo.currentIndexChanged.connect(self._on_remote_res_changed)
         self._remote_fps_combo.currentIndexChanged.connect(self._on_remote_stream_config_changed)
         self._remote_br_combo.currentIndexChanged.connect(self._on_remote_stream_config_changed)
         self._remote_rot_mode_btn.clicked.connect(self._on_remote_rot_mode_toggled)
@@ -700,6 +762,9 @@ class MainWindow(QMainWindow):
         idx = self._transport_combo.findData(self._cfg.transport_mode)
         if idx >= 0:
             self._transport_combo.setCurrentIndex(idx)
+        idx = self._obs_mode_combo.findData(self._cfg.obs_stream_mode)
+        if idx >= 0:
+            self._obs_mode_combo.setCurrentIndex(idx)
 
         self._mirror_btn.setChecked(self._cfg.mirror_h)
         self._eco_check.setChecked(self._cfg.eco_preview_fps)
@@ -886,8 +951,10 @@ class MainWindow(QMainWindow):
 
     def _on_video_config(self, sps_pps: bytes) -> None:
         self._decoder.configure(sps_pps)
+        self._obs_server.push_raw_config(sps_pps)
 
     def _on_video_frame(self, data: bytes, rotation_deg: int, is_keyframe: bool) -> None:
+        self._obs_server.push_raw_frame(data, is_keyframe)
         rgb = self._decoder.decode(data)
         if rgb is not None:
             self._camera_preempted = False
@@ -998,6 +1065,7 @@ class MainWindow(QMainWindow):
             fps=[msg.fps],
             bitrates_kbps=[max(2000, msg.bitrate_kbps)],
         )
+        self._remote_caps = caps
 
         self._syncing_remote_ui = True
         try:
@@ -1009,14 +1077,7 @@ class MainWindow(QMainWindow):
                 self._remote_res_combo.addItem(_format_res_label(w, h), (w, h))
             self._select_combo_value(self._remote_res_combo, (msg.width, msg.height))
 
-            self._remote_fps_combo.clear()
-            fps_list = list(caps.fps)
-            if msg.fps not in fps_list:
-                fps_list.append(msg.fps)
-                fps_list.sort()
-            for fps in fps_list:
-                self._remote_fps_combo.addItem(f"{fps} FPS", fps)
-            self._select_combo_value(self._remote_fps_combo, msg.fps)
+            self._refresh_remote_fps_combo(msg.width, msg.height, msg.fps)
 
             self._remote_br_combo.clear()
             br_list = list(caps.bitrates_kbps)
@@ -1146,6 +1207,34 @@ class MainWindow(QMainWindow):
         self._status_left.setText(f"流警告: {message}")
 
     # ------------------------------------------------------------------ Remote Phone Commands
+    def _refresh_remote_fps_combo(self, width: int, height: int, preferred_fps: int) -> None:
+        caps = self._remote_caps
+        fps_list = caps.fps_for_resolution(width, height) if caps else [preferred_fps]
+        if preferred_fps not in fps_list and preferred_fps > 0:
+            # Clamp to highest valid <= preferred when user switched resolution; include if reported by phone
+            if self._syncing_remote_ui:
+                fps_list = sorted({*fps_list, preferred_fps})
+            else:
+                lower = [f for f in fps_list if f <= preferred_fps]
+                preferred_fps = max(lower) if lower else fps_list[-1]
+        self._remote_fps_combo.blockSignals(True)
+        self._remote_fps_combo.clear()
+        for fps in fps_list:
+            suffix = " (高速)" if fps > 60 else ""
+            self._remote_fps_combo.addItem(f"{fps} FPS{suffix}", fps)
+        self._select_combo_value(self._remote_fps_combo, preferred_fps)
+        self._remote_fps_combo.blockSignals(False)
+
+    def _on_remote_res_changed(self) -> None:
+        if self._syncing_remote_ui or not self._connected_device:
+            return
+        res = self._remote_res_combo.currentData()
+        if not res:
+            return
+        cur_fps = int(self._remote_fps_combo.currentData() or 30)
+        self._refresh_remote_fps_combo(res[0], res[1], cur_fps)
+        self._on_remote_stream_config_changed()
+
     def _on_remote_stream_config_changed(self) -> None:
         if self._syncing_remote_ui or not self._connected_device:
             return
@@ -1396,6 +1485,87 @@ class MainWindow(QMainWindow):
                 logger.warning("Virtual camera send loop error: %s", exc)
                 time.sleep(1.0 / max(1, fps))
 
+    # ------------------------------------------------------------------ OBS Capture (Windowless Stream & Opt-In Clean Feed)
+    def _render_current_output_frame(self) -> np.ndarray | None:
+        with self._transform_lock:
+            ow, oh = self._transform.out_width, self._transform.out_height
+            base_cfg = TransformConfig(
+                crop=self._transform.crop,
+                rotation_deg=self._transform.rotation_deg,
+                mirror_h=self._transform.mirror_h,
+                fit_mode=self._transform.fit_mode,
+                out_width=ow,
+                out_height=oh,
+            )
+        if self._camera_preempted:
+            return render_standby_frame(ow, oh)
+        _, frame, stream_rot = self._frame_buf.get()
+        if frame is None:
+            return None
+        base_cfg.rotation_deg = (base_cfg.rotation_deg + stream_rot) % 360
+        return apply_transform(frame, base_cfg)
+
+    def _on_obs_mode_changed(self) -> None:
+        mode = str(self._obs_mode_combo.currentData() or "cropped_mjpg")
+        self._cfg.obs_stream_mode = mode
+        if self._obs_server.is_running:
+            url = self._obs_server.url_for(mode)
+            self._obs_status_lbl.setText(f"拉流就绪: {url}")
+
+    def _toggle_obs_stream_server(self) -> None:
+        if self._obs_server.is_running:
+            self._obs_server.stop()
+            self._obs_stream_btn.setChecked(False)
+            self._obs_stream_btn.setText("后台拉流(不弹窗)")
+            self._obs_port_spin.setEnabled(True)
+            self._obs_status_lbl.setText("未开启 | 后台拉流不弹窗口，可与 OBS 直播录制同时使用")
+            return
+
+        port = int(self._obs_port_spin.value())
+        try:
+            bound = self._obs_server.start(port=port)
+        except OSError as exc:
+            self._obs_stream_btn.setChecked(False)
+            QMessageBox.warning(self, "OBS 拉流端口占用", f"无法监听 127.0.0.1:{port}：\n{exc}")
+            return
+
+        self._cfg.obs_stream_port = bound
+        mode = str(self._obs_mode_combo.currentData() or "cropped_mjpg")
+        url = self._obs_server.url_for(mode)
+        self._obs_stream_btn.setChecked(True)
+        self._obs_stream_btn.setText("停止后台拉流")
+        self._obs_port_spin.setEnabled(False)
+        self._obs_status_lbl.setText(f"拉流就绪: {url}")
+        self._status_left.setText(f"OBS 后台拉流已启动（无额外窗口）: {url}")
+
+    def _copy_obs_stream_url(self) -> None:
+        if not self._obs_server.is_running:
+            self._toggle_obs_stream_server()
+            if not self._obs_server.is_running:
+                return
+        mode = str(self._obs_mode_combo.currentData() or "cropped_mjpg")
+        url = self._obs_server.url_for(mode)
+        QGuiApplication.clipboard().setText(url)
+        self._status_left.setText(f"已复制 OBS 拉流地址: {url}")
+
+    def _toggle_clean_feed_window(self) -> None:
+        if self._clean_feed_win is not None and self._clean_feed_win.isVisible():
+            self._clean_feed_win.close()
+            return
+        with self._transform_lock:
+            ow, oh = self._transform.out_width, self._transform.out_height
+        win = CleanFeedWindow(width=ow, height=oh)
+        win.window_closed.connect(self._on_clean_feed_closed)
+        self._clean_feed_win = win
+        win.show()
+        self._clean_feed_btn.setChecked(True)
+        self._last_rendered_seq = -1
+        self._status_left.setText("已打开纯净输出窗口 (VCam Clean Feed)，双击可切换无边框")
+
+    def _on_clean_feed_closed(self) -> None:
+        self._clean_feed_win = None
+        self._clean_feed_btn.setChecked(False)
+
     # ------------------------------------------------------------------ Built-in Synthetic Test
     def _toggle_synthetic_stream(self) -> None:
         if self._synthetic is not None and self._synthetic.is_running:
@@ -1415,15 +1585,15 @@ class MainWindow(QMainWindow):
             fps=30,
         )
         self._synthetic.start()
-        self._sim_btn.setText("停止本地模拟推流")
-        self._sim_btn.setIcon(load_icon("stop", "#E2E8F0", 16))
+        self._sim_btn.setText("停止本地模拟")
+        self._sim_btn.setIcon(load_icon("stop", "#E2E8F0", 15))
 
     def _stop_synthetic_stream(self) -> None:
         if self._synthetic is not None:
             self._synthetic.stop()
             self._synthetic = None
-        self._sim_btn.setText("启动本地模拟 H.264 推流")
-        self._sim_btn.setIcon(load_icon("play-arrow", "#E2E8F0", 16))
+        self._sim_btn.setText("本地模拟推流")
+        self._sim_btn.setIcon(load_icon("play-arrow", "#E2E8F0", 15))
 
     # ------------------------------------------------------------------ Preview Timer & Shutdown
     def _on_ui_tick(self) -> None:
@@ -1439,7 +1609,10 @@ class MainWindow(QMainWindow):
         if self._camera_preempted:
             with self._transform_lock:
                 ow, oh = self._transform.out_width, self._transform.out_height
-            self._canvas.set_frame(render_standby_frame(ow, oh, phase_sec=now))
+            standby = render_standby_frame(ow, oh, phase_sec=now)
+            self._canvas.set_frame(standby)
+            if self._clean_feed_win is not None and self._clean_feed_win.isVisible():
+                self._clean_feed_win.set_frame(standby)
             return
 
         seq, frame, stream_rot = self._frame_buf.get()
@@ -1457,8 +1630,13 @@ class MainWindow(QMainWindow):
                 out_height=self._transform.out_height,
             )
 
-        if self._out_mode_btn.isChecked():
-            display = apply_transform(frame, cfg)
+        need_clean_feed = self._clean_feed_win is not None and self._clean_feed_win.isVisible()
+        out_img = apply_transform(frame, cfg) if (self._out_mode_btn.isChecked() or need_clean_feed) else None
+        if need_clean_feed and out_img is not None:
+            self._clean_feed_win.set_frame(out_img)
+
+        if self._out_mode_btn.isChecked() and out_img is not None:
+            display = out_img
         else:
             display = orient_frame(frame, rotation_deg=cfg.rotation_deg, mirror_h=cfg.mirror_h)
 
@@ -1473,6 +1651,10 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         self._ui_timer.stop()
         self._zoom_throttle_timer.stop()
+        if self._clean_feed_win is not None:
+            self._clean_feed_win.close()
+            self._clean_feed_win = None
+        self._obs_server.stop()
         self._stop_synthetic_stream()
         self._stop_vcam()
         self._server.stop()

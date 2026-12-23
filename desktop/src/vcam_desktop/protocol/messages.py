@@ -11,17 +11,27 @@ from urllib.parse import parse_qs, urlparse
 @dataclass(slots=True)
 class DeviceCapabilities:
     resolutions: list[tuple[int, int]] = field(
-        default_factory=lambda: [(854, 480), (1280, 720), (1920, 1080)]
+        default_factory=lambda: [(848, 480), (1280, 720), (1920, 1080)]
     )
     fps: list[int] = field(default_factory=lambda: [24, 30])
-    bitrates_kbps: list[int] = field(default_factory=lambda: [2000, 4000, 6000, 10000, 16000, 20000])
+    fps_by_resolution: dict[str, list[int]] = field(default_factory=dict)
+    bitrates_kbps: list[int] = field(
+        default_factory=lambda: [2000, 4000, 6000, 10000, 16000, 20000, 30000, 40000]
+    )
     zoom_min: float = 1.0
     zoom_max: float = 4.0
     zoom_presets: list[float] = field(default_factory=lambda: [1.0, 2.0])
     has_flash: bool = True
 
+    def fps_for_resolution(self, width: int, height: int) -> list[int]:
+        key = f"{width}x{height}"
+        specific = self.fps_by_resolution.get(key)
+        if specific:
+            return list(specific)
+        return list(self.fps)
+
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "resolutions": [[w, h] for w, h in self.resolutions],
             "fps": list(self.fps),
             "bitrates_kbps": list(self.bitrates_kbps),
@@ -30,6 +40,9 @@ class DeviceCapabilities:
             "zoom_presets": [round(z, 2) for z in self.zoom_presets],
             "has_flash": self.has_flash,
         }
+        if self.fps_by_resolution:
+            out["fps_by_resolution"] = {k: list(v) for k, v in self.fps_by_resolution.items()}
+        return out
 
     @classmethod
     def from_dict(cls, obj: dict[str, Any]) -> DeviceCapabilities:
@@ -41,15 +54,24 @@ class DeviceCapabilities:
                 if w >= 160 and h >= 120:
                     resolutions.append((w, h))
         if not resolutions:
-            resolutions = [(854, 480), (1280, 720), (1920, 1080)]
+            resolutions = [(848, 480), (1280, 720), (1920, 1080)]
 
-        raw_fps = [int(x) for x in (obj.get("fps") or []) if int(x) > 0]
+        raw_fps = sorted({int(x) for x in (obj.get("fps") or []) if int(x) > 0})
         if not raw_fps:
             raw_fps = [24, 30]
 
-        raw_br = [int(x) for x in (obj.get("bitrates_kbps") or []) if int(x) > 0]
+        fps_by_res: dict[str, list[int]] = {}
+        raw_map = obj.get("fps_by_resolution")
+        if isinstance(raw_map, dict):
+            for key, vals in raw_map.items():
+                if isinstance(vals, list):
+                    cleaned = sorted({int(v) for v in vals if int(v) > 0})
+                    if cleaned:
+                        fps_by_res[str(key)] = cleaned
+
+        raw_br = sorted({int(x) for x in (obj.get("bitrates_kbps") or []) if int(x) > 0})
         if not raw_br:
-            raw_br = [2000, 4000, 6000, 10000, 16000, 20000]
+            raw_br = [2000, 4000, 6000, 10000, 16000, 20000, 30000, 40000]
 
         z_min = float(obj.get("zoom_min", 1.0))
         z_max = max(z_min, float(obj.get("zoom_max", 4.0)))
@@ -60,6 +82,7 @@ class DeviceCapabilities:
         return cls(
             resolutions=resolutions,
             fps=raw_fps,
+            fps_by_resolution=fps_by_res,
             bitrates_kbps=raw_br,
             zoom_min=z_min,
             zoom_max=z_max,

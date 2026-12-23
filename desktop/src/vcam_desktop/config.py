@@ -26,6 +26,8 @@ class AppConfig:
     eco_preview_fps: bool = False
     preferred_backend: str = "auto"  # "auto", "obs", "unitycapture"
     transport_mode: str = "auto"  # "auto", "udp", "tcp"
+    obs_stream_port: int = 19100
+    obs_stream_mode: str = "cropped_mjpg"  # "cropped_mjpg" | "cropped_ts" | "raw_ts"
     last_host: str = ""
     extra: dict[str, object] = field(default_factory=dict)
 
