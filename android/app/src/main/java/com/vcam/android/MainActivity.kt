@@ -88,6 +88,12 @@ class MainActivity : AppCompatActivity() {
 
     private val zoomChipViews = mutableListOf<TextView>()
 
+    private val autoCollapseDialRunnable = Runnable {
+        if (zoomDialOpen) {
+            setZoomDialOpen(false)
+        }
+    }
+
     private val gyroListener = object : SensorEventListener {
         override fun onSensorChanged(event: SensorEvent) {
             if (!gyroActive || minimapIsLive || binding.zoomMinimap.visibility != View.VISIBLE) return
@@ -207,6 +213,7 @@ class MainActivity : AppCompatActivity() {
             onConnected = { runOnUiThread { onStreamConnected() } },
             onDisconnected = { reason -> runOnUiThread { onStreamDisconnected(reason) } },
             onControlCommand = { cmd, json -> runOnUiThread { handlePcControlCommand(cmd, json) } },
+            onLinkMetrics = { rttMs, lossPct -> runOnUiThread { updateLinkMetricsUi(rttMs, lossPct) } },
         )
 
         orientationTracker = DeviceOrientationTracker(this) { _ ->
@@ -436,15 +443,25 @@ class MainActivity : AppCompatActivity() {
 
     private fun setZoomDialOpen(open: Boolean) {
         if (open && cameraEngine.zoomMax <= cameraEngine.zoomMin + 0.05f) return
+        mainHandler.removeCallbacks(autoCollapseDialRunnable)
         zoomDialOpen = open
         binding.zoomArcDial.visibility = if (open) View.VISIBLE else View.GONE
+        // Hide zoom capsule while arc dial is expanded; restore when closed
+        binding.zoomCapsule.visibility = if (open) View.GONE else View.VISIBLE
         if (open) {
             binding.zoomArcDial.setZoom(cameraEngine.currentZoom)
             if (drawerExpanded) setDrawerExpanded(false)
+            mainHandler.postDelayed(autoCollapseDialRunnable, 3000L)
         }
     }
 
     private fun applyZoomFromUser(ratio: Float, isFinal: Boolean) {
+        if (zoomDialOpen) {
+            mainHandler.removeCallbacks(autoCollapseDialRunnable)
+            if (isFinal) {
+                mainHandler.postDelayed(autoCollapseDialRunnable, 3000L)
+            }
+        }
         val prevZoom = cameraEngine.currentZoom
         if (prevZoom <= 1.6f && ratio > 1.6f) {
             captureWideReferenceSnapshot()
@@ -486,6 +503,31 @@ class MainActivity : AppCompatActivity() {
                 binding.zoomMinimap.setZoom(cameraEngine.currentZoom)
             }
         }
+        binding.zoomMinimap.onDoubleTapReset = {
+            refreshMinimapQuickReset()
+        }
+    }
+
+    /**
+     * Double-tap minimap: briefly samples a fresh 1x wide reference frame, zeroes gyro pan offset,
+     * and snaps right back to the user's active high zoom while preserving minimap screen position.
+     */
+    private fun refreshMinimapQuickReset() {
+        val savedZoom = cameraEngine.currentZoom
+        if (minimapIsLive) {
+            gyroPanDegX = 0f
+            gyroPanDegY = 0f
+            binding.zoomMinimap.setGyroPanOffset(0f, 0f)
+            binding.zoomMinimap.showRefreshedHint()
+            return
+        }
+        cameraEngine.setZoomRatio(1.0f)
+        mainHandler.postDelayed({
+            captureWideReferenceSnapshot()
+            cameraEngine.setZoomRatio(savedZoom)
+            binding.zoomMinimap.setZoom(cameraEngine.currentZoom)
+            binding.zoomMinimap.showRefreshedHint()
+        }, 380L)
     }
 
     private fun restoreMinimapPositionIfSaved() {
@@ -598,17 +640,8 @@ class MainActivity : AppCompatActivity() {
             applyZoomFromUser(ratio, isFinal)
         }
 
-        var capsuleDownX = 0f
-        binding.zoomCapsule.setOnTouchListener { _, ev ->
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> capsuleDownX = ev.x
-                MotionEvent.ACTION_MOVE -> {
-                    if (!zoomDialOpen && abs(ev.x - capsuleDownX) > 18f) {
-                        setZoomDialOpen(true)
-                    }
-                }
-            }
-            false
+        binding.zoomCapsule.onOpenDialRequested = {
+            if (!zoomDialOpen) setZoomDialOpen(true)
         }
 
         binding.btnScanQr.setOnClickListener {
@@ -770,9 +803,12 @@ class MainActivity : AppCompatActivity() {
         currentUiIconAngle = targetUiAngle
 
         binding.drawerRotator.setRotationAngle(targetUiAngle.toInt())
+        updateSpecPillText()
 
         val rotatableViews = buildList<View> {
             add(binding.btnTorch)
+            add(binding.llLinkMetrics)
+            add(binding.btnDrawerToggle)
             add(binding.btnRotMode)
             add(binding.btnBlackout)
             add(binding.btnScanQr)
@@ -965,9 +1001,11 @@ class MainActivity : AppCompatActivity() {
             setStatusUi(getString(R.string.status_streaming), R.drawable.ic_ms_wifi, R.color.vcam_success)
             setStreamButtonState(StreamBtnState.STREAMING)
             setDrawerExpanded(false)
+            binding.llLinkMetrics.visibility = View.VISIBLE
+            updateLinkMetricsUi(streamClient.latestRttMs, streamClient.latestLossPct)
             pushStatusToPc(0.0)
             mainHandler.removeCallbacks(telemetryRunnable)
-            mainHandler.postDelayed(telemetryRunnable, 2000L)
+            mainHandler.postDelayed(telemetryRunnable, 1000L)
         } catch (e: Exception) {
             stopStreaming("启动硬件编码器失败: ${e.message}")
         }
@@ -992,6 +1030,36 @@ class MainActivity : AppCompatActivity() {
         binding.etPort.isEnabled = true
         setStatusUi(reason ?: getString(R.string.status_idle), R.drawable.ic_ms_wifi_off, R.color.vcam_text_muted)
         binding.tvTelemetry.text = ""
+        binding.llLinkMetrics.visibility = View.INVISIBLE
+    }
+
+    private fun updateLinkMetricsUi(rttMs: Int, lossPct: Double) {
+        if (!isStreaming) return
+        if (rttMs >= 0) {
+            binding.tvLatency.text = "${rttMs}ms"
+            val rttColorRes = when {
+                rttMs < 40 -> R.color.vcam_success
+                rttMs <= 120 -> R.color.vcam_warn
+                else -> R.color.vcam_danger
+            }
+            binding.tvLatency.setTextColor(ContextCompat.getColor(this, rttColorRes))
+        } else {
+            binding.tvLatency.text = "--ms"
+            binding.tvLatency.setTextColor(ContextCompat.getColor(this, R.color.vcam_text_muted))
+        }
+
+        if (lossPct >= 0.0) {
+            binding.tvLoss.text = String.format("%.1f%%", lossPct)
+            val lossColorRes = when {
+                lossPct < 1.0 -> R.color.vcam_success
+                lossPct <= 5.0 -> R.color.vcam_warn
+                else -> R.color.vcam_danger
+            }
+            binding.tvLoss.setTextColor(ContextCompat.getColor(this, lossColorRes))
+        } else {
+            binding.tvLoss.text = "--%"
+            binding.tvLoss.setTextColor(ContextCompat.getColor(this, R.color.vcam_text_muted))
+        }
     }
 
     // ------------------------------------------------------------------ PC Remote Control Commands
@@ -1081,7 +1149,30 @@ class MainActivity : AppCompatActivity() {
             selectedWidth >= 1200 -> "720p"
             else -> "480p"
         }
-        binding.tvSpecPill.text = "$label · ${selectedFps}fps"
+        val dp = resources.displayMetrics.density
+        val isLandscapeUi = (currentUiIconAngle.toInt() == 90 || currentUiIconAngle.toInt() == 270)
+        val arrowLp = binding.ivDrawerArrow.layoutParams as LinearLayout.LayoutParams
+        if (isLandscapeUi) {
+            // Compact vertical badge (~46dp x 46dp) so rotating 90/270 deg stays completely inside topBar
+            binding.btnDrawerToggle.orientation = LinearLayout.VERTICAL
+            binding.btnDrawerToggle.setPadding((8 * dp).toInt(), (3 * dp).toInt(), (8 * dp).toInt(), (2 * dp).toInt())
+            binding.tvSpecPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            binding.tvSpecPill.text = "$label\n${selectedFps}f"
+            arrowLp.marginStart = 0
+            arrowLp.topMargin = 0
+            arrowLp.width = (14 * dp).toInt()
+            arrowLp.height = (14 * dp).toInt()
+        } else {
+            binding.btnDrawerToggle.orientation = LinearLayout.HORIZONTAL
+            binding.btnDrawerToggle.setPadding((12 * dp).toInt(), (4 * dp).toInt(), (10 * dp).toInt(), (4 * dp).toInt())
+            binding.tvSpecPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            binding.tvSpecPill.text = "$label · ${selectedFps}fps"
+            arrowLp.marginStart = (3 * dp).toInt()
+            arrowLp.topMargin = 0
+            arrowLp.width = (18 * dp).toInt()
+            arrowLp.height = (18 * dp).toInt()
+        }
+        binding.ivDrawerArrow.layoutParams = arrowLp
     }
 
     private fun updateTorchUi() {

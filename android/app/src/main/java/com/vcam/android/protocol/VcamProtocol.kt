@@ -216,6 +216,16 @@ object VcamProtocol {
         return sb.toString().toByteArray(StandardCharsets.UTF_8)
     }
 
+    fun packHeartbeat(timestampMs: Long): ByteArray {
+        val payload = ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN).putLong(timestampMs).array()
+        return packFrame(MSG_HEARTBEAT, payload)
+    }
+
+    fun parseHeartbeatTimestamp(payload: ByteArray): Long? {
+        if (payload.size < 8) return null
+        return ByteBuffer.wrap(payload, 0, 8).order(ByteOrder.BIG_ENDIAN).long
+    }
+
     fun buildStatusPayload(
         fps: Double,
         targetFps: Int,
@@ -227,13 +237,16 @@ object VcamProtocol {
         rotation: Int = 0,
         width: Int = 0,
         height: Int = 0,
+        rttMs: Int = -1,
+        lossPct: Double = -1.0,
     ): ByteArray {
         val fpsRounded = ((fps * 10.0).toInt()) / 10.0
         val zoomRounded = ((zoom * 100f).toInt()) / 100.0
+        val lossRounded = if (lossPct < 0.0) -1.0 else ((lossPct * 10.0).toInt()) / 10.0
         val mode = if (rotationMode == "manual") "manual" else "auto"
         val rot = ((rotation % 360) + 360) % 360
         val json =
-            """{"fps":$fpsRounded,"target_fps":$targetFps,"bitrate_kbps":$bitrateKbps,"facing":"$facing","torch":$torch,"zoom":$zoomRounded,"rotation_mode":"$mode","rotation":$rot,"width":$width,"height":$height}"""
+            """{"fps":$fpsRounded,"target_fps":$targetFps,"bitrate_kbps":$bitrateKbps,"facing":"$facing","torch":$torch,"zoom":$zoomRounded,"rotation_mode":"$mode","rotation":$rot,"width":$width,"height":$height,"rtt_ms":$rttMs,"loss_pct":$lossRounded}"""
         return json.toByteArray(StandardCharsets.UTF_8)
     }
 

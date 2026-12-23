@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vcam-desktop"
-version = "0.4.0"
+version = "0.5.0"
 description = "Wireless Android camera to PC virtual webcam with adjustable ROI crop box"
 requires-python = ">=3.11"
 license = { text = "MIT" }
