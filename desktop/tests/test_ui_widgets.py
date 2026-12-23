@@ -55,8 +55,17 @@ def test_crop_canvas_aspect_and_frame_rendering(qapp: QApplication) -> None:
 
 
 def test_qr_dialog_and_main_window_lifecycle(qapp: QApplication) -> None:
-    dlg = QrConnectDialog("192.168.1.100", 9000)
+    from vcam_desktop.net import NetworkInterface
+
+    ifaces = [
+        NetworkInterface("WLAN", "192.168.1.10", False),
+        NetworkInterface("VMnet8", "198.51.100.1", True),
+    ]
+    dlg = QrConnectDialog("192.168.1.10", 9000, interfaces=ifaces)
     assert dlg.windowTitle() == "扫码连接手机"
+    assert dlg.selected_host == "192.168.1.10"
+    dlg._nic_combo.setCurrentIndex(1)
+    assert dlg.selected_host == "198.51.100.1"
     dlg.close()
 
     win = MainWindow(config=AppConfig(port=0))
