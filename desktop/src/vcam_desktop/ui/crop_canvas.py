@@ -11,6 +11,7 @@ from vcam_desktop.media.pipeline import MIN_CROP_FRACTION, CropRect
 from vcam_desktop.ui.icons import load_pixmap
 
 ASPECT_RATIOS: dict[str, float | None] = {
+    "match_input": None,   # dynamically resolved from source frame size (100% full input)
     "match_output": None,  # dynamically resolved from _out_target_size
     "free": None,
     "16:9": 16.0 / 9.0,
@@ -53,6 +54,11 @@ class CropCanvas(QWidget):
         return self._crop
 
     def _active_aspect_ratio(self) -> float | None:
+        if self._aspect_mode == "match_input":
+            src = self._active_source_size()
+            if src is None:
+                return None
+            return float(src[0]) / float(max(1, src[1]))
         if self._aspect_mode == "match_output":
             ow, oh = self._out_target_size
             return float(ow) / float(max(1, oh))
@@ -104,6 +110,13 @@ class CropCanvas(QWidget):
         if mode not in ASPECT_RATIOS:
             mode = "free"
         self._aspect_mode = mode
+        if mode == "match_input":
+            self._pending_maximize_crop = False
+            if adjust_now:
+                self._crop = CropRect(0.0, 0.0, 1.0, 1.0)
+                self.crop_changed.emit(self._crop)
+            self.update()
+            return
         ratio = self._active_aspect_ratio()
         if adjust_now and ratio is not None:
             src = self._active_source_size()
@@ -171,7 +184,11 @@ class CropCanvas(QWidget):
                 cur_aspect = float(w) / float(max(1, h))
                 aspect_changed = abs(prev_aspect - cur_aspect) > 1e-3
 
-            if ratio is not None and (
+            if self._aspect_mode == "match_input" and aspect_changed:
+                self._pending_maximize_crop = False
+                self._crop = CropRect(0.0, 0.0, 1.0, 1.0)
+                self.crop_changed.emit(self._crop)
+            elif ratio is not None and (
                 self._pending_maximize_crop
                 or (self._aspect_mode == "match_output" and aspect_changed)
             ):
