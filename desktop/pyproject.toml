@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vcam-desktop"
+version = "0.1.0"
+description = "Wireless Android camera to PC virtual webcam with adjustable ROI crop box"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "numpy>=1.26.0,<3.0.0",
+    "Pillow>=10.0.0,<12.0.0",
+    "PySide6>=6.6.0",
+    "av>=12.0.0",
+    "pyvirtualcam>=0.11.0",
+    "qrcode>=7.4.2",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.6.0",
+]
+
+[project.scripts]
+vcam-desktop = "vcam_desktop.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+vcam_desktop = ["assets/icons/*.svg"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
