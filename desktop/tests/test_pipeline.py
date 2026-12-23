@@ -101,3 +101,33 @@ def test_aspect_fit_and_latest_frame_buffer() -> None:
     buf.put(arr, stream_rotation=90)
     seq1, f1, rot1 = buf.get()
     assert seq1 == 1 and f1 is arr and rot1 == 90
+
+
+def test_max_fitted_to_aspect_full_and_cross_orientation() -> None:
+    # Same aspect ratios must select 100% full frame exactly
+    assert CropRect.max_fitted_to_aspect(16 / 9, 1920, 1080) == CropRect(0.0, 0.0, 1.0, 1.0)
+    assert CropRect.max_fitted_to_aspect(9 / 16, 720, 1280) == CropRect(0.0, 0.0, 1.0, 1.0)
+    assert CropRect.max_fitted_to_aspect(1.0, 1080, 1080) == CropRect(0.0, 0.0, 1.0, 1.0)
+
+    # Cross-aspect: 16:9 source fitted to 9:16 output -> full height (h == 1.0), centered
+    v_crop = CropRect.max_fitted_to_aspect(9 / 16, 1920, 1080)
+    assert abs(v_crop.h - 1.0) < 1e-6
+    assert abs(v_crop.y) < 1e-6
+    assert abs((v_crop.x + v_crop.w * 0.5) - 0.5) < 1e-6
+    x0, y0, x1, y1 = v_crop.to_pixel_box(1920, 1080)
+    assert y1 - y0 == 1080
+    assert abs((x1 - x0) / (y1 - y0) - (9 / 16)) < 0.01
+
+    # Cross-aspect: 9:16 source fitted to 16:9 output -> full width (w == 1.0), centered
+    h_crop = CropRect.max_fitted_to_aspect(16 / 9, 720, 1280)
+    assert abs(h_crop.w - 1.0) < 1e-6
+    assert abs(h_crop.x) < 1e-6
+    assert abs((h_crop.y + h_crop.h * 0.5) - 0.5) < 1e-6
+    x0, y0, x1, y1 = h_crop.to_pixel_box(720, 1280)
+    assert x1 - x0 == 720
+    assert abs((x1 - x0) / (y1 - y0) - (16 / 9)) < 0.01
+
+    # Cross-aspect: 16:9 source fitted to 4:3 output -> full height (h == 1.0), centered
+    c43 = CropRect.max_fitted_to_aspect(4 / 3, 1920, 1080)
+    assert abs(c43.h - 1.0) < 1e-6
+    assert abs((c43.x + c43.w * 0.5) - 0.5) < 1e-6
