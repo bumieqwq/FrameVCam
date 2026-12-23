@@ -44,8 +44,32 @@ data class CameraCapabilityProfile(
         return hsRanges.any { (lo, hi) -> lo <= fps && hi >= fps }
     }
 
-    fun chooseHighSpeedFpsRange(width: Int, height: Int, targetFps: Int): Range<Int> {
+    fun maxRegularFps(): Int {
+        val regular = fpsRanges.map { it.upper }.filter { it <= 60 }.maxOrNull() ?: 30
+        return regular.coerceIn(24, 60)
+    }
+
+    /** Returns a copy with CONSTRAINED_HIGH_SPEED (>60 FPS) stripped after runtime HAL rejection. */
+    fun withoutHighSpeed(): CameraCapabilityProfile {
+        val safeFps = fpsOptions.filter { it <= 60 }.ifEmpty { listOf(maxRegularFps()) }
+        val safeMap = fpsByResolution.mapValues { (_, list) ->
+            list.filter { it <= 60 }.ifEmpty { listOf(maxRegularFps()) }
+        }
+        return copy(
+            fpsOptions = safeFps,
+            fpsByResolution = safeMap,
+            highSpeedFpsRangesByResolution = emptyMap(),
+        )
+    }
+
+    fun chooseHighSpeedFpsRange(width: Int, height: Int, targetFps: Int, hasRecorderSurface: Boolean = true): Range<Int> {
         val hs = highSpeedFpsRangesByResolution["${width}x${height}"].orEmpty()
+        if (!hasRecorderSurface) {
+            // Preview-only high-speed requests MUST use a variable range (lo < hi, e.g. [30, 120]) per Camera2 spec
+            val variable = hs.filter { it.second == targetFps && it.first < targetFps }
+                .minByOrNull { it.first }
+            if (variable != null) return Range(variable.first, variable.second)
+        }
         val exact = hs.firstOrNull { it.first == targetFps && it.second == targetFps }
         if (exact != null) return Range(exact.first, exact.second)
         val upperMatch = hs.filter { it.second == targetFps && it.first <= targetFps }
