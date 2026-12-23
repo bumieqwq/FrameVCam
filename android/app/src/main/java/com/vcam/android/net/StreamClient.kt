@@ -9,25 +9,32 @@ import java.net.Socket
 import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Wireless TCP client for VCAM v1 streaming with resilient control reader (timeout-safe)
- * and low-latency frame-drop outbound queue.
+ * Dual-queue wireless TCP client:
+ * - High-priority `controlQueue` (HELLO / VIDEO_CONFIG / STATUS / HEARTBEAT) is NEVER dropped under video load.
+ * - Bounded `videoQueue` drops stale P-frames under Wi-Fi congestion to keep latency low.
+ * - Streaming `StreamFrameReader` safely preserves partial frames across SocketTimeoutException.
  */
 class StreamClient(
     private val onConnected: () -> Unit,
     private val onDisconnected: (String) -> Unit,
     private val onControlCommand: (String, JSONObject) -> Unit,
 ) {
-    private data class OutboundPacket(
+    private data class VideoPacket(
         val bytes: ByteArray,
-        val droppable: Boolean,
+        val isKeyframe: Boolean,
     )
 
     private val running = AtomicBoolean(false)
-    private val queue = ArrayBlockingQueue<OutboundPacket>(24)
+    private val controlQueue = ConcurrentLinkedQueue<ByteArray>()
+    private val videoQueue = ArrayBlockingQueue<VideoPacket>(20)
+    private val dataAvailable = Semaphore(0)
+
     private var socket: Socket? = null
     private var writerThread: Thread? = null
     private var readerThread: Thread? = null
@@ -38,7 +45,9 @@ class StreamClient(
     fun connect(host: String, port: Int, helloPayload: ByteArray) {
         disconnect()
         running.set(true)
-        queue.clear()
+        controlQueue.clear()
+        videoQueue.clear()
+        dataAvailable.drainPermits()
 
         writerThread = Thread({
             var reason = "连接已断开"
@@ -46,7 +55,7 @@ class StreamClient(
                 val sock = Socket()
                 sock.connect(InetSocketAddress(host, port), 4000)
                 sock.tcpNoDelay = true
-                sock.soTimeout = 2000 // Short read timeout; reader retries on SocketTimeoutException
+                sock.soTimeout = 1500
                 socket = sock
 
                 val out = BufferedOutputStream(sock.getOutputStream(), 65536)
@@ -58,16 +67,32 @@ class StreamClient(
 
                 var lastHeartbeat = System.currentTimeMillis()
                 while (running.get() && !sock.isClosed) {
-                    val pkt = queue.poll(400, TimeUnit.MILLISECONDS)
-                    if (pkt != null) {
-                        out.write(pkt.bytes)
-                        out.flush()
+                    dataAvailable.tryAcquire(350, TimeUnit.MILLISECONDS)
+
+                    // 1. Always drain ALL high-priority control/status/config packets first (zero loss!)
+                    var wroteAny = false
+                    while (true) {
+                        val ctrl = controlQueue.poll() ?: break
+                        out.write(ctrl)
+                        wroteAny = true
                     }
+
+                    // 2. Write next queued video frame
+                    val vid = videoQueue.poll()
+                    if (vid != null) {
+                        out.write(vid.bytes)
+                        wroteAny = true
+                    }
+
                     val now = System.currentTimeMillis()
                     if (now - lastHeartbeat >= 3000L) {
                         out.write(VcamProtocol.packFrame(VcamProtocol.MSG_HEARTBEAT))
-                        out.flush()
+                        wroteAny = true
                         lastHeartbeat = now
+                    }
+
+                    if (wroteAny) {
+                        out.flush()
                     }
                 }
             } catch (e: Exception) {
@@ -88,16 +113,30 @@ class StreamClient(
     }
 
     fun sendHello(helloPayload: ByteArray) {
-        enqueue(VcamProtocol.packFrame(VcamProtocol.MSG_HELLO, helloPayload), droppable = false)
+        enqueueControl(VcamProtocol.packFrame(VcamProtocol.MSG_HELLO, helloPayload))
     }
 
     fun sendVideoConfig(spsPps: ByteArray) {
-        enqueue(VcamProtocol.packFrame(VcamProtocol.MSG_VIDEO_CONFIG, spsPps), droppable = false)
+        enqueueControl(VcamProtocol.packFrame(VcamProtocol.MSG_VIDEO_CONFIG, spsPps))
     }
 
     fun sendVideoFrame(naluBytes: ByteArray, rotationDeg: Int, isKeyframe: Boolean) {
+        if (!running.get()) return
         val flags = VcamProtocol.encodeRotationFlags(rotationDeg, keyframe = isKeyframe)
-        enqueue(VcamProtocol.packFrame(VcamProtocol.MSG_VIDEO_FRAME, naluBytes, flags), droppable = !isKeyframe)
+        val pkt = VideoPacket(VcamProtocol.packFrame(VcamProtocol.MSG_VIDEO_FRAME, naluBytes, flags), isKeyframe)
+        if (!videoQueue.offer(pkt)) {
+            if (!isKeyframe) return
+            // Evict oldest non-keyframe to preserve IDR keyframe
+            val it = videoQueue.iterator()
+            while (it.hasNext()) {
+                if (!it.next().isKeyframe) {
+                    it.remove()
+                    break
+                }
+            }
+            videoQueue.offer(pkt)
+        }
+        dataAvailable.release()
     }
 
     fun sendStatus(
@@ -124,23 +163,13 @@ class StreamClient(
             width = width,
             height = height,
         )
-        enqueue(VcamProtocol.packFrame(VcamProtocol.MSG_STATUS, payload), droppable = false)
+        enqueueControl(VcamProtocol.packFrame(VcamProtocol.MSG_STATUS, payload))
     }
 
-    private fun enqueue(frameBytes: ByteArray, droppable: Boolean) {
+    private fun enqueueControl(bytes: ByteArray) {
         if (!running.get()) return
-        val pkt = OutboundPacket(frameBytes, droppable)
-        if (queue.offer(pkt)) return
-
-        if (droppable) return
-        val iterator = queue.iterator()
-        while (iterator.hasNext()) {
-            if (iterator.next().droppable) {
-                iterator.remove()
-                break
-            }
-        }
-        queue.offer(pkt)
+        controlQueue.offer(bytes)
+        dataAvailable.release()
     }
 
     private fun startReader(sock: Socket) {
@@ -150,26 +179,33 @@ class StreamClient(
             } catch (_: Exception) {
                 return@Thread
             }
+            val parser = VcamProtocol.StreamFrameReader()
+            val chunk = ByteArray(4096)
+
             while (running.get() && !sock.isClosed) {
-                val frame = try {
-                    VcamProtocol.readFrame(input)
+                val n = try {
+                    input.read(chunk)
                 } catch (_: SocketTimeoutException) {
-                    // Normal quiet period when PC isn't sending commands; keep listening!
                     continue
                 } catch (e: Exception) {
                     Log.d(TAG, "TCP reader closed: ${e.message}")
                     break
-                } ?: break
+                }
+                if (n == -1) break
+                if (n <= 0) continue
 
-                if (frame.msgType == VcamProtocol.MSG_CONTROL && frame.payload.isNotEmpty()) {
-                    try {
-                        val json = JSONObject(String(frame.payload, StandardCharsets.UTF_8))
-                        val cmd = json.optString("cmd", "")
-                        if (cmd.isNotEmpty()) {
-                            onControlCommand(cmd, json)
+                for (frame in parser.feed(chunk, n)) {
+                    if (frame.msgType == VcamProtocol.MSG_CONTROL && frame.payload.isNotEmpty()) {
+                        try {
+                            val json = JSONObject(String(frame.payload, StandardCharsets.UTF_8))
+                            val cmd = json.optString("cmd", "")
+                            if (cmd.isNotEmpty()) {
+                                Log.i(TAG, "Received PC control: $cmd")
+                                onControlCommand(cmd, json)
+                            }
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Malformed control JSON: ${e.message}")
                         }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Malformed control JSON: ${e.message}")
                     }
                 }
             }
@@ -181,8 +217,10 @@ class StreamClient(
 
     fun disconnect() {
         running.set(false)
+        dataAvailable.release()
         closeSocket()
-        queue.clear()
+        controlQueue.clear()
+        videoQueue.clear()
         writerThread?.join(800)
         writerThread = null
         readerThread = null

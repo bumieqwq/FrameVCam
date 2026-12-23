@@ -154,6 +154,7 @@ class MainWindow(QMainWindow):
         self._pending_zoom_send: float | None = None
         self._dragging_zoom_slider = False
         self._syncing_remote_ui = False
+        self._remote_edit_guard_until: dict[str, float] = {}
 
         self._rx_frame_count = 0
         self._rx_fps = 0.0
@@ -716,6 +717,7 @@ class MainWindow(QMainWindow):
             self._status_left.setText(f"客户端已断开: {peer}，等待重连")
 
     def _on_hello(self, msg: HelloMessage) -> None:
+        self._remote_edit_guard_until.pop("stream_config", None)
         new_size = (msg.width, msg.height)
         if self._last_source_size != (0, 0) and self._last_source_size != new_size:
             self._decoder.reset()
@@ -829,23 +831,33 @@ class MainWindow(QMainWindow):
             self._remote_rot_step_btn.setText(f"手动 {self._remote_rot_deg}°")
             self._remote_rot_step_btn.setEnabled(bool(self._connected_device))
 
+    def _mark_remote_edit(self, key: str, duration: float = 0.85) -> None:
+        self._remote_edit_guard_until[key] = time.monotonic() + duration
+
+    def _is_remote_guarded(self, key: str) -> bool:
+        return time.monotonic() < self._remote_edit_guard_until.get(key, 0.0)
+
     def _on_status(self, st: StatusMessage) -> None:
         """Full bidirectional sync whenever the phone modifies any parameter locally."""
         self._syncing_remote_ui = True
         try:
-            self._torch_btn.setChecked(st.torch)
-            self._torch_btn.setIcon(
-                load_icon("flash-on" if st.torch else "flash-off", "#FFFFFF" if st.torch else "#E2E8F0", 17)
-            )
-            self._update_remote_rot_ui(st.rotation_mode, st.rotation)
-            self._sync_zoom_ui(st.zoom)
-            if st.width > 0 and st.height > 0:
-                self._source_res_text = f"{st.width}x{st.height}"
-                self._select_combo_value(self._remote_res_combo, (st.width, st.height))
-            if st.target_fps > 0:
-                self._select_combo_value(self._remote_fps_combo, st.target_fps)
-            if st.bitrate_kbps > 0:
-                self._select_combo_value(self._remote_br_combo, st.bitrate_kbps)
+            if not self._is_remote_guarded("torch"):
+                self._torch_btn.setChecked(st.torch)
+                self._torch_btn.setIcon(
+                    load_icon("flash-on" if st.torch else "flash-off", "#FFFFFF" if st.torch else "#E2E8F0", 17)
+                )
+            if not self._is_remote_guarded("rotation"):
+                self._update_remote_rot_ui(st.rotation_mode, st.rotation)
+            if not self._is_remote_guarded("zoom"):
+                self._sync_zoom_ui(st.zoom)
+            if not self._is_remote_guarded("stream_config"):
+                if st.width > 0 and st.height > 0:
+                    self._source_res_text = f"{st.width}x{st.height}"
+                    self._select_combo_value(self._remote_res_combo, (st.width, st.height))
+                if st.target_fps > 0:
+                    self._select_combo_value(self._remote_fps_combo, st.target_fps)
+                if st.bitrate_kbps > 0:
+                    self._select_combo_value(self._remote_br_combo, st.bitrate_kbps)
         finally:
             self._syncing_remote_ui = False
 
@@ -862,6 +874,7 @@ class MainWindow(QMainWindow):
         if not res or not fps or not br:
             return
         w, h = res
+        self._mark_remote_edit("stream_config", 1.2)
         cmd = ControlCommand.set_stream_config(width=w, height=h, fps=int(fps), bitrate_kbps=int(br))
         if self._server.send_control(cmd):
             self._status_left.setText(f"已下发手机规格切换: {w}x{h} @ {fps}fps ({int(br)//1000}M)")
@@ -870,6 +883,7 @@ class MainWindow(QMainWindow):
         if self._syncing_remote_ui or not self._connected_device:
             return
         new_mode = "auto" if self._remote_rot_mode_btn.isChecked() else "manual"
+        self._mark_remote_edit("rotation", 0.9)
         self._update_remote_rot_ui(new_mode, self._remote_rot_deg)
         self._server.send_control(ControlCommand.set_rotation_mode(new_mode, self._remote_rot_deg))
 
@@ -877,6 +891,7 @@ class MainWindow(QMainWindow):
         if self._syncing_remote_ui or not self._connected_device:
             return
         next_deg = (self._remote_rot_deg + 90) % 360
+        self._mark_remote_edit("rotation", 0.9)
         self._update_remote_rot_ui("manual", next_deg)
         self._server.send_control(ControlCommand.set_rotation_mode("manual", next_deg))
 
@@ -901,11 +916,13 @@ class MainWindow(QMainWindow):
         if self._pending_zoom_send is not None and self._connected_device:
             val = self._pending_zoom_send
             self._pending_zoom_send = None
+            self._mark_remote_edit("zoom", 0.85)
             self._server.send_control(ControlCommand.set_zoom(val))
 
     def _apply_quick_zoom(self, ratio: float) -> None:
         if not self._connected_device:
             return
+        self._mark_remote_edit("zoom", 0.85)
         self._syncing_remote_ui = True
         try:
             self._sync_zoom_ui(ratio)
@@ -917,6 +934,7 @@ class MainWindow(QMainWindow):
     def _on_torch_toggled(self, checked: bool) -> None:
         if self._syncing_remote_ui:
             return
+        self._mark_remote_edit("torch", 0.85)
         self._torch_enabled = checked
         self._torch_btn.setIcon(
             load_icon("flash-on" if checked else "flash-off", "#FFFFFF" if checked else "#E2E8F0", 17)
