@@ -11,7 +11,7 @@
         android:background="@color/vcam_black"
         android:orientation="vertical">
 
-        <!-- 1. Top Darkroom Camera Bar (pure black, never overlaps viewfinder) -->
+        <!-- 1. Top Darkroom Camera Bar -->
         <LinearLayout
             android:id="@+id/topBar"
             android:layout_width="match_parent"
@@ -39,7 +39,6 @@
                 android:layout_height="1dp"
                 android:layout_weight="1" />
 
-            <!-- Center drawer toggle pill showing active spec (like system camera chevron) -->
             <LinearLayout
                 android:id="@+id/btnDrawerToggle"
                 android:layout_width="wrap_content"
@@ -118,7 +117,7 @@
                 android:layout_height="match_parent"
                 android:layout_gravity="center" />
 
-            <!-- Compact status & FPS pill floating at top-start of viewfinder -->
+            <!-- Compact status & FPS pill -->
             <LinearLayout
                 android:id="@+id/statusPill"
                 android:layout_width="wrap_content"
@@ -162,182 +161,200 @@
                     android:textSize="11sp" />
             </LinearLayout>
 
-            <!-- Floating Zoom Capsule (matches system camera 0.6 | 1x | 2 | 3) -->
+            <!-- Draggable High-Zoom Minimap (auto-appears at >= 4.0x, freely draggable) -->
+            <com.vcam.android.ui.ZoomMinimapView
+                android:id="@+id/zoomMinimap"
+                android:layout_width="96dp"
+                android:layout_height="170dp"
+                android:layout_gravity="top|end"
+                android:layout_marginTop="14dp"
+                android:layout_marginEnd="12dp"
+                android:elevation="6dp"
+                android:visibility="gone" />
+
+            <!-- Continuous Logarithmic Arc Zoom Dial (expands above capsule) -->
+            <com.vcam.android.ui.ZoomArcDialView
+                android:id="@+id/zoomArcDial"
+                android:layout_width="match_parent"
+                android:layout_height="168dp"
+                android:layout_gravity="bottom|center_horizontal"
+                android:layout_marginBottom="62dp"
+                android:visibility="gone" />
+
+            <!-- Floating Zoom Capsule (tap active chip or swipe horizontally to open arc dial) -->
             <LinearLayout
                 android:id="@+id/zoomCapsule"
                 android:layout_width="wrap_content"
-                android:layout_height="42dp"
+                android:layout_height="44dp"
                 android:layout_gravity="bottom|center_horizontal"
-                android:layout_marginBottom="16dp"
+                android:layout_marginBottom="14dp"
                 android:background="@drawable/bg_zoom_capsule"
                 android:gravity="center_vertical"
                 android:orientation="horizontal"
                 android:paddingStart="6dp"
                 android:paddingEnd="6dp" />
 
-            <!-- Collapsible High-Contrast Settings & Connection Drawer -->
-            <ScrollView
-                android:id="@+id/settingsDrawer"
+            <!-- Rotatable Settings & Connection Drawer (true landscape layout when rotated 90/270) -->
+            <com.vcam.android.ui.RotatableFrameLayout
+                android:id="@+id/drawerRotator"
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:layout_gravity="top"
-                android:layout_marginStart="10dp"
-                android:layout_marginTop="4dp"
-                android:layout_marginEnd="10dp"
-                android:background="@drawable/bg_panel_dark"
-                android:fillViewport="true"
+                android:layout_height="match_parent"
+                android:elevation="10dp"
                 android:visibility="visible">
 
-                <LinearLayout
+                <ScrollView
+                    android:id="@+id/settingsDrawer"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:orientation="vertical"
-                    android:padding="12dp">
-
-                    <!-- Target IP & Port -->
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:text="@string/label_connection"
-                        android:textColor="@color/vcam_text_muted"
-                        android:textSize="11sp"
-                        android:textStyle="bold" />
+                    android:background="@drawable/bg_panel_dark"
+                    android:fillViewport="true">
 
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
-                        android:layout_marginTop="6dp"
-                        android:gravity="center_vertical"
-                        android:orientation="horizontal">
+                        android:orientation="vertical"
+                        android:padding="12dp">
 
-                        <EditText
-                            android:id="@+id/etHost"
-                            android:layout_width="0dp"
-                            android:layout_height="40dp"
-                            android:layout_weight="1"
-                            android:background="@drawable/bg_input_dark"
-                            android:hint="@string/hint_ip"
-                            android:inputType="textUri"
-                            android:paddingStart="10dp"
-                            android:paddingEnd="10dp"
-                            android:singleLine="true"
-                            android:textColor="@color/vcam_text"
-                            android:textColorHint="@color/vcam_text_muted"
-                            android:textSize="13sp" />
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:text="@string/label_connection"
+                            android:textColor="@color/vcam_text_muted"
+                            android:textSize="11sp"
+                            android:textStyle="bold" />
 
-                        <EditText
-                            android:id="@+id/etPort"
-                            android:layout_width="76dp"
-                            android:layout_height="40dp"
-                            android:layout_marginStart="8dp"
-                            android:background="@drawable/bg_input_dark"
-                            android:gravity="center"
-                            android:hint="@string/hint_port"
-                            android:inputType="number"
-                            android:maxLength="5"
-                            android:singleLine="true"
-                            android:text="9000"
-                            android:textColor="@color/vcam_text"
-                            android:textColorHint="@color/vcam_text_muted"
-                            android:textSize="13sp" />
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="6dp"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal">
+
+                            <EditText
+                                android:id="@+id/etHost"
+                                android:layout_width="0dp"
+                                android:layout_height="40dp"
+                                android:layout_weight="1"
+                                android:background="@drawable/bg_input_dark"
+                                android:hint="@string/hint_ip"
+                                android:inputType="textUri"
+                                android:paddingStart="10dp"
+                                android:paddingEnd="10dp"
+                                android:singleLine="true"
+                                android:textColor="@color/vcam_text"
+                                android:textColorHint="@color/vcam_text_muted"
+                                android:textSize="13sp" />
+
+                            <EditText
+                                android:id="@+id/etPort"
+                                android:layout_width="76dp"
+                                android:layout_height="40dp"
+                                android:layout_marginStart="8dp"
+                                android:background="@drawable/bg_input_dark"
+                                android:gravity="center"
+                                android:hint="@string/hint_port"
+                                android:inputType="number"
+                                android:maxLength="5"
+                                android:singleLine="true"
+                                android:text="9000"
+                                android:textColor="@color/vcam_text"
+                                android:textColorHint="@color/vcam_text_muted"
+                                android:textSize="13sp" />
+                        </LinearLayout>
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:text="@string/label_resolution"
+                            android:textColor="@color/vcam_text_muted"
+                            android:textSize="11sp"
+                            android:textStyle="bold" />
+
+                        <HorizontalScrollView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="5dp"
+                            android:scrollbars="none">
+
+                            <LinearLayout
+                                android:id="@+id/llResPills"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:orientation="horizontal" />
+                        </HorizontalScrollView>
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:text="@string/label_fps"
+                            android:textColor="@color/vcam_text_muted"
+                            android:textSize="11sp"
+                            android:textStyle="bold" />
+
+                        <HorizontalScrollView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="5dp"
+                            android:scrollbars="none">
+
+                            <LinearLayout
+                                android:id="@+id/llFpsPills"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:orientation="horizontal" />
+                        </HorizontalScrollView>
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:text="@string/label_bitrate"
+                            android:textColor="@color/vcam_text_muted"
+                            android:textSize="11sp"
+                            android:textStyle="bold" />
+
+                        <HorizontalScrollView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="5dp"
+                            android:scrollbars="none">
+
+                            <LinearLayout
+                                android:id="@+id/llBitratePills"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:orientation="horizontal" />
+                        </HorizontalScrollView>
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:text="@string/label_rotation"
+                            android:textColor="@color/vcam_text_muted"
+                            android:textSize="11sp"
+                            android:textStyle="bold" />
+
+                        <HorizontalScrollView
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="5dp"
+                            android:scrollbars="none">
+
+                            <LinearLayout
+                                android:id="@+id/llRotationPills"
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:orientation="horizontal" />
+                        </HorizontalScrollView>
                     </LinearLayout>
-
-                    <!-- Resolution Pill Row (dynamically populated from hardware capabilities) -->
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="10dp"
-                        android:text="@string/label_resolution"
-                        android:textColor="@color/vcam_text_muted"
-                        android:textSize="11sp"
-                        android:textStyle="bold" />
-
-                    <HorizontalScrollView
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="5dp"
-                        android:scrollbars="none">
-
-                        <LinearLayout
-                            android:id="@+id/llResPills"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:orientation="horizontal" />
-                    </HorizontalScrollView>
-
-                    <!-- FPS Pill Row -->
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="10dp"
-                        android:text="@string/label_fps"
-                        android:textColor="@color/vcam_text_muted"
-                        android:textSize="11sp"
-                        android:textStyle="bold" />
-
-                    <HorizontalScrollView
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="5dp"
-                        android:scrollbars="none">
-
-                        <LinearLayout
-                            android:id="@+id/llFpsPills"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:orientation="horizontal" />
-                    </HorizontalScrollView>
-
-                    <!-- Bitrate Pill Row -->
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="10dp"
-                        android:text="@string/label_bitrate"
-                        android:textColor="@color/vcam_text_muted"
-                        android:textSize="11sp"
-                        android:textStyle="bold" />
-
-                    <HorizontalScrollView
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="5dp"
-                        android:scrollbars="none">
-
-                        <LinearLayout
-                            android:id="@+id/llBitratePills"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:orientation="horizontal" />
-                    </HorizontalScrollView>
-
-                    <!-- Rotation Mode (Auto / Manual + 0/90/180/270) -->
-                    <TextView
-                        android:layout_width="wrap_content"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="10dp"
-                        android:text="@string/label_rotation"
-                        android:textColor="@color/vcam_text_muted"
-                        android:textSize="11sp"
-                        android:textStyle="bold" />
-
-                    <HorizontalScrollView
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginTop="5dp"
-                        android:scrollbars="none">
-
-                        <LinearLayout
-                            android:id="@+id/llRotationPills"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:orientation="horizontal" />
-                    </HorizontalScrollView>
-                </LinearLayout>
-            </ScrollView>
+                </ScrollView>
+            </com.vcam.android.ui.RotatableFrameLayout>
         </FrameLayout>
 
-        <!-- 3. Bottom Pure Black Camera Shutter Bar -->
+        <!-- 3. Bottom Action Bar (Green Play Triangle / Red Stop Square, unmistakable streaming action) -->
         <LinearLayout
             android:id="@+id/bottomBar"
             android:layout_width="match_parent"
@@ -350,7 +367,6 @@
             android:paddingEnd="32dp"
             android:paddingBottom="24dp">
 
-            <!-- Left: QR Scan Button -->
             <ImageButton
                 android:id="@+id/btnScanQr"
                 android:layout_width="50dp"
@@ -366,21 +382,23 @@
                 android:layout_height="1dp"
                 android:layout_weight="1" />
 
-            <!-- Center: System Camera Style Shutter/Stream Button -->
+            <!-- Green Play Triangle (Idle) -> Amber (Connecting) -> Red Stop Square (Streaming) -->
             <FrameLayout
-                android:id="@+id/btnShutter"
-                android:layout_width="74dp"
-                android:layout_height="74dp"
-                android:background="@drawable/bg_shutter_ring"
+                android:id="@+id/btnStreamToggle"
+                android:layout_width="70dp"
+                android:layout_height="70dp"
+                android:background="@drawable/bg_play_idle"
                 android:clickable="true"
                 android:focusable="true">
 
-                <View
-                    android:id="@+id/shutterInner"
-                    android:layout_width="56dp"
-                    android:layout_height="56dp"
+                <ImageView
+                    android:id="@+id/ivStreamAction"
+                    android:layout_width="36dp"
+                    android:layout_height="36dp"
                     android:layout_gravity="center"
-                    android:background="@drawable/bg_shutter_idle" />
+                    android:contentDescription="Start or stop streaming"
+                    android:src="@drawable/ic_ms_play_arrow"
+                    app:tint="@color/vcam_white" />
             </FrameLayout>
 
             <View
@@ -388,7 +406,6 @@
                 android:layout_height="1dp"
                 android:layout_weight="1" />
 
-            <!-- Right: Switch Front/Back Camera -->
             <ImageButton
                 android:id="@+id/btnSwitchCam"
                 android:layout_width="50dp"

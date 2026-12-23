@@ -76,8 +76,9 @@ class QrConnectDialog(QDialog):
         self._addr_label.setStyleSheet("font-size: 13px; color: #93C5FD; font-family: Consolas, monospace;")
         layout.addWidget(self._addr_label)
 
-        hint = QLabel("请确认选择的是与手机处于同一 Wi-Fi 的物理网卡（如 WLAN / Wi-Fi），\n切勿选择虚拟网卡或 VPN 网卡。")
+        hint = QLabel("请确认选择与手机同一 Wi-Fi 的物理网卡（如 WLAN / Wi-Fi），切勿选择虚拟网卡或 VPN。")
         hint.setObjectName("MutedLabel")
+        hint.setWordWrap(True)
         hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(hint)
 
