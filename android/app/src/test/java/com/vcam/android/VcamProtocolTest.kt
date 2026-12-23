@@ -1,5 +1,9 @@
 package com.vcam.android
 
+import com.vcam.android.camera.CameraCapabilities
+import com.vcam.android.camera.CameraCapabilityProfile
+import com.vcam.android.camera.DeviceOrientationTracker
+import com.vcam.android.camera.VideoResolution
 import com.vcam.android.protocol.VcamProtocol
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -8,12 +12,44 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
+import java.nio.charset.StandardCharsets
 
 class VcamProtocolTest {
 
     @Test
-    fun packAndReadFrameRoundTrip() {
-        val payload = VcamProtocol.buildHelloPayload("Pixel", 1280, 720, 30, 90)
+    fun packAndReadFrameRoundTripWithCapabilities() {
+        val profile = CameraCapabilityProfile(
+            resolutions = listOf(
+                VideoResolution(1280, 720, "720p"),
+                VideoResolution(1920, 1080, "1080p"),
+                VideoResolution(3840, 2160, "4K"),
+            ),
+            fpsOptions = listOf(24, 30, 60),
+            bitrateKbpsOptions = listOf(4000, 10000, 20000),
+            zoomMin = 0.6f,
+            zoomMax = 10.0f,
+            zoomPresets = listOf(0.6f, 1.0f, 2.0f, 3.0f),
+            hasFlash = true,
+            fpsRanges = emptyList(),
+        )
+        val payload = VcamProtocol.buildHelloPayload(
+            device = "Android Phone",
+            width = 1920,
+            height = 1080,
+            fps = 60,
+            bitrateKbps = 10000,
+            rotation = 90,
+            rotationMode = "auto",
+            facing = "back",
+            torch = false,
+            zoom = 0.6f,
+            capabilities = profile,
+        )
+        val jsonStr = String(payload, StandardCharsets.UTF_8)
+        assertTrue(jsonStr.contains("\"capabilities\""))
+        assertTrue(jsonStr.contains("[3840,2160]"))
+        assertTrue(jsonStr.contains("\"rotation_mode\":\"auto\""))
+
         val flags = VcamProtocol.encodeRotationFlags(90, keyframe = true)
         val packed = VcamProtocol.packFrame(VcamProtocol.MSG_HELLO, payload, flags)
 
@@ -40,5 +76,38 @@ class VcamProtocolTest {
         )
         assertNull(VcamProtocol.parseConnectUri("invalid-qr-content"))
         assertNull(VcamProtocol.parseConnectUri("vcam://connect?host=192.168.1.1&port=99999"))
+    }
+
+    @Test
+    fun orientationHysteresisAndAutoStreamRotationMath() {
+        // Hysteresis prevents jitter near 45 degrees
+        assertEquals(0, DeviceOrientationTracker.quantizeWithHysteresis(50, previousBucket = 0))
+        assertEquals(90, DeviceOrientationTracker.quantizeWithHysteresis(75, previousBucket = 0))
+        assertEquals(270, DeviceOrientationTracker.quantizeWithHysteresis(280, previousBucket = 0))
+
+        // Back camera (sensor 90): portrait -> 90 CW, landscape-left (tilt 270) -> 0 CW
+        assertEquals(90, DeviceOrientationTracker.computeAutoStreamRotation(90, 0, isFrontCamera = false))
+        assertEquals(0, DeviceOrientationTracker.computeAutoStreamRotation(90, 270, isFrontCamera = false))
+        assertEquals(180, DeviceOrientationTracker.computeAutoStreamRotation(90, 90, isFrontCamera = false))
+
+        // Front camera (sensor 270): portrait -> 270 CW, landscape-left (tilt 270) -> 0 CW
+        assertEquals(270, DeviceOrientationTracker.computeAutoStreamRotation(270, 0, isFrontCamera = true))
+        assertEquals(0, DeviceOrientationTracker.computeAutoStreamRotation(270, 270, isFrontCamera = true))
+
+        // UI icon rotation
+        assertEquals(90f, DeviceOrientationTracker.computeUiIconRotation(270), 0.01f)
+        assertEquals(270f, DeviceOrientationTracker.computeUiIconRotation(90), 0.01f)
+    }
+
+    @Test
+    fun capabilitiesSelectsHighFpsAndUltraWideZoom() {
+        val fps = CameraCapabilities.selectSupportedFps(listOf(15 to 30, 30 to 30, 30 to 60, 60 to 60))
+        assertEquals(listOf(24, 30, 60), fps)
+
+        val zoomPresets = CameraCapabilities.buildZoomPresets(0.6f, 10.0f)
+        assertEquals(listOf(0.6f, 1.0f, 2.0f, 3.0f), zoomPresets)
+
+        assertEquals(16000, CameraCapabilities.recommendedBitrateKbps(3840, 2160, 30))
+        assertEquals(10000, CameraCapabilities.recommendedBitrateKbps(1920, 1080, 60))
     }
 }

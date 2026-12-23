@@ -13,23 +13,31 @@ class PrefsRepository(context: Context) {
         get() = prefs.getInt("port", 9000)
         set(value) = prefs.edit().putInt("port", value).apply()
 
-    var resolutionIndex: Int
-        get() = prefs.getInt("resolution_index", 0)
-        set(value) = prefs.edit().putInt("resolution_index", value).apply()
+    var streamWidth: Int
+        get() = prefs.getInt("stream_width", 1920)
+        set(value) = prefs.edit().putInt("stream_width", value).apply()
 
-    var fpsIndex: Int
-        get() = prefs.getInt("fps_index", 0)
-        set(value) = prefs.edit().putInt("fps_index", value).apply()
+    var streamHeight: Int
+        get() = prefs.getInt("stream_height", 1080)
+        set(value) = prefs.edit().putInt("stream_height", value).apply()
 
-    var bitrateIndex: Int
-        get() = prefs.getInt("bitrate_index", 0)
-        set(value) = prefs.edit().putInt("bitrate_index", value).apply()
+    var streamFps: Int
+        get() = prefs.getInt("stream_fps", 30)
+        set(value) = prefs.edit().putInt("stream_fps", value).apply()
+
+    var streamBitrateKbps: Int
+        get() = prefs.getInt("stream_bitrate_kbps", 6000)
+        set(value) = prefs.edit().putInt("stream_bitrate_kbps", value).apply()
 
     var useBackCamera: Boolean
         get() = prefs.getBoolean("use_back_camera", true)
         set(value) = prefs.edit().putBoolean("use_back_camera", value).apply()
 
-    var streamRotationOffset: Int
-        get() = prefs.getInt("stream_rotation_offset", 0)
-        set(value) = prefs.edit().putInt("stream_rotation_offset", value).apply()
+    var rotationMode: String
+        get() = prefs.getString("rotation_mode", "auto") ?: "auto"
+        set(value) = prefs.edit().putString("rotation_mode", if (value == "manual") "manual" else "auto").apply()
+
+    var manualRotationDeg: Int
+        get() = prefs.getInt("manual_rotation_deg", 0)
+        set(value) = prefs.edit().putInt("manual_rotation_deg", ((value % 360) + 360) % 360).apply()
 }

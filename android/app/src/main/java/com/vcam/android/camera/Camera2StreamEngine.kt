@@ -8,18 +8,25 @@ import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.params.MeteringRectangle
 import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
-import android.util.Range
+import android.util.Size
 import android.view.Surface
+import android.view.SurfaceHolder
 
 /**
- * Camera2 engine binding local preview Surface + optional MediaCodec InputSurface (zero-copy).
+ * Camera2 engine with:
+ * - Aspect-ratio matched preview buffer sizing (zero viewfinder distortion)
+ * - Dynamic per-lens CameraCapabilities probing (up to 4K & 60 FPS + ultra-wide zoom)
+ * - Zero-copy MediaCodec InputSurface hot-attachment
+ * - Real coordinate tap-to-focus (CONTROL_AF_REGIONS / CONTROL_AE_REGIONS)
  */
 class Camera2StreamEngine(
     context: Context,
+    private val onCapabilitiesReady: (CameraCapabilityProfile, Size) -> Unit,
     private val onCameraError: (String) -> Unit,
 ) {
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
@@ -30,11 +37,14 @@ class Camera2StreamEngine(
     private var captureSession: CameraCaptureSession? = null
     private var requestBuilder: CaptureRequest.Builder? = null
 
-    private var previewSurface: Surface? = null
+    private var previewHolder: SurfaceHolder? = null
     private var encoderSurface: Surface? = null
 
-    private var currentCameraId: String? = null
     private var activeArraySize: Rect? = null
+    private var currentCharacteristics: CameraCharacteristics? = null
+
+    var capabilities: CameraCapabilityProfile? = null
+        private set
 
     var useBackCamera: Boolean = true
         private set
@@ -42,13 +52,17 @@ class Camera2StreamEngine(
         private set
     var hasFlash: Boolean = false
         private set
-    var maxZoom: Float = 1.0f
+    var zoomMin: Float = 1.0f
+        private set
+    var zoomMax: Float = 1.0f
         private set
     var currentZoom: Float = 1.0f
         private set
     var sensorOrientation: Int = 90
         private set
     var targetFps: Int = 30
+    var desiredStreamWidth: Int = 1920
+    var desiredStreamHeight: Int = 1080
 
     fun startThread() {
         if (bgThread != null) return
@@ -69,19 +83,33 @@ class Camera2StreamEngine(
         bgHandler = null
     }
 
-    fun attachPreview(surface: Surface) {
-        previewSurface = surface
+    fun attachPreview(holder: SurfaceHolder) {
+        previewHolder = holder
         openCamera(useBackCamera)
     }
 
     fun detachPreview() {
-        previewSurface = null
+        previewHolder = null
         closeCamera()
+    }
+
+    fun updateStreamGeometry(width: Int, height: Int, fps: Int) {
+        desiredStreamWidth = width
+        desiredStreamHeight = height
+        targetFps = fps
+        val chars = currentCharacteristics
+        val holder = previewHolder
+        if (chars != null && holder != null) {
+            val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val previewSizes = map?.getOutputSizes(SurfaceHolder::class.java)?.toList().orEmpty()
+            val chosen = CameraCapabilities.chooseBestPreviewSize(previewSizes, width, height)
+            holder.setFixedSize(chosen.width, chosen.height)
+        }
     }
 
     fun setEncoderSurface(surface: Surface?) {
         encoderSurface = surface
-        if (cameraDevice != null && previewSurface != null) {
+        if (cameraDevice != null && previewHolder?.surface?.isValid == true) {
             createSession()
         }
     }
@@ -112,22 +140,52 @@ class Camera2StreamEngine(
     }
 
     fun setZoomRatio(ratio: Float) {
-        currentZoom = ratio.coerceIn(1.0f, maxZoom)
+        currentZoom = ratio.coerceIn(zoomMin, zoomMax)
         updateRepeatingRequest()
     }
 
-    fun triggerAutoFocus() {
+    /**
+     * Triggers real coordinate-based AF + AE metering on the normalized viewfinder tap (nx, ny in 0..1).
+     */
+    fun triggerTapFocus(nx: Float, ny: Float) {
         val session = captureSession ?: return
         val builder = requestBuilder ?: return
         val handler = bgHandler ?: return
+        val rect = activeArraySize ?: return
+
         try {
-            builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+            // Map portrait viewfinder coordinates onto landscape sensor active array
+            val sensorX: Int
+            val sensorY: Int
+            if (sensorOrientation == 90) {
+                sensorX = (ny * rect.width()).toInt()
+                sensorY = ((1f - nx) * rect.height()).toInt()
+            } else if (sensorOrientation == 270) {
+                sensorX = ((1f - ny) * rect.width()).toInt()
+                sensorY = (nx * rect.height()).toInt()
+            } else {
+                sensorX = (nx * rect.width()).toInt()
+                sensorY = (ny * rect.height()).toInt()
+            }
+
+            val half = (minOf(rect.width(), rect.height()) * 0.08f).toInt().coerceAtLeast(64)
+            val left = (sensorX - half).coerceIn(0, (rect.width() - 2).coerceAtLeast(0))
+            val top = (sensorY - half).coerceIn(0, (rect.height() - 2).coerceAtLeast(0))
+            val right = (sensorX + half).coerceIn(left + 1, rect.width())
+            val bottom = (sensorY + half).coerceIn(top + 1, rect.height())
+            val metering = arrayOf(MeteringRectangle(left, top, right - left, bottom - top, MeteringRectangle.METERING_WEIGHT_MAX - 1))
+
+            builder.set(CaptureRequest.CONTROL_AF_REGIONS, metering)
+            builder.set(CaptureRequest.CONTROL_AE_REGIONS, metering)
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
             builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
             session.capture(builder.build(), null, handler)
+
             builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
             session.setRepeatingRequest(builder.build(), null, handler)
         } catch (e: Exception) {
-            Log.w(TAG, "triggerAutoFocus warning: ${e.message}")
+            Log.w(TAG, "triggerTapFocus warning: ${e.message}")
         }
     }
 
@@ -135,21 +193,32 @@ class Camera2StreamEngine(
     fun openCamera(back: Boolean) {
         startThread()
         closeCamera()
-        val pSurface = previewSurface ?: return
-        if (!pSurface.isValid) return
+        val holder = previewHolder ?: return
+        val pSurface = holder.surface
+        if (pSurface == null || !pSurface.isValid) return
 
         val cameraId = selectCameraId(back) ?: run {
             onCameraError("未找到可用的手机摄像头")
             return
         }
-        currentCameraId = cameraId
 
         val chars = cameraManager.getCameraCharacteristics(cameraId)
-        hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+        currentCharacteristics = chars
+        val profile = CameraCapabilities.probe(chars)
+        capabilities = profile
+
+        hasFlash = profile.hasFlash
         sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         activeArraySize = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
-        maxZoom = (chars.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1.0f).coerceAtLeast(1.0f)
-        currentZoom = currentZoom.coerceIn(1.0f, maxZoom)
+        zoomMin = profile.zoomMin
+        zoomMax = profile.zoomMax
+        currentZoom = currentZoom.coerceIn(zoomMin, zoomMax)
+
+        val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val previewSizes = map?.getOutputSizes(SurfaceHolder::class.java)?.toList().orEmpty()
+        val chosenPreview = CameraCapabilities.chooseBestPreviewSize(previewSizes, desiredStreamWidth, desiredStreamHeight)
+        holder.setFixedSize(chosenPreview.width, chosenPreview.height)
+        onCapabilitiesReady(profile, chosenPreview)
 
         try {
             cameraManager.openCamera(
@@ -197,7 +266,7 @@ class Camera2StreamEngine(
     @Suppress("DEPRECATION")
     private fun createSession() {
         val device = cameraDevice ?: return
-        val pSurface = previewSurface ?: return
+        val pSurface = previewHolder?.surface ?: return
         if (!pSurface.isValid) return
 
         val targets = mutableListOf(pSurface)
@@ -229,7 +298,7 @@ class Camera2StreamEngine(
                     }
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
-                        onCameraError("相机采集会话配置失败")
+                        onCameraError("相机采集会话配置失败（请尝试降低分辨率或帧率）")
                     }
                 },
                 bgHandler,
@@ -246,7 +315,11 @@ class Camera2StreamEngine(
 
         try {
             builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
-            builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(targetFps.coerceAtMost(30), targetFps.coerceAtMost(30)))
+            val bestRange = CameraCapabilities.chooseBestFpsRange(
+                targetFps,
+                capabilities?.fpsRanges.orEmpty(),
+            )
+            builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, bestRange)
             builder.set(
                 CaptureRequest.FLASH_MODE,
                 if (torchEnabled && hasFlash) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF,

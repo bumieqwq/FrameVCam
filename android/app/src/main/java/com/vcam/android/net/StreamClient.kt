@@ -85,6 +85,10 @@ class StreamClient(
         }
     }
 
+    fun sendHello(helloPayload: ByteArray) {
+        enqueue(VcamProtocol.packFrame(VcamProtocol.MSG_HELLO, helloPayload), droppable = false)
+    }
+
     fun sendVideoConfig(spsPps: ByteArray) {
         enqueue(VcamProtocol.packFrame(VcamProtocol.MSG_VIDEO_CONFIG, spsPps), droppable = false)
     }
@@ -94,8 +98,28 @@ class StreamClient(
         enqueue(VcamProtocol.packFrame(VcamProtocol.MSG_VIDEO_FRAME, naluBytes, flags), droppable = !isKeyframe)
     }
 
-    fun sendStatus(fps: Double, bitrateKbps: Int, facing: String, torch: Boolean) {
-        val payload = VcamProtocol.buildStatusPayload(fps, bitrateKbps, facing, torch)
+    fun sendStatus(
+        fps: Double,
+        bitrateKbps: Int,
+        facing: String,
+        torch: Boolean,
+        zoom: Float = 1.0f,
+        rotationMode: String = "auto",
+        rotation: Int = 0,
+        width: Int = 0,
+        height: Int = 0,
+    ) {
+        val payload = VcamProtocol.buildStatusPayload(
+            fps = fps,
+            bitrateKbps = bitrateKbps,
+            facing = facing,
+            torch = torch,
+            zoom = zoom,
+            rotationMode = rotationMode,
+            rotation = rotation,
+            width = width,
+            height = height,
+        )
         enqueue(VcamProtocol.packFrame(VcamProtocol.MSG_STATUS, payload), droppable = true)
     }
 

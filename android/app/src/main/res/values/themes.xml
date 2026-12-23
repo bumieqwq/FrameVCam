@@ -1,11 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.VCam" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+    <!-- Force pure darkroom camera theme so system light mode never breaks contrast -->
+    <style name="Theme.VCam" parent="Theme.MaterialComponents.NoActionBar">
         <item name="colorPrimary">@color/vcam_primary</item>
         <item name="colorPrimaryVariant">@color/vcam_primary</item>
         <item name="colorOnPrimary">@color/vcam_white</item>
-        <item name="android:windowBackground">@color/vcam_bg</item>
-        <item name="android:statusBarColor">@android:color/transparent</item>
-        <item name="android:navigationBarColor">@color/vcam_bg</item>
+        <item name="colorSurface">@color/vcam_surface_solid</item>
+        <item name="colorOnSurface">@color/vcam_text</item>
+        <item name="android:textColorPrimary">@color/vcam_text</item>
+        <item name="android:textColorSecondary">@color/vcam_text_secondary</item>
+        <item name="android:windowBackground">@color/vcam_black</item>
+        <item name="android:statusBarColor">@color/vcam_black</item>
+        <item name="android:navigationBarColor">@color/vcam_black</item>
     </style>
 </resources>
