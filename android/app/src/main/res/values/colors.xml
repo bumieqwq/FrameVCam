@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="vcam_bg">#0B1120</color>
+    <color name="vcam_surface">#CC111827</color>
+    <color name="vcam_surface_solid">#1E293B</color>
+    <color name="vcam_border">#334155</color>
+    <color name="vcam_primary">#2563EB</color>
+    <color name="vcam_danger">#DC2626</color>
+    <color name="vcam_success">#22C55E</color>
+    <color name="vcam_warn">#F59E0B</color>
+    <color name="vcam_text">#F1F5F9</color>
+    <color name="vcam_text_muted">#94A3B8</color>
+    <color name="vcam_white">#FFFFFF</color>
+</resources>

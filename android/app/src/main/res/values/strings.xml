@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">VCam</string>
+    <string name="hint_ip">电脑 IP (如 192.168.1.10)</string>
+    <string name="hint_port">端口</string>
+    <string name="btn_connect">连接</string>
+    <string name="btn_disconnect">断开</string>
+    <string name="status_idle">未连接</string>
+    <string name="status_connecting">连接中...</string>
+    <string name="status_streaming">推流中</string>
+    <string name="scan_prompt">对准电脑端 VCam 二维码</string>
+    <string name="blackout_hint">黑屏省电推流中，双击屏幕退出</string>
+    <string name="perm_camera_required">需要摄像头权限才能采集画面和扫码</string>
+</resources>

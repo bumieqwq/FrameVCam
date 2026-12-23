@@ -1,0 +1,300 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@color/vcam_bg">
+
+    <!-- Fullscreen Camera2 preview surface -->
+    <SurfaceView
+        android:id="@+id/previewSurface"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent" />
+
+    <!-- Top status & quick actions bar -->
+    <LinearLayout
+        android:id="@+id/topBar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top"
+        android:layout_marginStart="12dp"
+        android:layout_marginTop="36dp"
+        android:layout_marginEnd="12dp"
+        android:background="@drawable/bg_panel_dark"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="12dp"
+        android:paddingTop="8dp"
+        android:paddingEnd="8dp"
+        android:paddingBottom="8dp">
+
+        <ImageView
+            android:id="@+id/ivStatusIcon"
+            android:layout_width="20dp"
+            android:layout_height="20dp"
+            android:contentDescription="@null"
+            android:src="@drawable/ic_ms_wifi_off"
+            app:tint="@color/vcam_text_muted" />
+
+        <TextView
+            android:id="@+id/tvStatus"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="8dp"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:text="@string/status_idle"
+            android:textColor="@color/vcam_text"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/tvTelemetry"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginEnd="8dp"
+            android:text="0 FPS"
+            android:textColor="@color/vcam_text_muted"
+            android:textSize="12sp" />
+
+        <ImageButton
+            android:id="@+id/btnBlackout"
+            android:layout_width="38dp"
+            android:layout_height="38dp"
+            android:background="@drawable/bg_input_dark"
+            android:contentDescription="Blackout mode"
+            android:padding="8dp"
+            android:src="@drawable/ic_ms_dark_mode_outline"
+            app:tint="@color/vcam_text" />
+
+        <ImageButton
+            android:id="@+id/btnTogglePanel"
+            android:layout_width="38dp"
+            android:layout_height="38dp"
+            android:layout_marginStart="6dp"
+            android:background="@drawable/bg_input_dark"
+            android:contentDescription="Toggle panel"
+            android:padding="8dp"
+            android:src="@drawable/ic_ms_visibility_outline"
+            app:tint="@color/vcam_text" />
+    </LinearLayout>
+
+    <!-- Bottom collapsible control panel -->
+    <LinearLayout
+        android:id="@+id/bottomPanel"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom"
+        android:layout_marginStart="12dp"
+        android:layout_marginEnd="12dp"
+        android:layout_marginBottom="20dp"
+        android:background="@drawable/bg_panel_dark"
+        android:orientation="vertical"
+        android:padding="12dp">
+
+        <!-- Row 1: IP, Port, QR Scan, Connect -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <EditText
+                android:id="@+id/etHost"
+                android:layout_width="0dp"
+                android:layout_height="42dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_input_dark"
+                android:hint="@string/hint_ip"
+                android:inputType="textUri"
+                android:paddingStart="10dp"
+                android:paddingEnd="10dp"
+                android:singleLine="true"
+                android:textColor="@color/vcam_text"
+                android:textColorHint="@color/vcam_text_muted"
+                android:textSize="13sp" />
+
+            <EditText
+                android:id="@+id/etPort"
+                android:layout_width="70dp"
+                android:layout_height="42dp"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/bg_input_dark"
+                android:gravity="center"
+                android:hint="@string/hint_port"
+                android:inputType="number"
+                android:maxLength="5"
+                android:singleLine="true"
+                android:text="9000"
+                android:textColor="@color/vcam_text"
+                android:textColorHint="@color/vcam_text_muted"
+                android:textSize="13sp" />
+
+            <ImageButton
+                android:id="@+id/btnScanQr"
+                android:layout_width="42dp"
+                android:layout_height="42dp"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/bg_input_dark"
+                android:contentDescription="Scan QR"
+                android:padding="9dp"
+                android:src="@drawable/ic_ms_qr_code_scanner"
+                app:tint="@color/vcam_text" />
+
+            <LinearLayout
+                android:id="@+id/btnConnect"
+                android:layout_width="wrap_content"
+                android:layout_height="42dp"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/bg_btn_primary"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center"
+                android:orientation="horizontal"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp">
+
+                <ImageView
+                    android:id="@+id/ivConnectIcon"
+                    android:layout_width="18dp"
+                    android:layout_height="18dp"
+                    android:contentDescription="@null"
+                    android:src="@drawable/ic_ms_link"
+                    app:tint="@color/vcam_white" />
+
+                <TextView
+                    android:id="@+id/tvConnectLabel"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="4dp"
+                    android:text="@string/btn_connect"
+                    android:textColor="@color/vcam_white"
+                    android:textSize="13sp"
+                    android:textStyle="bold" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- Row 2: Resolution, FPS, Bitrate -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <Spinner
+                android:id="@+id/spResolution"
+                android:layout_width="0dp"
+                android:layout_height="38dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_input_dark"
+                android:paddingStart="6dp"
+                android:paddingEnd="6dp" />
+
+            <Spinner
+                android:id="@+id/spFps"
+                android:layout_width="0dp"
+                android:layout_height="38dp"
+                android:layout_marginStart="6dp"
+                android:layout_weight="0.8"
+                android:background="@drawable/bg_input_dark"
+                android:paddingStart="6dp"
+                android:paddingEnd="6dp" />
+
+            <Spinner
+                android:id="@+id/spBitrate"
+                android:layout_width="0dp"
+                android:layout_height="38dp"
+                android:layout_marginStart="6dp"
+                android:layout_weight="1"
+                android:background="@drawable/bg_input_dark"
+                android:paddingStart="6dp"
+                android:paddingEnd="6dp" />
+        </LinearLayout>
+
+        <!-- Row 3: Camera controls + Zoom slider -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <ImageButton
+                android:id="@+id/btnSwitchCam"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:background="@drawable/bg_input_dark"
+                android:contentDescription="Switch camera"
+                android:padding="8dp"
+                android:src="@drawable/ic_ms_cameraswitch_outline"
+                app:tint="@color/vcam_text" />
+
+            <ImageButton
+                android:id="@+id/btnTorch"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/bg_input_dark"
+                android:contentDescription="Toggle flash"
+                android:padding="8dp"
+                android:src="@drawable/ic_ms_flash_off"
+                app:tint="@color/vcam_text" />
+
+            <ImageButton
+                android:id="@+id/btnRotateStream"
+                android:layout_width="40dp"
+                android:layout_height="40dp"
+                android:layout_marginStart="6dp"
+                android:background="@drawable/bg_input_dark"
+                android:contentDescription="Rotate stream"
+                android:padding="8dp"
+                android:src="@drawable/ic_ms_rotate_right"
+                app:tint="@color/vcam_text" />
+
+            <ImageView
+                android:layout_width="18dp"
+                android:layout_height="18dp"
+                android:layout_marginStart="10dp"
+                android:contentDescription="@null"
+                android:src="@drawable/ic_ms_zoom_out"
+                app:tint="@color/vcam_text_muted" />
+
+            <SeekBar
+                android:id="@+id/seekZoom"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:max="100"
+                android:progress="0" />
+
+            <ImageView
+                android:layout_width="18dp"
+                android:layout_height="18dp"
+                android:contentDescription="@null"
+                android:src="@drawable/ic_ms_zoom_in"
+                app:tint="@color/vcam_text_muted" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- Fullscreen blackout power-saving overlay -->
+    <FrameLayout
+        android:id="@+id/blackoutOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#FF000000"
+        android:clickable="true"
+        android:focusable="true"
+        android:visibility="gone">
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:text="@string/blackout_hint"
+            android:textColor="#33FFFFFF"
+            android:textSize="13sp" />
+    </FrameLayout>
+
+</FrameLayout>
