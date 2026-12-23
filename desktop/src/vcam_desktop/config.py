@@ -19,7 +19,7 @@ class AppConfig:
     crop_y: float = 0.0
     crop_w: float = 1.0
     crop_h: float = 1.0
-    aspect_mode: str = "match_output"  # "match_output", "free", "16:9", "9:16", "4:3", "1:1"
+    aspect_mode: str = "match_output"  # "match_input", "match_output", "free", "16:9", "9:16", "4:3", "1:1"
     fit_mode: str = "letterbox"  # "letterbox", "stretch"
     rotation_deg: int = 0
     mirror_h: bool = False

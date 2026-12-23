@@ -135,3 +135,65 @@ def test_match_output_maximizes_full_crop_and_no_shrink_ratchet(qapp: QApplicati
     win._aspect_chips["match_output"].click()
     assert win._canvas.crop_rect == CropRect(0.0, 0.0, 1.0, 1.0)
     win.close()
+
+
+def test_match_input_selects_full_frame_and_locks_source_aspect(qapp: QApplication) -> None:
+    canvas = CropCanvas()
+    canvas.resize(640, 400)
+    # Output is vertical 9:16 while input is horizontal 16:9
+    canvas.set_output_target_size(720, 1280)
+    canvas.set_frame(np.zeros((1080, 1920, 3), dtype=np.uint8), is_source_frame=True)
+
+    # First switch to match_output -> gets narrow centered vertical crop
+    canvas.set_aspect_mode("match_output", adjust_now=True)
+    assert canvas.crop_rect.w < 0.5
+    assert abs(canvas.crop_rect.h - 1.0) < 1e-6
+
+    # Now switch to match_input -> must immediately select 100% of the 1920x1080 input
+    canvas.set_aspect_mode("match_input", adjust_now=True)
+    assert canvas.crop_rect == CropRect(0.0, 0.0, 1.0, 1.0)
+    assert canvas.get_crop_pixel_size() == (1920, 1080)
+    assert abs((canvas._active_aspect_ratio() or 0.0) - (16.0 / 9.0)) < 1e-6
+
+    # Changing output resolutions in match_input must NOT shrink or crop the input selection
+    for ow, oh in ((1080, 1080), (640, 480), (720, 1280)):
+        canvas.set_output_target_size(ow, oh)
+        assert canvas.crop_rect == CropRect(0.0, 0.0, 1.0, 1.0)
+
+    # Source orientation flip to portrait 720x1280 keeps 100% full input and updates aspect lock to 9:16
+    canvas.set_crop_rect(CropRect(0.1, 0.1, 0.5, 0.5), emit_signal=False)
+    canvas.set_frame(np.zeros((1280, 720, 3), dtype=np.uint8), is_source_frame=True)
+    assert canvas.crop_rect == CropRect(0.0, 0.0, 1.0, 1.0)
+    assert abs((canvas._active_aspect_ratio() or 0.0) - (9.0 / 16.0)) < 1e-6
+
+    # Selecting match_input BEFORE any frame arrives immediately resets to full frame
+    canvas2 = CropCanvas()
+    canvas2.set_crop_rect(CropRect(0.2, 0.2, 0.3, 0.3), emit_signal=False)
+    canvas2.set_aspect_mode("match_input", adjust_now=True)
+    assert canvas2.crop_rect == CropRect(0.0, 0.0, 1.0, 1.0)
+    canvas2.set_frame(np.zeros((720, 1280, 3), dtype=np.uint8), is_source_frame=True)
+    assert canvas2.crop_rect == CropRect(0.0, 0.0, 1.0, 1.0)
+
+    # MainWindow chip + combo bidirectional sync AND automatic output resolution sync in match_input
+    win = MainWindow(config=AppConfig(port=0, aspect_mode="match_output", out_width=720, out_height=1280))
+    win._canvas.set_frame(np.zeros((1080, 1920, 3), dtype=np.uint8), is_source_frame=True)
+    win._aspect_chips["match_output"].click()
+    assert win._canvas.crop_rect.w < 0.5
+    assert (win._cfg.out_width, win._cfg.out_height) == (720, 1280)
+
+    # Clicking "跟随输入" selects 100% full input AND automatically syncs output resolution to 1920x1080
+    win._aspect_chips["match_input"].click()
+    assert win._cfg.aspect_mode == "match_input"
+    assert win._aspect_combo.currentData() == "match_input"
+    assert win._aspect_chips["match_input"].isChecked()
+    assert not win._aspect_chips["match_output"].isChecked()
+    assert win._canvas.crop_rect == CropRect(0.0, 0.0, 1.0, 1.0)
+    assert (win._cfg.out_width, win._cfg.out_height) == (1920, 1080)
+    assert (win._transform.out_width, win._transform.out_height) == (1920, 1080)
+
+    # Incoming phone frame rotating 90 deg (1920x1080 + stream_rot=90 -> 1080x1920) auto-updates output to 1080x1920
+    win._frame_buf.put(np.zeros((1080, 1920, 3), dtype=np.uint8), stream_rotation=90)
+    win._on_ui_tick()
+    assert (win._cfg.out_width, win._cfg.out_height) == (1080, 1920)
+    assert win._canvas.crop_rect == CropRect(0.0, 0.0, 1.0, 1.0)
+    win.close()
