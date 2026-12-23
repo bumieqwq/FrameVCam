@@ -222,10 +222,11 @@ class MainWindow(QMainWindow):
         # Right Control Sidebar (scrollable for smaller laptop screens)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setFixedWidth(315)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFixedWidth(356)
         sidebar = QWidget()
         side_layout = QVBoxLayout(sidebar)
-        side_layout.setContentsMargins(0, 0, 4, 0)
+        side_layout.setContentsMargins(0, 0, 6, 0)
         side_layout.setSpacing(10)
 
         side_layout.addWidget(self._build_vcam_card())
@@ -346,7 +347,7 @@ class MainWindow(QMainWindow):
         act_row2.addWidget(self._mirror_btn)
         v.addLayout(act_row2)
 
-        self._eco_check = QCheckBox("省电预览模式 (20fps 界面刷新，适合老 Mac)")
+        self._eco_check = QCheckBox("省电预览 20fps (推荐老 Mac)")
         v.addWidget(self._eco_check)
         return card
 
