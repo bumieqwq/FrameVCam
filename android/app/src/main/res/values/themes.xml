@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.VCam" parent="Theme.MaterialComponents.DayNight.NoActionBar">
+        <item name="colorPrimary">@color/vcam_primary</item>
+        <item name="colorPrimaryVariant">@color/vcam_primary</item>
+        <item name="colorOnPrimary">@color/vcam_white</item>
+        <item name="android:windowBackground">@color/vcam_bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@color/vcam_bg</item>
+    </style>
+</resources>

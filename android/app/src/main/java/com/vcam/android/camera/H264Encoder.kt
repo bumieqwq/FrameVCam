@@ -1,0 +1,142 @@
+package com.vcam.android.camera
+
+import android.media.MediaCodec
+import android.media.MediaCodecInfo
+import android.media.MediaFormat
+import android.os.Build
+import android.os.Bundle
+import android.util.Log
+import android.view.Surface
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Hardware zero-copy H.264 Annex-B encoder using MediaCodec InputSurface.
+ */
+class H264Encoder(
+    val width: Int,
+    val height: Int,
+    val fps: Int,
+    val bitrateBps: Int,
+    private val onConfig: (ByteArray) -> Unit,
+    private val onFrame: (ByteArray, Boolean) -> Unit,
+    private val onError: (String) -> Unit,
+) {
+    private var codec: MediaCodec? = null
+    private var surface: Surface? = null
+    private var drainThread: Thread? = null
+    private val running = AtomicBoolean(false)
+
+    val inputSurface: Surface?
+        get() = surface
+
+    fun start(): Surface {
+        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            }
+        }
+
+        val mediaCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        mediaCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        val encSurface = mediaCodec.createInputSurface()
+        mediaCodec.start()
+
+        codec = mediaCodec
+        surface = encSurface
+        running.set(true)
+
+        drainThread = Thread({ drainLoop(mediaCodec) }, "vcam-h264-drain").apply {
+            isDaemon = true
+            start()
+        }
+        return encSurface
+    }
+
+    fun requestKeyFrame() {
+        val mc = codec ?: return
+        try {
+            val params = Bundle().apply {
+                putInt(MediaCodec.PARAMETER_KEY_REQUEST_SYNC_FRAME, 0)
+            }
+            mc.setParameters(params)
+        } catch (e: Exception) {
+            Log.w(TAG, "requestKeyFrame failed: ${e.message}")
+        }
+    }
+
+    fun stop() {
+        running.set(false)
+        drainThread?.join(1200)
+        drainThread = null
+        try {
+            codec?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            codec?.release()
+        } catch (_: Exception) {
+        }
+        codec = null
+        try {
+            surface?.release()
+        } catch (_: Exception) {
+        }
+        surface = null
+    }
+
+    private fun drainLoop(mediaCodec: MediaCodec) {
+        val info = MediaCodec.BufferInfo()
+        var cachedConfig: ByteArray? = null
+
+        while (running.get()) {
+            val outIndex = try {
+                mediaCodec.dequeueOutputBuffer(info, 25_000L)
+            } catch (e: Exception) {
+                if (running.get()) onError("编码器异常: ${e.message}")
+                break
+            }
+
+            if (outIndex >= 0) {
+                try {
+                    val outBuf = mediaCodec.getOutputBuffer(outIndex)
+                    if (outBuf != null && info.size > 0) {
+                        outBuf.position(info.offset)
+                        outBuf.limit(info.offset + info.size)
+                        val bytes = ByteArray(info.size)
+                        outBuf.get(bytes)
+
+                        val isConfig = (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                        val isKey = (info.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+
+                        if (isConfig) {
+                            cachedConfig = bytes
+                            onConfig(bytes)
+                        } else {
+                            if (isKey && cachedConfig != null) {
+                                onConfig(cachedConfig!!)
+                            }
+                            onFrame(bytes, isKey)
+                        }
+                    }
+                } finally {
+                    try {
+                        mediaCodec.releaseOutputBuffer(outIndex, false)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
+    }
+
+    companion object {
+        private const val TAG = "H264Encoder"
+    }
+}
