@@ -182,6 +182,7 @@ class MainWindow(QMainWindow):
         self._remote_active_br_kbps = 6000
         self._source_res_text = "-"
         self._last_source_size: tuple[int, int] = (0, 0)
+        self._source_target_fps: int = 0
         self._remote_rot_mode: str = "auto"
         self._remote_rot_deg: int = 0
         self._remote_zoom_min: float = 1.0
@@ -327,8 +328,8 @@ class MainWindow(QMainWindow):
         # Quick aspect ratio chips directly above canvas
         self._aspect_chips: dict[str, QPushButton] = {}
         aspect_tooltips = {
-            "match_input": "选框 100% 全选输入画面，并自动将输出分辨率同步跟随输入分辨率（横竖屏/切分辨率自动联动）",
-            "match_output": "固定虚拟摄像头输出分辨率，选框按输出比例居中最大化框选（无黑边不变形）",
+            "match_input": "选框 100% 全选输入画面，并自动将输出分辨率与帧率同步跟随输入（横竖屏/切分辨率/切帧率自动联动）",
+            "match_output": "固定虚拟摄像头输出分辨率与帧率，选框按输出比例居中最大化框选（无黑边不变形）",
         }
         for mode_key, label in (
             ("match_input", "跟随输入"),
@@ -458,7 +459,7 @@ class MainWindow(QMainWindow):
         fps_row = QHBoxLayout()
         fps_row.addWidget(QLabel("帧率"))
         self._fps_combo = QComboBox()
-        for fps in (120, 60, 30, 24, 15):
+        for fps in (240, 120, 90, 60, 30, 24, 15):
             self._fps_combo.addItem(f"{fps} FPS", fps)
         fps_row.addWidget(self._fps_combo, 1)
 
@@ -536,7 +537,7 @@ class MainWindow(QMainWindow):
         aspect_row = QHBoxLayout()
         aspect_row.addWidget(QLabel("选框比例"))
         self._aspect_combo = QComboBox()
-        self._aspect_combo.addItem("跟随输入 (选框与输出同步跟随)", "match_input")
+        self._aspect_combo.addItem("跟随输入 (选框/分辨率/帧率同步)", "match_input")
         self._aspect_combo.addItem("跟随输出分辨率比例", "match_output")
         self._aspect_combo.addItem("锁定 16:9", "16:9")
         self._aspect_combo.addItem("锁定 9:16 (竖屏)", "9:16")
@@ -727,6 +728,7 @@ class MainWindow(QMainWindow):
 
         self._res_combo.currentIndexChanged.connect(self._on_output_preset_changed)
         self._apply_custom_res_btn.clicked.connect(self._on_apply_custom_resolution)
+        self._fps_combo.currentIndexChanged.connect(self._on_output_fps_changed)
         self._vcam_btn.clicked.connect(self._toggle_vcam)
 
         self._obs_mode_combo.currentIndexChanged.connect(self._on_obs_mode_changed)
@@ -860,18 +862,75 @@ class MainWindow(QMainWindow):
         self._canvas.set_aspect_mode(mode, adjust_now=adjust_now)
         if adjust_now and mode == "match_input":
             src = self._canvas._active_source_size()
-            if src is not None:
-                self._sync_output_to_input_size(src[0], src[1])
+            self._sync_output_to_input(
+                src_w=src[0] if src is not None else None,
+                src_h=src[1] if src is not None else None,
+                input_fps=self._source_target_fps or None,
+            )
 
-    def _sync_output_to_input_size(self, src_w: int, src_h: int) -> None:
+    def _apply_output_fps_ui(self, fps: int) -> int:
+        clamped = max(15, min(240, int(fps)))
+        self._fps_combo.blockSignals(True)
+        try:
+            idx = self._fps_combo.findData(clamped)
+            if idx < 0:
+                insert_at = 0
+                for i in range(self._fps_combo.count()):
+                    val = self._fps_combo.itemData(i)
+                    if isinstance(val, int) and val > clamped:
+                        insert_at = i + 1
+                self._fps_combo.insertItem(insert_at, f"{clamped} FPS", clamped)
+                idx = insert_at
+            self._fps_combo.setCurrentIndex(idx)
+        finally:
+            self._fps_combo.blockSignals(False)
+        return clamped
+
+    def _on_output_fps_changed(self) -> None:
+        data = self._fps_combo.currentData()
+        if isinstance(data, int) and data > 0:
+            self._cfg.out_fps = data
+
+    def _sync_output_to_input(
+        self,
+        src_w: int | None = None,
+        src_h: int | None = None,
+        input_fps: int | None = None,
+    ) -> None:
         if self._cfg.aspect_mode != "match_input":
             return
-        tw, th = _align_even_res(src_w), _align_even_res(src_h)
-        if (self._cfg.out_width, self._cfg.out_height) == (tw, th):
+        res_changed = False
+        fps_changed = False
+        tw, th = self._cfg.out_width, self._cfg.out_height
+        tfps = self._cfg.out_fps
+
+        if src_w is not None and src_h is not None and src_w > 0 and src_h > 0:
+            cw, ch = _align_even_res(src_w), _align_even_res(src_h)
+            if (cw, ch) != (tw, th):
+                tw, th = cw, ch
+                res_changed = True
+
+        if input_fps is not None and input_fps > 0:
+            cfps = max(15, min(240, int(input_fps)))
+            if cfps != tfps or self._fps_combo.currentData() != cfps:
+                tfps = cfps
+                fps_changed = True
+
+        if not res_changed and not fps_changed:
             return
-        self._apply_output_resolution_ui(tw, th)
-        self._commit_output_resolution(tw, th, reopen_if_running=True, maximize_crop=False)
-        self._status_left.setText(f"跟随输入: 输出分辨率已自动同步为 {tw}x{th}")
+
+        if res_changed:
+            self._apply_output_resolution_ui(tw, th)
+            self._commit_output_resolution(tw, th, reopen_if_running=False, maximize_crop=False)
+        if fps_changed:
+            tfps = self._apply_output_fps_ui(tfps)
+            self._cfg.out_fps = tfps
+
+        if self._vcam_running:
+            self._stop_vcam()
+            self._toggle_vcam()
+
+        self._status_left.setText(f"跟随输入: 输出已自动同步为 {tw}x{th} @ {tfps}fps")
 
     def _selected_ip(self) -> str:
         ip = self._ip_combo.currentData()
@@ -1049,6 +1108,7 @@ class MainWindow(QMainWindow):
         self._reacquire_cam_btn.setVisible(False)
         self._source_res_text = "-"
         self._last_source_size = (0, 0)
+        self._source_target_fps = 0
         self._set_remote_controls_enabled(False)
         self._reset_link_metrics_ui()
         self._remote_info_lbl.setText("连接手机后自动识别该镜头支持的分辨率、帧率与变焦范围")
@@ -1068,9 +1128,18 @@ class MainWindow(QMainWindow):
 
         self._connected_device = msg.device
         self._source_res_text = f"{msg.width}x{msg.height}"
+        if msg.fps > 0:
+            self._source_target_fps = int(msg.fps)
         self._apply_camera_preempted_ui(msg.camera_state == "preempted")
         self._update_proto_badge(msg.active_transport)
         self._populate_remote_capabilities(msg)
+        if self._cfg.aspect_mode == "match_input" and msg.fps > 0:
+            src = self._canvas._active_source_size()
+            self._sync_output_to_input(
+                src_w=src[0] if src is not None else None,
+                src_h=src[1] if src is not None else None,
+                input_fps=msg.fps,
+            )
         self._status_left.setText(
             f"已连接: {msg.device} ({msg.width}x{msg.height} @ {msg.fps}fps {msg.active_transport.upper()})"
         )
@@ -1262,11 +1331,15 @@ class MainWindow(QMainWindow):
                     self._source_res_text = f"{st.width}x{st.height}"
                     self._select_combo_value(self._remote_res_combo, (st.width, st.height))
                 if st.target_fps > 0:
+                    self._source_target_fps = int(st.target_fps)
                     self._select_combo_value(self._remote_fps_combo, st.target_fps)
                 if st.bitrate_kbps > 0:
                     self._select_combo_value(self._remote_br_combo, st.bitrate_kbps)
         finally:
             self._syncing_remote_ui = False
+
+        if st.target_fps > 0 and self._cfg.aspect_mode == "match_input":
+            self._sync_output_to_input(input_fps=st.target_fps)
 
     def _on_error(self, message: str) -> None:
         self._status_left.setText(f"流警告: {message}")
@@ -1689,7 +1762,7 @@ class MainWindow(QMainWindow):
         raw_h, raw_w = frame.shape[:2]
         eff_w, eff_h = (raw_h, raw_w) if ((total_rot // 90) % 2 == 1) else (raw_w, raw_h)
         if self._cfg.aspect_mode == "match_input":
-            self._sync_output_to_input_size(eff_w, eff_h)
+            self._sync_output_to_input(eff_w, eff_h, self._source_target_fps or None)
 
         with self._transform_lock:
             cfg = TransformConfig(
