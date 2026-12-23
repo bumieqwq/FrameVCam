@@ -23,6 +23,7 @@ data class CameraCapabilityProfile(
     val fpsOptions: List<Int>,
     val fpsByResolution: Map<String, List<Int>> = emptyMap(),
     val highSpeedFpsRangesByResolution: Map<String, List<Pair<Int, Int>>> = emptyMap(),
+    val vendorRegularFpsRangesByResolution: Map<String, List<Pair<Int, Int>>> = emptyMap(),
     val bitrateKbpsOptions: List<Int>,
     val zoomMin: Float,
     val zoomMax: Float,
@@ -46,7 +47,24 @@ data class CameraCapabilityProfile(
 
     fun maxRegularFps(): Int {
         val regular = fpsRanges.map { it.upper }.filter { it <= 60 }.maxOrNull() ?: 30
-        return regular.coerceIn(24, 60)
+        val vendor = vendorRegularFpsRangesByResolution.values.flatten()
+            .map { it.second }.filter { it <= 60 }.maxOrNull() ?: regular
+        return maxOf(regular, vendor).coerceIn(24, 60)
+    }
+
+    fun chooseRegularFpsRange(width: Int, height: Int, targetFps: Int): Range<Int> {
+        val standardSupports = fpsRanges.any { it.lower <= targetFps && it.upper >= targetFps }
+        if (!standardSupports) {
+            val vendor = vendorRegularFpsRangesByResolution["${width}x${height}"].orEmpty()
+            if (vendor.isNotEmpty()) {
+                vendor.firstOrNull { it.first == targetFps && it.second == targetFps }
+                    ?.let { return Range(it.first, it.second) }
+                vendor.filter { it.second == targetFps && it.first <= targetFps }
+                    .maxByOrNull { it.first }
+                    ?.let { return Range(it.first, it.second) }
+            }
+        }
+        return CameraCapabilities.chooseBestFpsRange(targetFps, fpsRanges)
     }
 
     /** Returns a copy with CONSTRAINED_HIGH_SPEED (>60 FPS) stripped after runtime HAL rejection. */
@@ -131,10 +149,16 @@ object CameraCapabilities {
             }
         }
 
+        // Probe extended regular-session high-FPS tables when exposed by device HAL
+        val streamBasedTable = readVendorIntArray(chars, "org.quic.camera2.streamBasedFPS.info.StreamBasedFPSTable")
+        val customHfrTable = readVendorIntArray(chars, "org.quic.camera2.customhfrfps.info.CustomHFRFpsTable")
+        val vendorRegularByRes = parseExtendedRegularFpsTables(streamBasedTable, customHfrTable)
+
         val fpsByRes = buildPerResolutionFpsMap(
             resolutions = resolutions,
             regularAeRanges = regularRangePairs,
             highSpeedRangesByRes = hsRangesByRes,
+            vendorRegularRangesByRes = vendorRegularByRes,
             encoderMaxFpsForSize = { w, h -> queryMaxAvcFpsForSize(w, h) },
         )
         val unionFps = fpsByRes.values.flatten().distinct().sorted()
@@ -161,6 +185,7 @@ object CameraCapabilities {
             fpsOptions = unionFps,
             fpsByResolution = fpsByRes,
             highSpeedFpsRangesByResolution = hsRangesByRes,
+            vendorRegularFpsRangesByResolution = vendorRegularByRes,
             bitrateKbpsOptions = STANDARD_BITRATES_KBPS,
             zoomMin = zoomMin,
             zoomMax = zoomMax,
@@ -172,27 +197,95 @@ object CameraCapabilities {
         )
     }
 
+    private fun readVendorIntArray(chars: CameraCharacteristics, keyName: String): IntArray? {
+        // First check standard/exposed keys list
+        try {
+            val matched = chars.keys.firstOrNull { it.name == keyName }
+            if (matched != null) {
+                @Suppress("UNCHECKED_CAST")
+                return chars.get(matched as CameraCharacteristics.Key<IntArray>)
+            }
+        } catch (_: Exception) {
+        }
+        // Query extended integer-array capability key when not listed in chars.keys
+        return try {
+            val ctor = CameraCharacteristics.Key::class.java.getConstructor(
+                String::class.java,
+                Class::class.java,
+            )
+            @Suppress("UNCHECKED_CAST")
+            val key = ctor.newInstance(keyName, IntArray::class.java) as CameraCharacteristics.Key<IntArray>
+            chars.get(key)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /**
+     * Parses extended stream-based FPS tables ([w, h, minFps, maxFps] tuples) and
+     * extended HFR tables ([w, h, maxFps, flags] tuples) for regular-session high FPS.
+     */
+    fun parseExtendedRegularFpsTables(
+        streamBasedTable: IntArray?,
+        customHfrTable: IntArray?,
+    ): Map<String, List<Pair<Int, Int>>> {
+        val out = LinkedHashMap<String, MutableList<Pair<Int, Int>>>()
+        if (streamBasedTable != null && streamBasedTable.size >= 4) {
+            var i = 0
+            while (i + 3 < streamBasedTable.size) {
+                val w = streamBasedTable[i]
+                val h = streamBasedTable[i + 1]
+                val lo = streamBasedTable[i + 2]
+                val hi = streamBasedTable[i + 3]
+                if (w > 0 && h > 0 && lo in 1..60 && hi in 31..60 && lo <= hi) {
+                    val list = out.getOrPut("${w}x${h}") { mutableListOf() }
+                    val pair = lo to hi
+                    if (pair !in list) list.add(pair)
+                }
+                i += 4
+            }
+        }
+        if (customHfrTable != null && customHfrTable.size >= 4) {
+            var i = 0
+            while (i + 3 < customHfrTable.size) {
+                val w = customHfrTable[i]
+                val h = customHfrTable[i + 1]
+                val hi = customHfrTable[i + 2]
+                if (w > 0 && h > 0 && hi in 31..60) {
+                    val list = out.getOrPut("${w}x${h}") { mutableListOf() }
+                    if ((hi to hi) !in list) list.add(hi to hi)
+                    if ((30 to hi) !in list) list.add(30 to hi)
+                }
+                i += 4
+            }
+        }
+        return out
+    }
+
     /**
      * Pure-Kotlin helper computing valid FPS options per resolution by combining regular AE ranges,
-     * high-speed video ranges, and hardware AVC encoder max FPS limits.
+     * extended regular FPS tables, high-speed video ranges, and hardware AVC encoder limits.
      */
     fun buildPerResolutionFpsMap(
         resolutions: List<VideoResolution>,
         regularAeRanges: List<Pair<Int, Int>>,
         highSpeedRangesByRes: Map<String, List<Pair<Int, Int>>>,
         encoderMaxFpsForSize: (Int, Int) -> Int,
+        vendorRegularRangesByRes: Map<String, List<Pair<Int, Int>>> = emptyMap(),
     ): Map<String, List<Int>> {
         val result = LinkedHashMap<String, List<Int>>()
         for (res in resolutions) {
             val key = "${res.width}x${res.height}"
             val encMax = encoderMaxFpsForSize(res.width, res.height).coerceAtLeast(30)
             val hsRanges = highSpeedRangesByRes[key].orEmpty()
+            val vendorRanges = vendorRegularRangesByRes[key].orEmpty()
             val valid = FPS_CANDIDATES.filter { target ->
                 if (target > encMax) return@filter false
                 val okRegular = regularAeRanges.any { (lo, hi) -> lo <= target && hi >= target }
+                val okVendorRegular = target <= 60 && vendorRanges.any { (lo, hi) -> lo <= target && hi >= target }
                 // High-speed sessions require exact upper-bound FPS match (e.g. [30,120] supports 120fps, not 90fps)
                 val okHighSpeed = hsRanges.any { (_, hi) -> hi == target }
-                okRegular || okHighSpeed
+                okRegular || okVendorRegular || okHighSpeed
             }
             result[key] = if (valid.isEmpty()) listOf(24, 30) else valid
         }
