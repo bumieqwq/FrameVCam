@@ -53,6 +53,10 @@ class CropCanvas(QWidget):
     def crop_rect(self) -> CropRect:
         return self._crop
 
+    @property
+    def has_frame(self) -> bool:
+        return self._qimage is not None
+
     def _active_aspect_ratio(self) -> float | None:
         if self._aspect_mode == "match_input":
             src = self._active_source_size()

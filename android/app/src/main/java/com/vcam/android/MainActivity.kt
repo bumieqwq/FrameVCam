@@ -211,7 +211,7 @@ class MainActivity : AppCompatActivity() {
         selectedWidth = prefs.streamWidth
         selectedHeight = prefs.streamHeight
         selectedFps = prefs.streamFps
-        selectedBitrateKbps = prefs.streamBitrateKbps
+        selectedBitrateKbps = CameraCapabilities.clampBitrateKbps(prefs.streamBitrateKbps)
         activeBitrateKbps = selectedBitrateKbps
         bitrateMode = prefs.bitrateMode
         transportMode = prefs.transportMode
@@ -222,7 +222,7 @@ class MainActivity : AppCompatActivity() {
         manualUiRotate = prefs.manualUiRotate
 
         abrController.configureBounds(
-            minKbps = (selectedBitrateKbps / 4).coerceIn(800, 2000),
+            minKbps = (selectedBitrateKbps / 4).coerceIn(800, 4000),
             maxKbps = selectedBitrateKbps,
             resetCurrent = true,
         )
@@ -409,7 +409,7 @@ class MainActivity : AppCompatActivity() {
         }
         activeBitrateKbps = selectedBitrateKbps
         abrController.configureBounds(
-            minKbps = (selectedBitrateKbps / 4).coerceIn(800, 2000),
+            minKbps = (selectedBitrateKbps / 4).coerceIn(800, 4000),
             maxKbps = selectedBitrateKbps,
             resetCurrent = true,
         )
@@ -443,8 +443,14 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     allowedFps.filter { it <= selectedFps }.maxOrNull() ?: allowedFps.last()
                 }
-                val recBr = CameraCapabilities.recommendedBitrateKbps(res.width, res.height, safeFps)
-                applyStreamSpecSelection(res.width, res.height, safeFps, recBr)
+                val nextBr = CameraCapabilities.resolveBitrateOnSpecChange(
+                    bitrateMode = bitrateMode,
+                    currentBitrateKbps = selectedBitrateKbps,
+                    width = res.width,
+                    height = res.height,
+                    fps = safeFps,
+                )
+                applyStreamSpecSelection(res.width, res.height, safeFps, nextBr)
             }
             binding.llResPills.addView(pill)
         }
@@ -454,8 +460,14 @@ class MainActivity : AppCompatActivity() {
             val active = (fps == selectedFps)
             val pill = makePillButton("$fps FPS", active) {
                 if (selectedFps == fps) return@makePillButton
-                val recBr = CameraCapabilities.recommendedBitrateKbps(selectedWidth, selectedHeight, fps)
-                applyStreamSpecSelection(selectedWidth, selectedHeight, fps, recBr)
+                val nextBr = CameraCapabilities.resolveBitrateOnSpecChange(
+                    bitrateMode = bitrateMode,
+                    currentBitrateKbps = selectedBitrateKbps,
+                    width = selectedWidth,
+                    height = selectedHeight,
+                    fps = fps,
+                )
+                applyStreamSpecSelection(selectedWidth, selectedHeight, fps, nextBr)
             }
             binding.llFpsPills.addView(pill)
         }
@@ -1161,13 +1173,13 @@ class MainActivity : AppCompatActivity() {
     private fun setBitrateMode(mode: String, bitrateKbps: Int) {
         val safeMode = if (mode == "manual") "manual" else "auto"
         bitrateMode = safeMode
-        selectedBitrateKbps = bitrateKbps.coerceIn(500, 30000)
+        selectedBitrateKbps = CameraCapabilities.clampBitrateKbps(bitrateKbps)
         activeBitrateKbps = selectedBitrateKbps
         prefs.bitrateMode = safeMode
         prefs.streamBitrateKbps = selectedBitrateKbps
 
         abrController.configureBounds(
-            minKbps = (selectedBitrateKbps / 4).coerceIn(800, 2000),
+            minKbps = (selectedBitrateKbps / 4).coerceIn(800, 4000),
             maxKbps = selectedBitrateKbps,
             resetCurrent = true,
         )
@@ -1193,6 +1205,7 @@ class MainActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------------ Streaming & Atomic Hot-Reconfig
     private fun applyStreamSpecSelection(width: Int, height: Int, fps: Int, bitrateKbps: Int) {
+        val safeBitrateKbps = CameraCapabilities.clampBitrateKbps(bitrateKbps)
         val action = CameraCapabilities.decideStreamReconfig(
             isStreaming = isStreaming && !cameraPreempted && encoder != null,
             curWidth = selectedWidth,
@@ -1202,23 +1215,23 @@ class MainActivity : AppCompatActivity() {
             newWidth = width,
             newHeight = height,
             newFps = fps,
-            newBitrateKbps = bitrateKbps,
+            newBitrateKbps = safeBitrateKbps,
         )
 
         selectedWidth = width
         selectedHeight = height
         selectedFps = fps
-        selectedBitrateKbps = bitrateKbps
-        activeBitrateKbps = bitrateKbps
+        selectedBitrateKbps = safeBitrateKbps
+        activeBitrateKbps = safeBitrateKbps
 
         prefs.streamWidth = width
         prefs.streamHeight = height
         prefs.streamFps = fps
-        prefs.streamBitrateKbps = bitrateKbps
+        prefs.streamBitrateKbps = safeBitrateKbps
 
         abrController.configureBounds(
-            minKbps = (bitrateKbps / 4).coerceIn(800, 2000),
-            maxKbps = bitrateKbps,
+            minKbps = (safeBitrateKbps / 4).coerceIn(800, 4000),
+            maxKbps = safeBitrateKbps,
             resetCurrent = true,
         )
 
@@ -1228,11 +1241,11 @@ class MainActivity : AppCompatActivity() {
 
         when (action) {
             CameraCapabilities.StreamReconfigAction.NO_OP -> {
-                Log.i("VCamField", "applyStreamSpecSelection NO_OP (already ${width}x${height}@${fps}fps ${bitrateKbps}kbps)")
+                Log.i("VCamField", "applyStreamSpecSelection NO_OP (already ${width}x${height}@${fps}fps ${safeBitrateKbps}kbps)")
                 pushStatusToPc(0.0)
             }
             CameraCapabilities.StreamReconfigAction.BITRATE_ONLY -> {
-                Log.i("VCamField", "applyStreamSpecSelection BITRATE_ONLY -> ${bitrateKbps}kbps (no session rebuild)")
+                Log.i("VCamField", "applyStreamSpecSelection BITRATE_ONLY -> ${safeBitrateKbps}kbps (no session rebuild)")
                 encoder?.updateBitrateBps(activeBitrateKbps * 1000)
                 pushStatusToPc(0.0)
             }

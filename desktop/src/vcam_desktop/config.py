@@ -23,6 +23,7 @@ class AppConfig:
     fit_mode: str = "letterbox"  # "letterbox", "stretch"
     rotation_deg: int = 0
     mirror_h: bool = False
+    vcam_mirror_h: bool = False
     eco_preview_fps: bool = False
     preferred_backend: str = "auto"  # "auto", "obs", "unitycapture"
     transport_mode: str = "auto"  # "auto", "udp", "tcp"
