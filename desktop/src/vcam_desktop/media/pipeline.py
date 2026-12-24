@@ -106,6 +106,34 @@ class TransformConfig:
         )
 
 
+def apply_output_mirror_to_config(
+    cfg: TransformConfig,
+    output_mirror_h: bool,
+) -> TransformConfig:
+    """Return a TransformConfig producing a post-crop horizontal mirror with zero extra passes.
+
+    Mathematically identical to ``flip_h(crop_and_resize(orient(src, rot, pre_mirror), crop))``
+    for both full-frame and off-center partial crops, as well as NVDEC ``hw_pre_cropped`` frames.
+    """
+    if not output_mirror_h:
+        return cfg
+    c = cfg.crop.clamped()
+    mirrored_crop = CropRect(
+        x=max(0.0, 1.0 - (c.x + c.w)),
+        y=c.y,
+        w=c.w,
+        h=c.h,
+    ).clamped()
+    return TransformConfig(
+        crop=mirrored_crop,
+        rotation_deg=cfg.rotation_deg,
+        mirror_h=not bool(cfg.mirror_h),
+        fit_mode=cfg.fit_mode,
+        out_width=cfg.out_width,
+        out_height=cfg.out_height,
+    )
+
+
 def unrotate_pixel_box(
     src_w: int,
     src_h: int,

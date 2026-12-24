@@ -44,7 +44,7 @@ class VcamTcpServer:
         host: str = "0.0.0.0",
         port: int = 9000,
         callbacks: ClientCallbacks | None = None,
-        heartbeat_timeout_sec: float = 10.0,
+        heartbeat_timeout_sec: float = 5.0,
         enable_udp: bool = True,
     ) -> None:
         self._host = host
@@ -276,8 +276,10 @@ class VcamTcpServer:
                     self._client_addr = ""
                     is_current = True
 
-            if is_current and self._callbacks.on_disconnected:
-                self._callbacks.on_disconnected(peer)
+            if is_current:
+                self._udp_server.clear_session()
+                if self._callbacks.on_disconnected:
+                    self._callbacks.on_disconnected(peer)
 
     def _handle_packet(self, pkt: Packet, sock: socket.socket) -> None:
         if pkt.msg_type == MsgType.HELLO:

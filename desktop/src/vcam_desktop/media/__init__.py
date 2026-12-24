@@ -16,13 +16,18 @@ from vcam_desktop.media.pipeline import (
     HwScaleSpec,
     LatestFrameBuffer,
     TransformConfig,
+    apply_output_mirror_to_config,
     apply_transform,
     compute_crop_pixel_size,
     compute_nvdec_hw_scale_spec,
     convert_rgb_to_vcam_format,
     unrotate_pixel_box,
 )
-from vcam_desktop.media.vcam_output import VirtualCamOutput, detect_available_backends
+from vcam_desktop.media.vcam_output import (
+    VirtualCamOutput,
+    backend_resolution_warning,
+    detect_available_backends,
+)
 
 __all__ = [
     "BaseH264Decoder",
@@ -38,7 +43,9 @@ __all__ = [
     "PyAvH264Decoder",
     "TransformConfig",
     "VirtualCamOutput",
+    "apply_output_mirror_to_config",
     "apply_transform",
+    "backend_resolution_warning",
     "compute_crop_pixel_size",
     "compute_nvdec_hw_scale_spec",
     "convert_rgb_to_vcam_format",

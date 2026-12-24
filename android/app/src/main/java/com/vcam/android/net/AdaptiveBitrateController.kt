@@ -68,7 +68,8 @@ class AdaptiveBitrateController(
             healthyTicks += 1
             if (healthyTicks >= 2) {
                 healthyTicks = 0
-                val step = ((maxBitrateKbps - minBitrateKbps) * 0.12).roundToInt().coerceIn(300, 1200)
+                val maxStep = (maxBitrateKbps / 8).coerceAtLeast(1200)
+                val step = ((maxBitrateKbps - minBitrateKbps) * 0.12).roundToInt().coerceIn(300, maxStep)
                 val next = ((currentBitrateKbps + step) / 100 * 100).coerceAtMost(maxBitrateKbps)
                 lastAdjustMs = nowMs
                 if (next != currentBitrateKbps) {

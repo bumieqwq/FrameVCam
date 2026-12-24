@@ -30,6 +30,17 @@ def preferred_native_format_for_backend(backend: str | None) -> list[str]:
     return ["rgb"]
 
 
+def backend_resolution_warning(backend: str | None, width: int, height: int) -> str | None:
+    """Warn when a virtual camera driver silently clips or blacks out unsupported dimensions."""
+    b = (backend or "").strip().lower()
+    if b == "unitycapture" and (int(width) > 1920 or int(height) > 1080):
+        return (
+            f"UnityCapture 驱动通常限制最大 1920x1080，当前 {int(width)}x{int(height)} "
+            "可能黑屏或裁切；2K/4K/竖屏输出请改选 obs 虚拟摄像头驱动。"
+        )
+    return None
+
+
 def build_missing_driver_help() -> str:
     if sys.platform == "darwin":
         dal_exists = MACOS_DAL_PLUGIN_PATH.exists()

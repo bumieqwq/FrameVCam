@@ -118,6 +118,29 @@ object CameraCapabilities {
 
     val FPS_CANDIDATES = listOf(24, 30, 60, 90, 120, 240)
     val STANDARD_BITRATES_KBPS = listOf(2000, 4000, 6000, 10000, 16000, 20000, 30000, 40000)
+    const val MIN_BITRATE_KBPS = 500
+    val MAX_BITRATE_KBPS: Int = STANDARD_BITRATES_KBPS.max()
+
+    fun clampBitrateKbps(bitrateKbps: Int): Int {
+        return bitrateKbps.coerceIn(MIN_BITRATE_KBPS, MAX_BITRATE_KBPS)
+    }
+
+    /**
+     * When the user switches resolution or FPS, preserve their manually selected bitrate
+     * (e.g. 40M) in manual mode; only apply auto-recommended bitrate in auto (ABR) mode.
+     */
+    fun resolveBitrateOnSpecChange(
+        bitrateMode: String,
+        currentBitrateKbps: Int,
+        width: Int,
+        height: Int,
+        fps: Int,
+    ): Int {
+        if (bitrateMode == "manual") {
+            return clampBitrateKbps(currentBitrateKbps)
+        }
+        return recommendedBitrateKbps(width, height, fps)
+    }
 
     fun probe(chars: CameraCharacteristics): CameraCapabilityProfile {
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)

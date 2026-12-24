@@ -44,6 +44,7 @@ class _QueuedUnit:
     codec_name: str = ""
     engine_name: str = ""
     hw_scale_spec: HwScaleSpec | None = None
+    generation: int = 0
 
 
 class DecodeWorker:
@@ -114,10 +115,13 @@ class DecodeWorker:
             self._cond.notify()
 
     def submit_reset(self) -> None:
+        # Advance FrameHub generation first so any frame mid-decode on the worker thread
+        # is atomically discarded and cannot resurrect a stale image after clear().
+        gen = self._hub.clear()
         with self._cond:
             self._queue.clear()
             self._awaiting_config_or_kf = True
-            self._queue.append(_QueuedUnit(kind="reset"))
+            self._queue.append(_QueuedUnit(kind="reset", generation=gen))
             self._cond.notify()
 
     def submit_codec(self, codec_name: str) -> None:
@@ -143,6 +147,7 @@ class DecodeWorker:
             self._cond.notify()
 
     def submit_frame(self, payload: bytes, rotation_deg: int, is_keyframe: bool) -> None:
+        gen = self._hub.generation
         with self._cond:
             # While switching codec or resetting stream, drop trailing non-keyframe P-frames cleanly
             if self._awaiting_config_or_kf and not is_keyframe:
@@ -173,6 +178,7 @@ class DecodeWorker:
                     payload=payload,
                     rotation_deg=rotation_deg,
                     is_keyframe=is_keyframe,
+                    generation=gen,
                 )
             )
             self._cond.notify()
@@ -221,22 +227,38 @@ class DecodeWorker:
                     self._awaiting_config_or_kf = False
                 continue
 
+            if unit.generation != self._hub.generation:
+                continue
+
             t0 = time.perf_counter()
             decoded = self._decoder.decode_video_frame(unit.payload)
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             if decoded is not None:
+                if isinstance(decoded, np.ndarray):
+                    seq = self._hub.publish_if_generation(
+                        unit.generation,
+                        rgb_frame=decoded,
+                        av_frame=None,
+                        stream_rotation=unit.rotation_deg,
+                    )
+                else:
+                    seq = self._hub.publish_if_generation(
+                        unit.generation,
+                        rgb_frame=None,
+                        av_frame=decoded,
+                        stream_rotation=unit.rotation_deg,
+                    )
+                if seq is None:
+                    # Session was cleared/disconnected while this frame was mid-decode; discard cleanly
+                    continue
                 with self._cond:
                     self._awaiting_config_or_kf = False
                     self._decode_ms_samples.append(elapsed_ms)
                     self._decoded_total += 1
                 self._keyframe_fail_streak = 0
-                if isinstance(decoded, np.ndarray):
-                    seq = self._hub.publish(rgb_frame=decoded, av_frame=None, stream_rotation=unit.rotation_deg)
-                else:
-                    seq = self._hub.publish(rgb_frame=None, av_frame=decoded, stream_rotation=unit.rotation_deg)
                 if self._on_frame_decoded is not None:
                     self._on_frame_decoded(seq)
-            elif unit.is_keyframe:
+            elif unit.is_keyframe and unit.generation == self._hub.generation:
                 self._keyframe_fail_streak += 1
                 # First try cascading decoder engine (Rust HW -> Rust SW -> PyAV compat) before downgrading codec
                 if self._keyframe_fail_streak >= 3 and hasattr(self._decoder, "fallback_to_next_engine"):
@@ -258,11 +280,13 @@ class DecodeWorker:
 
 
 class FrameHub:
-    """Single-slot latest-frame hub with multi-consumer transform & format caching."""
+    """Single-slot latest-frame hub with multi-consumer transform caching, generation fencing, and wakeup."""
 
     def __init__(self) -> None:
         self._buf = LatestFrameBuffer()
         self._cache_lock = threading.Lock()
+        self._state_cond = threading.Condition(self._cache_lock)
+        self._generation: int = 0
         self._cache_seq: int = -1
         self._rgb_cache: dict[tuple, np.ndarray] = {}
         self._vcam_cache: dict[tuple, np.ndarray] = {}
@@ -270,6 +294,11 @@ class FrameHub:
         self._transform_hits = 0
         self._transform_misses = 0
         self._transform_ms_samples: deque[float] = deque(maxlen=120)
+
+    @property
+    def generation(self) -> int:
+        with self._cache_lock:
+            return self._generation
 
     @property
     def cache_stats(self) -> tuple[int, int]:
@@ -295,21 +324,52 @@ class FrameHub:
         av_frame: Any | None,
         stream_rotation: int = 0,
     ) -> int:
-        seq = self._buf.put(rgb_frame, stream_rotation=stream_rotation, av_frame=av_frame)
-        with self._cache_lock:
+        with self._state_cond:
+            seq = self._buf.put(rgb_frame, stream_rotation=stream_rotation, av_frame=av_frame)
             self._cache_seq = seq
             self._rgb_cache.clear()
             self._vcam_cache.clear()
             self._oriented_cache.clear()
-        return seq
+            self._state_cond.notify_all()
+            return seq
 
-    def clear(self) -> None:
-        self._buf.clear()
-        with self._cache_lock:
+    def publish_if_generation(
+        self,
+        expected_generation: int,
+        rgb_frame: np.ndarray | None,
+        av_frame: Any | None,
+        stream_rotation: int = 0,
+    ) -> int | None:
+        """Atomically publish only if generation still matches; drops stale post-disconnect frames."""
+        with self._state_cond:
+            if self._generation != expected_generation:
+                return None
+            seq = self._buf.put(rgb_frame, stream_rotation=stream_rotation, av_frame=av_frame)
+            self._cache_seq = seq
+            self._rgb_cache.clear()
+            self._vcam_cache.clear()
+            self._oriented_cache.clear()
+            self._state_cond.notify_all()
+            return seq
+
+    def clear(self) -> int:
+        """Clear latest frame and caches while advancing generation to fence out in-flight decodes."""
+        with self._state_cond:
+            self._generation += 1
+            self._buf.clear()
             self._cache_seq = -1
             self._rgb_cache.clear()
             self._vcam_cache.clear()
             self._oriented_cache.clear()
+            self._state_cond.notify_all()
+            return self._generation
+
+    def wait_for_frame(self, last_seq: int, timeout: float = 0.25) -> tuple[int, bool]:
+        """Event-driven wait for a newer frame or clear(). Returns ``(current_seq, has_frame)``."""
+        with self._state_cond:
+            if self._cache_seq == last_seq:
+                self._state_cond.wait(timeout=max(0.001, float(timeout)))
+            return self._cache_seq, self._cache_seq >= 0
 
     def latest_meta(self) -> tuple[int, tuple[int, int] | None, int]:
         """Return `(seq, (raw_w, raw_h) or None, stream_rotation)` without triggering RGB conversion."""
