@@ -73,6 +73,28 @@ def is_obs_plugin_installed() -> bool:
     return obs_plugin_install_target().is_file()
 
 
+def _macos_plugin_info_plist() -> str:
+    return """<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleExecutable</key>
+    <string>vcam-obs</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.vcam.obs-plugin</string>
+    <key>CFBundleName</key>
+    <string>vcam-obs</string>
+    <key>CFBundlePackageType</key>
+    <string>BNDL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.10.0</string>
+    <key>CFBundleVersion</key>
+    <string>0.10.0</string>
+</dict>
+</plist>
+"""
+
+
 def install_obs_plugin(source_binary: Path | None = None) -> tuple[bool, str]:
     """Copy `vcam_obs` plugin into OBS Studio's plugin discovery directory."""
     src = source_binary or find_built_obs_plugin_binary()
@@ -82,6 +104,10 @@ def install_obs_plugin(source_binary: Path | None = None) -> tuple[bool, str]:
     try:
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
+        if sys.platform == "darwin":
+            os.chmod(dst, 0o755)
+            plist_path = dst.parents[1] / "Info.plist"
+            plist_path.write_text(_macos_plugin_info_plist(), encoding="utf-8")
         return True, f"已安装 OBS 直连插件至 {dst}（重启 OBS 后在来源中添加「VCam Direct (Shared Memory)」即可）。"
     except PermissionError as exc:
         return False, f"权限不足，无法写入 {dst}（请以管理员运行或手动复制 {src}）：{exc}"

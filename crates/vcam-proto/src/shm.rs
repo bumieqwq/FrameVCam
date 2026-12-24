@@ -292,6 +292,10 @@ mod os_shm {
     const O_CREAT: c_int = 0x0200;
     #[cfg(not(target_os = "macos"))]
     const O_CREAT: c_int = 0x0040;
+    #[cfg(target_os = "macos")]
+    const O_EXCL: c_int = 0x0800;
+    #[cfg(not(target_os = "macos"))]
+    const O_EXCL: c_int = 0x0080;
 
     const PROT_READ: c_int = 1;
     const PROT_WRITE: c_int = 2;
@@ -299,7 +303,7 @@ mod os_shm {
     const MAP_FAILED: *mut c_void = (-1isize) as *mut c_void;
 
     extern "C" {
-        fn shm_open(name: *const c_char, oflag: c_int, mode: u32) -> c_int;
+        fn shm_open(name: *const c_char, oflag: c_int, ...) -> c_int;
         fn ftruncate(fd: c_int, length: i64) -> c_int;
         fn mmap(
             addr: *mut c_void,
@@ -342,16 +346,25 @@ mod os_shm {
     impl ShmMapping {
         pub fn create_or_open(name: &str, len: usize) -> io::Result<Self> {
             let cname = to_posix_name(name)?;
-            let fd = unsafe { shm_open(cname.as_ptr(), O_CREAT | O_RDWR, 0o600) };
-            if fd < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if unsafe { ftruncate(fd, len as i64) } != 0 {
-                let err = io::Error::last_os_error();
-                unsafe {
-                    close(fd);
+            // Create exclusively first so ftruncate runs only once (macOS returns EINVAL on repeated ftruncate)
+            let mut fd = unsafe { shm_open(cname.as_ptr(), O_CREAT | O_EXCL | O_RDWR, 0o600u32) };
+            if fd >= 0 {
+                if unsafe { ftruncate(fd, len as i64) } != 0 {
+                    let err = io::Error::last_os_error();
+                    unsafe {
+                        close(fd);
+                    }
+                    return Err(err);
                 }
-                return Err(err);
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::AlreadyExists {
+                    return Err(err);
+                }
+                fd = unsafe { shm_open(cname.as_ptr(), O_RDWR, 0u32) };
+                if fd < 0 {
+                    return Err(io::Error::last_os_error());
+                }
             }
             let view = unsafe {
                 mmap(
@@ -377,7 +390,7 @@ mod os_shm {
 
         pub fn open_readonly(name: &str, len: usize) -> io::Result<Self> {
             let cname = to_posix_name(name)?;
-            let fd = unsafe { shm_open(cname.as_ptr(), O_RDONLY, 0o600) };
+            let fd = unsafe { shm_open(cname.as_ptr(), O_RDONLY, 0u32) };
             if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
