@@ -154,3 +154,49 @@ def test_hevc_end_to_end_decode_and_mpegts_0x24_muxing() -> None:
     dec.close()
     assert len(decoded) >= 3
     assert decoded[-1].width == 320 and decoded[-1].height == 240
+
+
+def test_hot_switch_stale_packets_never_downgrade_hw_decoder() -> None:
+    """Issue #1 regression: stale H.264 packets arriving after switching to HEVC must NOT poison HW decode."""
+    if "libx265" not in av.codecs_available:
+        return
+    enc = av.CodecContext.create("libx265", "w")
+    enc.width, enc.height = 320, 240
+    enc.pix_fmt = "yuv420p"
+    enc.time_base = Fraction(1, 30)
+    enc.gop_size = 15
+    enc.options = {"preset": "ultrafast", "tune": "zerolatency", "x265-params": "log-level=none:repeat-headers=1:bframes=0"}
+    enc.open()
+    cfg = bytes(enc.extradata or b"")
+    hevc_pkts: list[bytes] = []
+    for i in range(6):
+        arr = np.full((240, 320, 3), (40 + i * 25, 110, 170), dtype=np.uint8)
+        vf = av.VideoFrame.from_ndarray(arr, format="rgb24").reformat(format="yuv420p")
+        vf.pts = i
+        for p in enc.encode(vf):
+            if bytes(p):
+                hevc_pkts.append(bytes(p))
+
+    dec = PyAvH264Decoder(prefer_hw=True, codec_name="h264")
+    had_hw = dec.is_hwaccel
+    dec.set_codec("hevc")
+    was_hw_hevc = dec.is_hwaccel
+
+    # Feed 5 stale H.264 SPS/IDR/P packets before HEVC config arrives
+    stale_h264_sps = b"\x00\x00\x00\x01\x67\x42\xc0\x1e\xaa\xbb"
+    stale_h264_idr = b"\x00\x00\x00\x01\x65\x88\x84\x21\x11\x22"
+    stale_h264_p = b"\x00\x00\x00\x01\x41\x9a\x22\x10\x33\x44"
+    dec.configure(stale_h264_sps)
+    for stale in (stale_h264_idr, stale_h264_p, stale_h264_p, stale_h264_idr, stale_h264_p):
+        assert dec.decode_video_frame(stale) is None
+
+    # Must STILL be hardware-accelerated (no false fallback to sw(hevc))!
+    if was_hw_hevc:
+        assert dec.is_hwaccel is True, f"False HW->SW downgrade triggered: {dec.active_backend}"
+    dec.configure(cfg, 320, 240)
+    decoded = [f for nalu in hevc_pkts if (f := dec.decode_video_frame(nalu)) is not None]
+    assert len(decoded) >= 4
+    if was_hw_hevc:
+        assert dec.is_hwaccel is True
+    dec.close()
+    _ = had_hw

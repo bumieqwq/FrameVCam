@@ -1193,6 +1193,18 @@ class MainActivity : AppCompatActivity() {
 
     // ------------------------------------------------------------------ Streaming & Atomic Hot-Reconfig
     private fun applyStreamSpecSelection(width: Int, height: Int, fps: Int, bitrateKbps: Int) {
+        val action = CameraCapabilities.decideStreamReconfig(
+            isStreaming = isStreaming && !cameraPreempted && encoder != null,
+            curWidth = selectedWidth,
+            curHeight = selectedHeight,
+            curFps = selectedFps,
+            curBitrateKbps = selectedBitrateKbps,
+            newWidth = width,
+            newHeight = height,
+            newFps = fps,
+            newBitrateKbps = bitrateKbps,
+        )
+
         selectedWidth = width
         selectedHeight = height
         selectedFps = fps
@@ -1214,10 +1226,23 @@ class MainActivity : AppCompatActivity() {
         currentProfile?.let { rebuildSettingsPills(it) }
         updateSpecPillText()
 
-        if (isStreaming && !cameraPreempted) {
-            hotReconfigureStream(width, height, fps, activeBitrateKbps)
-        } else {
-            cameraEngine.reconfigureStreaming(width, height, fps, null)
+        when (action) {
+            CameraCapabilities.StreamReconfigAction.NO_OP -> {
+                Log.i("VCamField", "applyStreamSpecSelection NO_OP (already ${width}x${height}@${fps}fps ${bitrateKbps}kbps)")
+                pushStatusToPc(0.0)
+            }
+            CameraCapabilities.StreamReconfigAction.BITRATE_ONLY -> {
+                Log.i("VCamField", "applyStreamSpecSelection BITRATE_ONLY -> ${bitrateKbps}kbps (no session rebuild)")
+                encoder?.updateBitrateBps(activeBitrateKbps * 1000)
+                pushStatusToPc(0.0)
+            }
+            CameraCapabilities.StreamReconfigAction.FULL_RECONFIG -> {
+                if (isStreaming && !cameraPreempted) {
+                    hotReconfigureStream(width, height, fps, activeBitrateKbps)
+                } else {
+                    cameraEngine.reconfigureStreaming(width, height, fps, null)
+                }
+            }
         }
     }
 

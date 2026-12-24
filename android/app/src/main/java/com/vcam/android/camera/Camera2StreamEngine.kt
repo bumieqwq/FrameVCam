@@ -21,6 +21,7 @@ import android.os.SystemClock
 import android.util.Log
 import android.util.Size
 import android.view.Surface
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Race-free Camera2 engine backed by TextureView SurfaceTexture:
@@ -45,6 +46,7 @@ class Camera2StreamEngine(
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var requestBuilder: CaptureRequest.Builder? = null
+    private val sessionGeneration = AtomicLong(0L)
 
     private var previewTexture: SurfaceTexture? = null
     private var previewSurface: Surface? = null
@@ -588,20 +590,30 @@ class Camera2StreamEngine(
         }
 
         try {
+            val gen = sessionGeneration.incrementAndGet()
             captureSession?.close()
             captureSession = null
             configuringHighSpeed = useHighSpeed
 
             val callback = object : CameraCaptureSession.StateCallback() {
                 override fun onConfigured(session: CameraCaptureSession) {
+                    if (gen != sessionGeneration.get() || cameraDevice == null) {
+                        try {
+                            session.close()
+                        } catch (_: Exception) {
+                        }
+                        return
+                    }
                     configuringHighSpeed = false
-                    if (cameraDevice == null) return
                     captureSession = session
                     onMinimapModeChanged(mini != null, minimapBufferSize)
-                    updateRepeatingRequestInternal()
+                    updateRepeatingRequestInternal(expectedGen = gen)
                 }
 
                 override fun onConfigureFailed(session: CameraCaptureSession) {
+                    if (gen != sessionGeneration.get()) {
+                        return
+                    }
                     configuringHighSpeed = false
                     if (useHighSpeed) {
                         triggerHighSpeedFallbackOnce("High-speed session rejected by HAL at ${targetFps}fps")
@@ -741,7 +753,8 @@ class Camera2StreamEngine(
         }
     }
 
-    private fun updateRepeatingRequestInternal() {
+    private fun updateRepeatingRequestInternal(expectedGen: Long? = null) {
+        if (expectedGen != null && expectedGen != sessionGeneration.get()) return
         val session = captureSession ?: return
         val builder = requestBuilder ?: return
         val handler = bgHandler ?: return
@@ -818,6 +831,7 @@ class Camera2StreamEngine(
     }
 
     private fun closeCameraInternal() {
+        sessionGeneration.incrementAndGet()
         try {
             captureSession?.close()
         } catch (_: Exception) {

@@ -36,11 +36,12 @@ logger = logging.getLogger(__name__)
 
 @dataclass(slots=True)
 class _QueuedUnit:
-    kind: str  # "config" | "frame" | "reset" | "codec"
+    kind: str  # "config" | "frame" | "reset" | "codec" | "engine"
     payload: bytes = b""
     rotation_deg: int = 0
     is_keyframe: bool = False
     codec_name: str = ""
+    engine_name: str = ""
 
 
 class DecodeWorker:
@@ -52,12 +53,14 @@ class DecodeWorker:
         frame_hub: FrameHub,
         on_frame_decoded: Callable[[int], None] | None = None,
         on_decode_error_streak: Callable[[str, int], None] | None = None,
+        on_engine_fallback: Callable[[str, str, str], None] | None = None,
         max_queue: int = 4,
     ) -> None:
         self._decoder = decoder
         self._hub = frame_hub
         self._on_frame_decoded = on_frame_decoded
         self._on_decode_error_streak = on_decode_error_streak
+        self._on_engine_fallback = on_engine_fallback
         self._max_queue = max(2, int(max_queue))
 
         self._cond = threading.Condition()
@@ -66,6 +69,7 @@ class DecodeWorker:
         self._thread: threading.Thread | None = None
         self._dropped_frames = 0
         self._keyframe_fail_streak = 0
+        self._awaiting_config_or_kf = False
         self._decode_ms_samples: deque[float] = deque(maxlen=120)
         self._decoded_total = 0
 
@@ -110,17 +114,29 @@ class DecodeWorker:
     def submit_reset(self) -> None:
         with self._cond:
             self._queue.clear()
+            self._awaiting_config_or_kf = True
             self._queue.append(_QueuedUnit(kind="reset"))
             self._cond.notify()
 
     def submit_codec(self, codec_name: str) -> None:
         with self._cond:
             self._queue.clear()
+            self._awaiting_config_or_kf = True
             self._queue.append(_QueuedUnit(kind="codec", codec_name=codec_name))
+            self._cond.notify()
+
+    def submit_engine(self, engine_name: str) -> None:
+        with self._cond:
+            self._queue.clear()
+            self._awaiting_config_or_kf = True
+            self._queue.append(_QueuedUnit(kind="engine", engine_name=engine_name))
             self._cond.notify()
 
     def submit_frame(self, payload: bytes, rotation_deg: int, is_keyframe: bool) -> None:
         with self._cond:
+            # While switching codec or resetting stream, drop trailing non-keyframe P-frames cleanly
+            if self._awaiting_config_or_kf and not is_keyframe:
+                return
             # Cap latency: if backlog exceeds max_queue, evict oldest non-keyframe P-frame first
             frame_items = sum(1 for item in self._queue if item.kind == "frame")
             if frame_items >= self._max_queue:
@@ -168,8 +184,17 @@ class DecodeWorker:
                 self._decoder.set_codec(unit.codec_name)
                 self._keyframe_fail_streak = 0
                 continue
+            if unit.kind == "engine":
+                if hasattr(self._decoder, "set_engine"):
+                    actual_eng, fb_reason = self._decoder.set_engine(unit.engine_name)
+                    if fb_reason and self._on_engine_fallback is not None:
+                        self._on_engine_fallback(unit.engine_name, actual_eng, fb_reason)
+                self._keyframe_fail_streak = 0
+                continue
             if unit.kind == "config":
                 self._decoder.configure(unit.payload)
+                with self._cond:
+                    self._awaiting_config_or_kf = False
                 continue
 
             t0 = time.perf_counter()
@@ -177,6 +202,7 @@ class DecodeWorker:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
             if decoded is not None:
                 with self._cond:
+                    self._awaiting_config_or_kf = False
                     self._decode_ms_samples.append(elapsed_ms)
                     self._decoded_total += 1
                 self._keyframe_fail_streak = 0
@@ -188,6 +214,21 @@ class DecodeWorker:
                     self._on_frame_decoded(seq)
             elif unit.is_keyframe:
                 self._keyframe_fail_streak += 1
+                # First try cascading decoder engine (Rust HW -> Rust SW -> PyAV compat) before downgrading codec
+                if self._keyframe_fail_streak >= 3 and hasattr(self._decoder, "fallback_to_next_engine"):
+                    fb = self._decoder.fallback_to_next_engine(
+                        f"{self._decoder.codec_name} 连续 {self._keyframe_fail_streak} 个关键帧解码失败"
+                    )
+                    if fb is not None:
+                        prev_eng, next_eng = fb
+                        self._keyframe_fail_streak = 0
+                        if self._on_engine_fallback is not None:
+                            self._on_engine_fallback(
+                                prev_eng,
+                                next_eng,
+                                f"{self._decoder.codec_name} 解码异常自动降级",
+                            )
+                        continue
                 if self._on_decode_error_streak is not None:
                     self._on_decode_error_streak(self._decoder.codec_name, self._keyframe_fail_streak)
 
