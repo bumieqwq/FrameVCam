@@ -1,7 +1,7 @@
 //! PyO3 native extension module (`vcam_core`) — GIL-free protocol, FEC, TS mux, ADB 5037, and SIMD pixel ops.
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use numpy::{ndarray::Array3, PyArray1, PyArray3, PyReadonlyArray3, PyUntypedArrayMethods};
 use pyo3::buffer::PyBuffer;
@@ -9,15 +9,17 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
-use vcam_media_native::{NativeMediaSession, NativeTransformParams, NativeVideoDecoder};
+use vcam_media_native::{
+    DecodedFrame, HwCropResizeSpec, NativeMediaSession, NativeTransformParams, NativeVideoDecoder,
+};
 use vcam_proto::adb::AdbClient;
 use vcam_proto::framing::{
     pack_frame, pack_heartbeat_echo, parse_heartbeat_echo, FrameParser, MsgType, MAX_PAYLOAD_SIZE,
 };
 use vcam_proto::mpegts::RawVideoTsMuxer;
 use vcam_proto::pixel::{
-    convert_rgb24_to_format, nv12_to_rgb24_simd, transform_rgb24_simd, yuv420p_to_rgb24_simd,
-    CropSpec, OutputPixelFormat,
+    convert_rgb24_to_format, nv12_to_rgb24_simd, pixel_thread_count, transform_nv12_simd,
+    transform_rgb24_simd, yuv420p_to_rgb24_simd, CropSpec, OutputPixelFormat,
 };
 use vcam_proto::udp::{fragment_udp_frame, RsFecBlock, UdpMediaAssembler};
 
@@ -489,6 +491,261 @@ fn rust_nv12_planes_to_rgb24<'py>(
     Ok(PyArray3::from_owned_array(py, arr))
 }
 
+/// Zero-copy PyBuffer borrow of PyAV NV12 planes -> direct multi-core Rayon YUV crop/rotate/resize -> RGB24.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn rust_transform_nv12_to_rgb24<'py>(
+    py: Python<'py>,
+    y_buf: PyBuffer<u8>,
+    uv_buf: PyBuffer<u8>,
+    y_stride: usize,
+    uv_stride: usize,
+    src_w: usize,
+    src_h: usize,
+    crop_x: f32,
+    crop_y: f32,
+    crop_w: f32,
+    crop_h: f32,
+    rotation_deg: u16,
+    mirror_h: bool,
+    stretch: bool,
+    out_w: usize,
+    out_h: usize,
+) -> PyResult<Bound<'py, PyArray3<u8>>> {
+    if !y_buf.is_c_contiguous() || !uv_buf.is_c_contiguous() {
+        return Err(PyValueError::new_err("NV12 plane buffers must be contiguous"));
+    }
+    let y_ptr = y_buf.buf_ptr() as usize;
+    let y_len = y_buf.len_bytes();
+    let uv_ptr = uv_buf.buf_ptr() as usize;
+    let uv_len = uv_buf.len_bytes();
+    let crop = CropSpec {
+        x: crop_x,
+        y: crop_y,
+        w: crop_w,
+        h: crop_h,
+    };
+    let eff_w = (out_w.max(16)) & !1;
+    let eff_h = (out_h.max(16)) & !1;
+
+    let rgb = py
+        .allow_threads(|| {
+            let y = unsafe { std::slice::from_raw_parts(y_ptr as *const u8, y_len) };
+            let uv = unsafe { std::slice::from_raw_parts(uv_ptr as *const u8, uv_len) };
+            transform_nv12_simd(
+                y,
+                uv,
+                y_stride,
+                uv_stride,
+                src_w,
+                src_h,
+                crop,
+                rotation_deg,
+                mirror_h,
+                stretch,
+                eff_w,
+                eff_h,
+                OutputPixelFormat::Rgb24,
+            )
+        })
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+
+    let arr = Array3::from_shape_vec((eff_h, eff_w, 3), rgb)
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    Ok(PyArray3::from_owned_array(py, arr))
+}
+
+/// Zero-copy PyBuffer borrow of PyAV NV12 planes -> direct multi-core Rayon YUV crop/rotate/resize -> NV12/UYVY.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+fn rust_transform_nv12_to_vcam<'py>(
+    py: Python<'py>,
+    y_buf: PyBuffer<u8>,
+    uv_buf: PyBuffer<u8>,
+    y_stride: usize,
+    uv_stride: usize,
+    src_w: usize,
+    src_h: usize,
+    crop_x: f32,
+    crop_y: f32,
+    crop_w: f32,
+    crop_h: f32,
+    rotation_deg: u16,
+    mirror_h: bool,
+    stretch: bool,
+    out_w: usize,
+    out_h: usize,
+    pixel_format: &str,
+) -> PyResult<Bound<'py, PyArray1<u8>>> {
+    if !y_buf.is_c_contiguous() || !uv_buf.is_c_contiguous() {
+        return Err(PyValueError::new_err("NV12 plane buffers must be contiguous"));
+    }
+    let y_ptr = y_buf.buf_ptr() as usize;
+    let y_len = y_buf.len_bytes();
+    let uv_ptr = uv_buf.buf_ptr() as usize;
+    let uv_len = uv_buf.len_bytes();
+    let crop = CropSpec {
+        x: crop_x,
+        y: crop_y,
+        w: crop_w,
+        h: crop_h,
+    };
+    let fmt = OutputPixelFormat::parse(pixel_format);
+
+    let out = py
+        .allow_threads(|| {
+            let y = unsafe { std::slice::from_raw_parts(y_ptr as *const u8, y_len) };
+            let uv = unsafe { std::slice::from_raw_parts(uv_ptr as *const u8, uv_len) };
+            transform_nv12_simd(
+                y,
+                uv,
+                y_stride,
+                uv_stride,
+                src_w,
+                src_h,
+                crop,
+                rotation_deg,
+                mirror_h,
+                stretch,
+                out_w,
+                out_h,
+                fmt,
+            )
+        })
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
+
+    Ok(PyArray1::from_vec(py, out))
+}
+
+/// Zero-4K-RGB native YUV/NV12 frame handle backed by Rust's zero-page-fault `PlanePool`.
+/// Allows `DecodeWorker` and consumer threads (VCam / Preview / OBS) to run truly concurrently:
+/// decode releases the handle immediately while consumers run GIL-free Rayon YUV transforms on it.
+#[pyclass(name = "RustDecodedFrame")]
+struct PyDecodedFrame {
+    inner: Arc<DecodedFrame>,
+}
+
+#[pymethods]
+impl PyDecodedFrame {
+    #[getter]
+    fn width(&self) -> usize {
+        self.inner.width
+    }
+
+    #[getter]
+    fn height(&self) -> usize {
+        self.inner.height
+    }
+
+    #[getter]
+    fn format(&self) -> &'static str {
+        self.inner.format.as_str()
+    }
+
+    #[getter]
+    fn hw_pre_cropped(&self) -> bool {
+        self.inner.hw_pre_cropped
+    }
+
+    #[getter]
+    fn hw_pre_resized(&self) -> bool {
+        self.inner.hw_pre_resized
+    }
+
+    /// Direct YUV/NV12 multi-core Rayon crop/resize/rotate -> compact RGB24 `(H, W, 3)` ndarray.
+    #[allow(clippy::too_many_arguments)]
+    fn transform_rgb24<'py>(
+        &self,
+        py: Python<'py>,
+        crop_x: f32,
+        crop_y: f32,
+        crop_w: f32,
+        crop_h: f32,
+        rotation_deg: u16,
+        mirror_h: bool,
+        stretch: bool,
+        out_w: usize,
+        out_h: usize,
+    ) -> PyResult<Bound<'py, PyArray3<u8>>> {
+        let frame = Arc::clone(&self.inner);
+        let crop = CropSpec {
+            x: crop_x,
+            y: crop_y,
+            w: crop_w,
+            h: crop_h,
+        };
+        let eff_w = (out_w.max(16)) & !1;
+        let eff_h = (out_h.max(16)) & !1;
+        let rgb = py
+            .allow_threads(|| {
+                frame.transform_simd(
+                    crop,
+                    rotation_deg,
+                    mirror_h,
+                    stretch,
+                    eff_w,
+                    eff_h,
+                    OutputPixelFormat::Rgb24,
+                )
+            })
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let arr = Array3::from_shape_vec((eff_h, eff_w, 3), rgb)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(PyArray3::from_owned_array(py, arr))
+    }
+
+    /// Direct YUV/NV12 multi-core Rayon crop/resize/rotate -> packed `nv12` / `uyvy` uint8 buffer.
+    #[allow(clippy::too_many_arguments)]
+    fn transform_to_vcam<'py>(
+        &self,
+        py: Python<'py>,
+        crop_x: f32,
+        crop_y: f32,
+        crop_w: f32,
+        crop_h: f32,
+        rotation_deg: u16,
+        mirror_h: bool,
+        stretch: bool,
+        out_w: usize,
+        out_h: usize,
+        pixel_format: &str,
+    ) -> PyResult<Bound<'py, PyArray1<u8>>> {
+        let frame = Arc::clone(&self.inner);
+        let crop = CropSpec {
+            x: crop_x,
+            y: crop_y,
+            w: crop_w,
+            h: crop_h,
+        };
+        let fmt = OutputPixelFormat::parse(pixel_format);
+        let out = py
+            .allow_threads(|| {
+                frame.transform_simd(crop, rotation_deg, mirror_h, stretch, out_w, out_h, fmt)
+            })
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(PyArray1::from_vec(py, out))
+    }
+
+    /// Full-resolution SIMD conversion to RGB24 `(H, W, 3)` ndarray (used only when raw RGB is explicitly needed).
+    fn to_rgb24<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray3<u8>>> {
+        let frame = Arc::clone(&self.inner);
+        let (h, w) = (frame.height, frame.width);
+        let rgb = py
+            .allow_threads(|| frame.to_rgb24_simd())
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        let arr = Array3::from_shape_vec((h, w, 3), rgb)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(PyArray3::from_owned_array(py, arr))
+    }
+
+    /// Zero-color-matrix packed NV12 bytes.
+    fn to_nv12<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u8>> {
+        let frame = Arc::clone(&self.inner);
+        let nv12 = py.allow_threads(|| frame.to_packed_nv12());
+        PyArray1::from_vec(py, nv12)
+    }
+}
+
 #[pyclass(name = "RustNativeDecoder")]
 struct PyNativeDecoder {
     inner: Mutex<NativeVideoDecoder>,
@@ -535,6 +792,51 @@ impl PyNativeDecoder {
         Ok(g.ffmpeg_version().to_string())
     }
 
+    #[getter]
+    fn is_hw_scale_active(&self) -> PyResult<bool> {
+        let g = self.inner.lock().map_err(|_| PyRuntimeError::new_err("decoder lock poisoned"))?;
+        Ok(g.is_hw_scale_active())
+    }
+
+    #[getter]
+    fn supports_hw_crop_resize(&self) -> PyResult<bool> {
+        let g = self.inner.lock().map_err(|_| PyRuntimeError::new_err("decoder lock poisoned"))?;
+        Ok(g.supports_hw_crop_resize())
+    }
+
+    fn set_hw_crop_resize(
+        &self,
+        py: Python<'_>,
+        crop_top: usize,
+        crop_bottom: usize,
+        crop_left: usize,
+        crop_right: usize,
+        out_w: usize,
+        out_h: usize,
+    ) -> PyResult<bool> {
+        let spec = HwCropResizeSpec {
+            crop_top,
+            crop_bottom,
+            crop_left,
+            crop_right,
+            out_w,
+            out_h,
+        };
+        py.allow_threads(|| -> Result<bool, String> {
+            let mut g = self.inner.lock().map_err(|_| "decoder lock poisoned".to_string())?;
+            g.set_hw_crop_resize(Some(spec)).map_err(|e| e.to_string())
+        })
+        .map_err(PyRuntimeError::new_err)
+    }
+
+    fn clear_hw_crop_resize(&self, py: Python<'_>) -> PyResult<bool> {
+        py.allow_threads(|| -> Result<bool, String> {
+            let mut g = self.inner.lock().map_err(|_| "decoder lock poisoned".to_string())?;
+            g.set_hw_crop_resize(None).map_err(|e| e.to_string())
+        })
+        .map_err(PyRuntimeError::new_err)
+    }
+
     fn configure(&self, sps_pps: &[u8]) -> PyResult<()> {
         let mut g = self.inner.lock().map_err(|_| PyRuntimeError::new_err("decoder lock poisoned"))?;
         g.configure(sps_pps);
@@ -551,6 +853,17 @@ impl PyNativeDecoder {
         let mut g = self.inner.lock().map_err(|_| PyRuntimeError::new_err("decoder lock poisoned"))?;
         g.reset()
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    /// Decode one access unit natively in Rust (GIL-free) into a zero-4K-RGB `RustDecodedFrame` handle.
+    fn decode_frame(&self, py: Python<'_>, nalu_bytes: &[u8]) -> PyResult<Option<PyDecodedFrame>> {
+        let decoded = py
+            .allow_threads(|| -> Result<Option<DecodedFrame>, String> {
+                let mut g = self.inner.lock().map_err(|_| "decoder lock poisoned".to_string())?;
+                g.decode(nalu_bytes).map_err(|e| e.to_string())
+            })
+            .map_err(PyRuntimeError::new_err)?;
+        Ok(decoded.map(|df| PyDecodedFrame { inner: Arc::new(df) }))
     }
 
     /// Decode one access unit natively in Rust (GIL-free) and return RGB24 `(H, W, 3)` ndarray or None.
@@ -691,6 +1004,9 @@ fn rust_core_info<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("simd_yuv", "yuvutils-rs")?;
     d.set_item("simd_fec", "reed-solomon-simd")?;
     d.set_item("native_media_kernel", "vcam-media-native(libloading)")?;
+    d.set_item("pixel_threads", pixel_thread_count())?;
+    d.set_item("yuv_direct_pipeline", true)?;
+    d.set_item("nvdec_hw_scale_supported", true)?;
     d.set_item("gil_free", true)?;
     Ok(d)
 }
@@ -701,6 +1017,7 @@ fn vcam_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyUdpAssembler>()?;
     m.add_class::<PyTsMuxer>()?;
     m.add_class::<PyAdbClient>()?;
+    m.add_class::<PyDecodedFrame>()?;
     m.add_class::<PyNativeDecoder>()?;
     m.add_class::<PyNativeMediaSession>()?;
     m.add_function(wrap_pyfunction!(rust_pack_frame, m)?)?;
@@ -714,6 +1031,8 @@ fn vcam_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rust_convert_rgb24_to_vcam, m)?)?;
     m.add_function(wrap_pyfunction!(rust_yuv420p_planes_to_rgb24, m)?)?;
     m.add_function(wrap_pyfunction!(rust_nv12_planes_to_rgb24, m)?)?;
+    m.add_function(wrap_pyfunction!(rust_transform_nv12_to_rgb24, m)?)?;
+    m.add_function(wrap_pyfunction!(rust_transform_nv12_to_vcam, m)?)?;
     m.add_function(wrap_pyfunction!(rust_core_info, m)?)?;
     Ok(())
 }

@@ -159,6 +159,7 @@ class CropCanvas(QWidget):
         frame_rgb: np.ndarray | None,
         *,
         is_source_frame: bool = True,
+        logical_source_size: tuple[int, int] | None = None,
     ) -> None:
         if frame_rgb is None:
             self._frame_rgb = None
@@ -175,13 +176,18 @@ class CropCanvas(QWidget):
         self._qimage = QImage(frame_rgb.data, w, h, w * 3, QImage.Format.Format_RGB888)
 
         if is_source_frame and not self._preview_output_only:
+            eff_size = (
+                (int(logical_source_size[0]), int(logical_source_size[1]))
+                if (logical_source_size is not None and logical_source_size[0] > 0 and logical_source_size[1] > 0)
+                else (w, h)
+            )
             prev_size = self._last_edit_frame_size
-            self._last_edit_frame_size = (w, h)
+            self._last_edit_frame_size = eff_size
             ratio = self._active_aspect_ratio()
             aspect_changed = False
-            if prev_size is not None and prev_size != (w, h):
+            if prev_size is not None and prev_size != eff_size:
                 prev_aspect = float(prev_size[0]) / float(max(1, prev_size[1]))
-                cur_aspect = float(w) / float(max(1, h))
+                cur_aspect = float(eff_size[0]) / float(max(1, eff_size[1]))
                 aspect_changed = abs(prev_aspect - cur_aspect) > 1e-3
 
             if self._aspect_mode == "match_input" and aspect_changed:
@@ -193,7 +199,7 @@ class CropCanvas(QWidget):
                 or (self._aspect_mode == "match_output" and aspect_changed)
             ):
                 self._pending_maximize_crop = False
-                self._crop = CropRect.max_fitted_to_aspect(ratio, w, h)
+                self._crop = CropRect.max_fitted_to_aspect(ratio, eff_size[0], eff_size[1])
                 self.crop_changed.emit(self._crop)
 
         self.update()
@@ -446,9 +452,10 @@ class CropCanvas(QWidget):
         for pt in self._handle_points(crop_r).values():
             painter.drawEllipse(pt, HANDLE_RADIUS, HANDLE_RADIUS)
 
-        # Crop pixel size indicator badge
-        if self._frame_rgb is not None:
-            src_h, src_w = self._frame_rgb.shape[:2]
+        # Crop pixel size indicator badge (uses true logical source dimensions even when 4K Edit preview is capped)
+        src = self._active_source_size()
+        if src is not None:
+            src_w, src_h = src
             x0, y0, x1, y1 = self._crop.to_pixel_box(src_w, src_h)
             cw, ch = x1 - x0, y1 - y0
             low_res = cw < self._out_target_size[0] * 0.5 or ch < self._out_target_size[1] * 0.5

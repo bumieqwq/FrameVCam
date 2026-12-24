@@ -228,17 +228,207 @@ def convert_rgb_to_vcam_format(frame_rgb: np.ndarray, pixel_format: str) -> np.n
     return frame_rgb
 
 
+@dataclass(frozen=True, slots=True)
+class HwScaleSpec:
+    """NVIDIA NVDEC silicon crop + resize parameters (in unrotated source orientation)."""
+
+    crop_top: int
+    crop_bottom: int
+    crop_left: int
+    crop_right: int
+    out_w: int
+    out_h: int
+
+    @property
+    def has_crop(self) -> bool:
+        return (self.crop_top | self.crop_bottom | self.crop_left | self.crop_right) > 0
+
+
+def compute_nvdec_hw_scale_spec(
+    src_w: int,
+    src_h: int,
+    cfg: TransformConfig,
+    *,
+    stream_rotation: int = 0,
+    in_edit_view: bool = False,
+    nvdec_hw_scale_pref: str = "auto",
+    supports_hw_scale: bool = True,
+) -> HwScaleSpec | None:
+    """Compute even-aligned NVDEC silicon `crop + resize` parameters when profitable & safe.
+
+    Safety gates:
+    - Disabled when `nvdec_hw_scale_pref != "auto"` or decoder lacks CUVID support.
+    - In Edit View with a partial crop box, returns `None` so full uncropped FOV stays visible for dragging.
+    - Only activates on net downscale (saves >= 15% pixels vs source and never upscales inside CUVID).
+    - Swaps `(pre_w, pre_h)` automatically for 90°/270° rotations so CUVID outputs ready-to-transpose portrait NV12.
+    """
+    if nvdec_hw_scale_pref != "auto" or not supports_hw_scale:
+        return None
+    if src_w < 64 or src_h < 64:
+        return None
+
+    total_rot = (cfg.rotation_deg + stream_rotation) % 360
+    steps = (total_rot // 90) % 4
+    eff_w, eff_h = (src_h, src_w) if steps in (1, 3) else (src_w, src_h)
+
+    c = cfg.crop.clamped()
+    is_partial_crop = c.x > 1e-3 or c.y > 1e-3 or c.w < 0.999 or c.h < 0.999
+    if in_edit_view and is_partial_crop:
+        return None
+
+    if is_partial_crop:
+        x0, y0, x1, y1 = c.to_pixel_box(eff_w, eff_h)
+        raw_sx0, raw_sy0, raw_sx1, raw_sy1 = unrotate_pixel_box(
+            src_w, src_h, x0, y0, x1, y1, rotation_deg=total_rot, mirror_h=cfg.mirror_h
+        )
+        sx0 = (raw_sx0 & ~1)
+        sy0 = (raw_sy0 & ~1)
+        sx1 = min(src_w, max(sx0 + 16, (raw_sx1 + 1) & ~1))
+        sy1 = min(src_h, max(sy0 + 16, (raw_sy1 + 1) & ~1))
+        crop_left = max(0, sx0)
+        crop_top = max(0, sy0)
+        crop_right = max(0, (src_w - sx1) & ~1)
+        crop_bottom = max(0, (src_h - sy1) & ~1)
+    else:
+        crop_left = crop_top = crop_right = crop_bottom = 0
+
+    sub_w = src_w - crop_left - crop_right
+    sub_h = src_h - crop_top - crop_bottom
+    if sub_w < 32 or sub_h < 32:
+        return None
+
+    crop_w, crop_h = (sub_h, sub_w) if steps in (1, 3) else (sub_w, sub_h)
+    out_w = max(16, int(cfg.out_width)) & ~1
+    out_h = max(16, int(cfg.out_height)) & ~1
+
+    if cfg.fit_mode == "stretch":
+        target_w, target_h = out_w, out_h
+    else:
+        scale = min(out_w / float(crop_w), out_h / float(crop_h))
+        target_w = max(16, min(out_w, int(round(crop_w * scale)))) & ~1
+        target_h = max(16, min(out_h, int(round(crop_h * scale)))) & ~1
+
+    pre_w, pre_h = (target_h, target_w) if steps in (1, 3) else (target_w, target_h)
+    # Require true downscale in both axes and >= 15% PCIe pixel savings over full-frame decode
+    if pre_w > sub_w or pre_h > sub_h:
+        return None
+    if pre_w * pre_h > int(src_w * src_h * 0.85):
+        return None
+
+    return HwScaleSpec(
+        crop_top=crop_top,
+        crop_bottom=crop_bottom,
+        crop_left=crop_left,
+        crop_right=crop_right,
+        out_w=pre_w,
+        out_h=pre_h,
+    )
+
+
 def fast_transform_avframe_to_vcam(
     av_frame: Any,
     cfg: TransformConfig,
     pixel_format: str,
 ) -> np.ndarray | None:
-    """Zero-RGB-roundtrip fast path directly from YUV `av.VideoFrame` to `NV12`/`UYVY`/`RGB24`.
+    """Zero-4K-RGB fast path from native `RustDecodedFrame` or PyAV `VideoFrame` to `RGB24`/`NV12`/`UYVY`.
 
-    Applies when rotation=0, mirror=False, full-frame crop (match_input / default), and target matches
-    aspect ratio (or stretch mode) — avoiding a massive 4K YUV->RGB->YUV detour.
+    - For `RustDecodedFrame`: ALWAYS runs direct multi-core Rayon YUV/NV12 crop+resize+rotate+mirror
+      without EVER allocating a 4K RGB24 frame (for all crops, rotations, and formats).
+    - For PyAV `av.VideoFrame`: runs direct `libswscale` when unrotated full-frame, or Rust NV12 direct
+      SIMD when PyAV frame is NV12.
     """
-    if _av is None or av_frame is None or not hasattr(av_frame, "reformat"):
+    if av_frame is None:
+        return None
+
+    fmt = pixel_format.strip().lower()
+    out_w = max(16, int(cfg.out_width)) & ~1
+    out_h = max(16, int(cfg.out_height)) & ~1
+
+    # 1. Native RustDecodedFrame fast path (supports ALL crops, ALL rotations, ALL mirror/fit modes!)
+    if hasattr(av_frame, "transform_rgb24"):
+        c = cfg.crop.clamped()
+        rot = int(cfg.rotation_deg % 360)
+        stretch = cfg.fit_mode == "stretch"
+        try:
+            if fmt == "rgb":
+                return av_frame.transform_rgb24(
+                    float(c.x),
+                    float(c.y),
+                    float(c.w),
+                    float(c.h),
+                    rot,
+                    bool(cfg.mirror_h),
+                    stretch,
+                    out_w,
+                    out_h,
+                )
+            if fmt in ("nv12", "uyvy"):
+                return av_frame.transform_to_vcam(
+                    float(c.x),
+                    float(c.y),
+                    float(c.w),
+                    float(c.h),
+                    rot,
+                    bool(cfg.mirror_h),
+                    stretch,
+                    out_w,
+                    out_h,
+                    fmt,
+                )
+        except Exception:
+            return None
+
+    # 2. PyAV VideoFrame zero-copy NV12 -> Rust direct YUV multi-core path (any crop/rot/mirror!)
+    if hasattr(av_frame, "format") and getattr(av_frame.format, "name", "") == "nv12":
+        rc = get_rust_core()
+        if rc is not None and hasattr(rc, "rust_transform_nv12_to_rgb24") and fmt in ("rgb", "nv12", "uyvy"):
+            try:
+                y_plane = av_frame.planes[0]
+                uv_plane = av_frame.planes[1]
+                c = cfg.crop.clamped()
+                rot = int(cfg.rotation_deg % 360)
+                stretch = cfg.fit_mode == "stretch"
+                if fmt == "rgb":
+                    return rc.rust_transform_nv12_to_rgb24(
+                        y_plane,
+                        uv_plane,
+                        int(y_plane.line_size),
+                        int(uv_plane.line_size),
+                        int(av_frame.width),
+                        int(av_frame.height),
+                        float(c.x),
+                        float(c.y),
+                        float(c.w),
+                        float(c.h),
+                        rot,
+                        bool(cfg.mirror_h),
+                        stretch,
+                        out_w,
+                        out_h,
+                    )
+                return rc.rust_transform_nv12_to_vcam(
+                    y_plane,
+                    uv_plane,
+                    int(y_plane.line_size),
+                    int(uv_plane.line_size),
+                    int(av_frame.width),
+                    int(av_frame.height),
+                    float(c.x),
+                    float(c.y),
+                    float(c.w),
+                    float(c.h),
+                    rot,
+                    bool(cfg.mirror_h),
+                    stretch,
+                    out_w,
+                    out_h,
+                    fmt,
+                )
+            except Exception:
+                pass
+
+    # 3. PyAV libswscale full-frame unrotated fast path
+    if _av is None or not hasattr(av_frame, "reformat"):
         return None
     if (cfg.rotation_deg % 360) != 0 or cfg.mirror_h:
         return None
@@ -248,8 +438,6 @@ def fast_transform_avframe_to_vcam(
 
     src_w = int(av_frame.width)
     src_h = int(av_frame.height)
-    out_w = max(16, int(cfg.out_width))
-    out_h = max(16, int(cfg.out_height))
     if cfg.fit_mode != "stretch":
         scale = min(out_w / max(1, src_w), out_h / max(1, src_h))
         tw = max(1, min(out_w, int(round(src_w * scale))))
@@ -257,7 +445,6 @@ def fast_transform_avframe_to_vcam(
         if tw != out_w or th != out_h:
             return None
 
-    fmt = pixel_format.strip().lower()
     try:
         if fmt == "nv12":
             return av_frame.reformat(
@@ -385,7 +572,10 @@ class LatestFrameBuffer:
         with self._lock:
             if self._frame is None and self._av_frame is not None:
                 try:
-                    self._frame = self._av_frame.to_ndarray(format="rgb24")
+                    if hasattr(self._av_frame, "to_rgb24"):
+                        self._frame = self._av_frame.to_rgb24()
+                    else:
+                        self._frame = self._av_frame.to_ndarray(format="rgb24")
                 except Exception:
                     return self._seq, None, self._stream_rotation
             return self._seq, self._frame, self._stream_rotation

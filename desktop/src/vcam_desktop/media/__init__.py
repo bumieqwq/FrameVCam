@@ -13,10 +13,12 @@ from vcam_desktop.media.decoder import (
 from vcam_desktop.media.frame_hub import DecodeWorker, FrameHub
 from vcam_desktop.media.pipeline import (
     CropRect,
+    HwScaleSpec,
     LatestFrameBuffer,
     TransformConfig,
     apply_transform,
     compute_crop_pixel_size,
+    compute_nvdec_hw_scale_spec,
     convert_rgb_to_vcam_format,
     unrotate_pixel_box,
 )
@@ -29,6 +31,7 @@ __all__ = [
     "DecodeWorker",
     "FfmpegSubprocessDecoder",
     "FrameHub",
+    "HwScaleSpec",
     "LatestFrameBuffer",
     "ManagedDecoder",
     "NativeRustDecoder",
@@ -37,6 +40,7 @@ __all__ = [
     "VirtualCamOutput",
     "apply_transform",
     "compute_crop_pixel_size",
+    "compute_nvdec_hw_scale_spec",
     "convert_rgb_to_vcam_format",
     "create_decoder",
     "detect_available_backends",
