@@ -67,4 +67,18 @@ class PrefsRepository(context: Context) {
             "bitrate_mode",
             if (value == "manual") "manual" else "auto",
         ).apply()
+
+    var codecMode: String
+        get() = prefs.getString("codec_mode", "auto") ?: "auto"
+        set(value) = prefs.edit().putString(
+            "codec_mode",
+            if (value == "manual") "manual" else "auto",
+        ).apply()
+
+    var preferredCodec: String
+        get() = prefs.getString("preferred_codec", "h264") ?: "h264"
+        set(value) = prefs.edit().putString(
+            "preferred_codec",
+            if (value in listOf("h264", "hevc", "av1")) value else "h264",
+        ).apply()
 }

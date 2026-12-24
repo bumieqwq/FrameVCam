@@ -10,7 +10,7 @@ import android.view.Surface
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Hardware zero-copy H.264 Annex-B encoder using MediaCodec InputSurface.
+ * Hardware zero-copy H.264 / H.265 (HEVC) / AV1 Annex-B encoder using MediaCodec InputSurface.
  */
 class H264Encoder(
     val width: Int,
@@ -20,22 +20,29 @@ class H264Encoder(
     private val onConfig: (ByteArray) -> Unit,
     private val onFrame: (ByteArray, Boolean) -> Unit,
     private val onError: (String) -> Unit,
+    val codecName: String = "h264",
 ) {
     private var codec: MediaCodec? = null
     private var surface: Surface? = null
     private var drainThread: Thread? = null
     private val running = AtomicBoolean(false)
 
+    val normalizedCodec: String = CodecCapabilities.normalizeCodecName(codecName)
+
     val inputSurface: Surface?
         get() = surface
 
     fun start(): Surface {
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+        val mime = CodecCapabilities.mimeTypeForCodec(normalizedCodec)
+        val format = MediaFormat.createVideoFormat(mime, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
             setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+            if (normalizedCodec == "hevc") {
+                setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.HEVCProfileMain)
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
             }
@@ -47,12 +54,12 @@ class H264Encoder(
             }
         }
 
-        val mediaCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        val mediaCodec = MediaCodec.createEncoderByType(mime)
         try {
             mediaCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         } catch (firstErr: Exception) {
-            Log.w(TAG, "Primary MediaCodec.configure failed (${firstErr.message}); retrying base format")
-            val fallbackFmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+            Log.w(TAG, "Primary MediaCodec.configure($mime) failed (${firstErr.message}); retrying base format")
+            val fallbackFmt = MediaFormat.createVideoFormat(mime, width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
                 setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
                 setInteger(MediaFormat.KEY_FRAME_RATE, fps)
@@ -148,10 +155,22 @@ class H264Encoder(
                             cachedConfig = bytes
                             onConfig(bytes)
                         } else {
-                            if (isKey && cachedConfig != null) {
-                                onConfig(cachedConfig!!)
+                            // Self-contained IDR: prepend SPS/PPS in-band so UDP keyframes decode
+                            // even if TCP VIDEO_CONFIG arrives slightly out of order.
+                            val cfg = cachedConfig
+                            val frameBytes = if (isKey && cfg != null && !startsWithBytes(bytes, cfg)) {
+                                onConfig(cfg)
+                                ByteArray(cfg.size + bytes.size).also { merged ->
+                                    System.arraycopy(cfg, 0, merged, 0, cfg.size)
+                                    System.arraycopy(bytes, 0, merged, cfg.size, bytes.size)
+                                }
+                            } else {
+                                if (isKey && cfg != null) {
+                                    onConfig(cfg)
+                                }
+                                bytes
                             }
-                            onFrame(bytes, isKey)
+                            onFrame(frameBytes, isKey)
                         }
                     }
                 } finally {
@@ -166,5 +185,13 @@ class H264Encoder(
 
     companion object {
         private const val TAG = "H264Encoder"
+
+        internal fun startsWithBytes(data: ByteArray, prefix: ByteArray): Boolean {
+            if (prefix.isEmpty() || data.size < prefix.size) return false
+            for (i in prefix.indices) {
+                if (data[i] != prefix[i]) return false
+            }
+            return true
+        }
     }
 }

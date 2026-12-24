@@ -32,6 +32,7 @@ data class CameraCapabilityProfile(
     val fpsRanges: List<Range<Int>>,
     val fovHorizontalDeg: Float = 65f,
     val fovVerticalDeg: Float = 40f,
+    val codecs: List<HardwareCodecInfo> = listOf(HardwareCodecInfo(name = "h264", hwEncode = true)),
 ) {
     fun fpsForResolution(width: Int, height: Int): List<Int> {
         return fpsByResolution["${width}x${height}"]?.takeIf { it.isNotEmpty() } ?: fpsOptions
@@ -179,6 +180,7 @@ object CameraCapabilities {
         }
         val zoomPresets = buildZoomPresets(zoomMin, zoomMax)
         val (fovH, fovV) = computeSensorFovDegrees(chars)
+        val hwCodecs = CodecCapabilities.probeHardwareEncoders()
 
         return CameraCapabilityProfile(
             resolutions = resolutions,
@@ -194,6 +196,7 @@ object CameraCapabilities {
             fpsRanges = aeRanges,
             fovHorizontalDeg = fovH,
             fovVerticalDeg = fovV,
+            codecs = hwCodecs,
         )
     }
 

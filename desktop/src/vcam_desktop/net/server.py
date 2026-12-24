@@ -20,6 +20,7 @@ from vcam_desktop.protocol import (
     StatusMessage,
     pack_frame,
 )
+from vcam_desktop.protocol.framing import pack_heartbeat_echo
 
 logger = logging.getLogger(__name__)
 
@@ -61,10 +62,14 @@ class VcamTcpServer:
         self._client_sock: socket.socket | None = None
         self._client_addr: str = ""
         self._client_gen = 0
+        self._rx_fps_provider: Callable[[], float] | None = None
         self._udp_server = UdpMediaServer(
             on_video_frame=self._on_udp_video_frame,
             on_request_keyframe=self._on_udp_pli_request,
         )
+
+    def set_rx_fps_provider(self, provider: Callable[[], float] | None) -> None:
+        self._rx_fps_provider = provider
 
     @property
     def is_running(self) -> bool:
@@ -184,6 +189,7 @@ class VcamTcpServer:
             peer = f"{addr[0]}:{addr[1]}"
             try:
                 client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                client_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
                 client_sock.settimeout(1.0)
             except OSError:
                 pass
@@ -225,10 +231,12 @@ class VcamTcpServer:
         if self._callbacks.on_connected:
             self._callbacks.on_connected(peer)
 
+        recv_buf = bytearray(65536)
+        recv_view = memoryview(recv_buf)
         try:
             while self._running:
                 try:
-                    chunk = sock.recv(65536)
+                    n = sock.recv_into(recv_view)
                 except TimeoutError:
                     if time.monotonic() - last_activity > self._heartbeat_timeout:
                         logger.info("Client %s timed out", peer)
@@ -237,11 +245,11 @@ class VcamTcpServer:
                 except OSError:
                     break
 
-                if not chunk:
+                if n <= 0:
                     break
 
                 last_activity = time.monotonic()
-                for pkt in parser.feed(chunk):
+                for pkt in parser.feed(recv_view[:n]):
                     self._handle_packet(pkt, sock)
         finally:
             try:
@@ -275,7 +283,8 @@ class VcamTcpServer:
             if self._callbacks.on_video_frame:
                 self._callbacks.on_video_frame(pkt.payload, pkt.rotation_deg, pkt.is_keyframe)
         elif pkt.msg_type == MsgType.HEARTBEAT:
-            self._send_raw(pack_frame(MsgType.HEARTBEAT, pkt.payload))
+            rx_fps = float(self._rx_fps_provider()) if self._rx_fps_provider else 0.0
+            self._send_raw(pack_heartbeat_echo(pkt.payload, rx_loss_pct=self.udp_loss_pct, rx_fps=rx_fps))
         elif pkt.msg_type == MsgType.STATUS:
             try:
                 status = StatusMessage.from_bytes(pkt.payload)

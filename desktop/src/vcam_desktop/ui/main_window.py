@@ -1,4 +1,4 @@
-"""Main desktop application window (v0.7.1): High-FPS, OBS Local Stream, USB Wired, Hybrid UDP/TCP."""
+"""Main desktop application window: HW-accelerated High-FPS, OBS Local Stream, USB Wired, Hybrid UDP/TCP."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMainWindow,
     QMessageBox,
@@ -29,21 +30,28 @@ from PySide6.QtWidgets import (
 from vcam_desktop.config import AppConfig, load_config, save_config
 from vcam_desktop.media import (
     CropRect,
-    LatestFrameBuffer,
+    DecodeWorker,
+    FrameHub,
     TransformConfig,
     VirtualCamOutput,
-    apply_transform,
     create_decoder,
     detect_available_backends,
 )
-from vcam_desktop.media.pipeline import orient_frame
+from vcam_desktop.media.codec_probe import (
+    build_codec_intersection,
+    probe_desktop_codecs,
+    select_auto_codec,
+)
 from vcam_desktop.media.standby_pattern import render_standby_frame
 from vcam_desktop.media.test_source import SyntheticH264Streamer
 from vcam_desktop.net import (
+    AdbDevice,
+    AdbDeviceMonitor,
     ClientCallbacks,
     NetworkInterface,
     VcamTcpServer,
     get_network_interfaces,
+    list_adb_devices,
     setup_usb_reverse,
 )
 from vcam_desktop.net.obs_stream_server import ObsStreamServer
@@ -119,6 +127,10 @@ class MainWindow(QMainWindow):
     sig_hello = Signal(object)
     sig_status = Signal(object)
     sig_error = Signal(str)
+    sig_usb_setup_done = Signal(bool, str, object, int)
+    sig_usb_devices_for_picker = Signal(object, int)
+    sig_usb_reverse_restored = Signal(object, int)
+    sig_codec_fallback = Signal(str)
 
     def __init__(self, config: AppConfig | None = None) -> None:
         super().__init__()
@@ -131,7 +143,8 @@ class MainWindow(QMainWindow):
 
         # Runtime state
         self._interfaces: list[NetworkInterface] = []
-        self._frame_buf = LatestFrameBuffer()
+        self._frame_hub = FrameHub()
+        self._frame_buf = self._frame_hub._buf
         self._transform_lock = threading.Lock()
         self._transform = TransformConfig(
             crop=CropRect(
@@ -147,7 +160,20 @@ class MainWindow(QMainWindow):
             out_height=_align_even_res(self._cfg.out_height),
         )
 
+        self._desktop_codecs = probe_desktop_codecs()
+        self._rejected_codecs: set[str] = set()
+        self._active_codec = "h264"
+        self._auto_codec_negotiated_for_session = False
+
         self._decoder = create_decoder()
+        self._decode_worker = DecodeWorker(
+            decoder=self._decoder,
+            frame_hub=self._frame_hub,
+            on_frame_decoded=self._on_frame_decoded,
+            on_decode_error_streak=self._on_decode_error_streak,
+        )
+        self._decode_worker.start()
+
         self._server = VcamTcpServer(
             host="0.0.0.0",
             port=self._cfg.port,
@@ -161,6 +187,14 @@ class MainWindow(QMainWindow):
                 on_error=self.sig_error.emit,
             ),
         )
+        self._server.set_rx_fps_provider(lambda: self._rx_fps)
+
+        self._adb_monitor = AdbDeviceMonitor(
+            on_reverse_restored=lambda dev, p: self.sig_usb_reverse_restored.emit(dev, p),
+        )
+        self._usb_setup_busy = False
+        self._selected_usb_serial: str | None = None
+
         self._vcam = VirtualCamOutput()
         self._vcam_running = False
         self._vcam_thread: threading.Thread | None = None
@@ -173,12 +207,9 @@ class MainWindow(QMainWindow):
         self._clean_feed_win: CleanFeedWindow | None = None
         self._remote_caps: DeviceCapabilities | None = None
 
-        self._torch_enabled = False
         self._connected_device = ""
         self._camera_preempted = False
         self._active_transport = "tcp"
-        self._remote_transport_mode = self._cfg.transport_mode
-        self._remote_bitrate_mode = "auto"
         self._remote_active_br_kbps = 6000
         self._source_res_text = "-"
         self._last_source_size: tuple[int, int] = (0, 0)
@@ -688,6 +719,18 @@ class MainWindow(QMainWindow):
         t_row.addWidget(self._transport_combo, 1)
         v.addLayout(t_row)
 
+        c_row = QHBoxLayout()
+        c_row.addWidget(QLabel("编码格式"))
+        self._codec_combo = QComboBox()
+        self._codec_combo.addItem("自动 (按设备硬编硬解优选)", ("auto", "h264"))
+        self._codec_combo.addItem("H.264 (AVC)", ("manual", "h264"))
+        c_row.addWidget(self._codec_combo, 1)
+        v.addLayout(c_row)
+
+        self._decoder_backend_lbl = QLabel(f"解码后端: {self._decoder.active_backend}")
+        self._decoder_backend_lbl.setObjectName("MutedLabel")
+        v.addWidget(self._decoder_backend_lbl)
+
         b_row = QHBoxLayout()
         self._abr_check = QCheckBox("开启自动动态码率 (ABR)")
         self._abr_check.setChecked(True)
@@ -743,6 +786,7 @@ class MainWindow(QMainWindow):
         self._remote_rot_mode_btn.clicked.connect(self._on_remote_rot_mode_toggled)
         self._remote_rot_step_btn.clicked.connect(self._on_remote_rot_step_clicked)
         self._transport_combo.currentIndexChanged.connect(self._on_transport_mode_changed)
+        self._codec_combo.currentIndexChanged.connect(self._on_codec_combo_changed)
         self._abr_check.toggled.connect(self._on_abr_toggled)
         self._reacquire_cam_btn.clicked.connect(
             lambda: self._server.send_control(ControlCommand.reacquire_camera())
@@ -766,6 +810,10 @@ class MainWindow(QMainWindow):
         self.sig_hello.connect(self._on_hello)
         self.sig_status.connect(self._on_status)
         self.sig_error.connect(self._on_error)
+        self.sig_usb_setup_done.connect(self._on_usb_setup_done)
+        self.sig_usb_devices_for_picker.connect(self._on_usb_devices_for_picker)
+        self.sig_usb_reverse_restored.connect(self._on_usb_reverse_restored)
+        self.sig_codec_fallback.connect(self._on_codec_fallback_triggered)
 
     def _apply_config_to_controls(self) -> None:
         self._select_aspect_mode(self._cfg.aspect_mode, adjust_now=False)
@@ -985,28 +1033,88 @@ class MainWindow(QMainWindow):
         dlg.exec()
 
     def _setup_usb_wired(self) -> None:
+        if self._usb_setup_busy:
+            return
         if not self._server.is_running:
             self._toggle_server()
             if not self._server.is_running:
                 return
         port = int(self._port_spin.value())
-        ok, msg, device = setup_usb_reverse(port)
+        self._usb_setup_busy = True
+        self._usb_btn.setEnabled(False)
+        self._status_left.setText("正在检测 USB 安卓设备并配置反向通道...")
+
+        def _probe_and_setup() -> None:
+            ok, devices, err = list_adb_devices(enrich_names=True)
+            if not ok:
+                self.sig_usb_setup_done.emit(False, err, None, port)
+                return
+            usb_online = [d for d in devices if d.state == "device" and d.is_usb_physical]
+            if len(usb_online) > 1:
+                self.sig_usb_devices_for_picker.emit(usb_online, port)
+                return
+            chosen_serial = usb_online[0].serial if usb_online else None
+            res_ok, msg, dev = setup_usb_reverse(port, serial=chosen_serial)
+            self.sig_usb_setup_done.emit(res_ok, msg, dev, port)
+
+        threading.Thread(target=_probe_and_setup, name="vcam-usb-setup", daemon=True).start()
+
+    def _on_usb_devices_for_picker(self, usb_devices: list[AdbDevice], port: int) -> None:
+        labels = [d.display_name for d in usb_devices]
+        default_idx = 0
+        if self._selected_usb_serial:
+            for i, d in enumerate(usb_devices):
+                if d.serial == self._selected_usb_serial:
+                    default_idx = i
+                    break
+        chosen_label, accepted = QInputDialog.getItem(
+            self,
+            "选择 USB 安卓设备",
+            "检测到多台已连接的物理 USB 手机，请选择目标设备：",
+            labels,
+            default_idx,
+            False,
+        )
+        if not accepted or chosen_label not in labels:
+            self._usb_setup_busy = False
+            self._usb_btn.setEnabled(True)
+            self._status_left.setText("已取消 USB 有线通道配置")
+            return
+        target_serial = usb_devices[labels.index(chosen_label)].serial
+        self._selected_usb_serial = target_serial
+
+        def _apply() -> None:
+            res_ok, msg, dev = setup_usb_reverse(port, serial=target_serial)
+            self.sig_usb_setup_done.emit(res_ok, msg, dev, port)
+
+        threading.Thread(target=_apply, name="vcam-usb-apply", daemon=True).start()
+
+    def _on_usb_setup_done(self, ok: bool, msg: str, device: AdbDevice | None, port: int) -> None:
+        self._usb_setup_busy = False
+        self._usb_btn.setEnabled(True)
         if ok:
+            if device is not None:
+                self._selected_usb_serial = device.serial
+                self._adb_monitor.set_auto_reverse(device.serial, port)
+                self._adb_monitor.start()
             endpoint = f"127.0.0.1:{port}"
             QGuiApplication.clipboard().setText(endpoint)
             self._status_left.setText(f"{msg} (已复制 {endpoint})")
-            dev_label = device.display_name if device else "Android"
+            dev_label = device.display_name if device else f"USB:{port}"
             QMessageBox.information(
                 self,
                 "USB 有线通道已就绪",
                 f"已为设备 {dev_label} 建立 USB 有线高速通道：\n\n"
                 f"  手机端 IP：127.0.0.1\n"
                 f"  手机端端口：{port}\n\n"
-                f"（地址 {endpoint} 已复制到剪贴板；使用 USB 有线时建议传输协议选“自动”或“TCP”）",
+                f"（地址 {endpoint} 已复制到剪贴板；USB 闪断重连时会自动恢复转发规则）",
             )
         else:
             self._status_left.setText(msg)
             QMessageBox.warning(self, "USB 有线配置失败", msg)
+
+    def _on_usb_reverse_restored(self, device: AdbDevice, port: int) -> None:
+        self._status_left.setText(f"USB 设备重连，已自动恢复 {device.display_name} 转发规则 tcp:{port}")
 
     def _set_view_mode(self, output_only: bool) -> None:
         self._edit_mode_btn.setChecked(not output_only)
@@ -1026,6 +1134,7 @@ class MainWindow(QMainWindow):
             self._torch_btn,
             self._keyframe_btn,
             self._transport_combo,
+            self._codec_combo,
             self._abr_check,
         ):
             w.setEnabled(enabled)
@@ -1074,20 +1183,40 @@ class MainWindow(QMainWindow):
         self._status_left.setText(f"正在监听 {self._selected_ip()}:{bound}{udp_hint}")
 
     def _on_video_config(self, sps_pps: bytes) -> None:
-        self._decoder.configure(sps_pps)
         self._obs_server.push_raw_config(sps_pps)
+        self._decode_worker.submit_config(sps_pps)
 
     def _on_video_frame(self, data: bytes, rotation_deg: int, is_keyframe: bool) -> None:
         self._obs_server.push_raw_frame(data, is_keyframe)
-        rgb = self._decoder.decode(data)
-        if rgb is not None:
-            self._camera_preempted = False
-            self._frame_buf.put(rgb, stream_rotation=rotation_deg)
-            self._rx_frame_count += 1
+        self._decode_worker.submit_frame(data, rotation_deg, is_keyframe)
+
+    def _on_frame_decoded(self, _seq: int) -> None:
+        self._camera_preempted = False
+        self._rx_frame_count += 1
+
+    def _on_decode_error_streak(self, failed_codec: str, streak: int) -> None:
+        if failed_codec != "h264" and streak == 3:
+            self.sig_codec_fallback.emit(failed_codec)
+
+    def _on_codec_fallback_triggered(self, failed_codec: str) -> None:
+        if failed_codec in self._rejected_codecs or failed_codec == "h264":
+            return
+        self._rejected_codecs.add(failed_codec)
+        self._active_codec = "h264"
+        self._obs_server.set_raw_codec("h264")
+        self._decode_worker.submit_codec("h264")
+        self._server.send_control(ControlCommand.set_codec("manual", "h264"))
+        if self._remote_caps is not None:
+            self._rebuild_codec_combo(self._remote_caps, "manual", "h264")
+        self._status_left.setText(
+            f"{failed_codec.upper()} 连续关键帧解码失败，已自动熔断回退至 H.264"
+        )
 
     def _on_client_connected(self, peer: str) -> None:
-        self._decoder.reset()
-        self._frame_buf.clear()
+        self._rejected_codecs.clear()
+        self._auto_codec_negotiated_for_session = False
+        self._decode_worker.submit_reset()
+        self._frame_hub.clear()
         self._last_source_size = (0, 0)
         self._connected_device = peer
         self._camera_preempted = False
@@ -1101,7 +1230,7 @@ class MainWindow(QMainWindow):
         self._status_left.setText(f"手机已接入: {peer}")
 
     def _on_client_disconnected(self, peer: str) -> None:
-        self._frame_buf.clear()
+        self._frame_hub.clear()
         self._canvas.set_frame(None)
         self._connected_device = ""
         self._camera_preempted = False
@@ -1123,9 +1252,14 @@ class MainWindow(QMainWindow):
         self._remote_edit_guard_until.pop("stream_config", None)
         new_size = (msg.width, msg.height)
         if self._last_source_size != (0, 0) and self._last_source_size != new_size:
-            self._decoder.reset()
+            self._decode_worker.submit_reset()
         self._last_source_size = new_size
-
+        if msg.codec:
+            self._active_codec = msg.codec.lower()
+            self._obs_server.set_raw_codec(self._active_codec)
+            if self._active_codec != self._decoder.codec_name:
+                self._decode_worker.submit_codec(self._active_codec)
+            self._decoder_backend_lbl.setText(f"解码后端: {self._decoder.active_backend}")
         self._connected_device = msg.device
         self._source_res_text = f"{msg.width}x{msg.height}"
         if msg.fps > 0:
@@ -1133,6 +1267,24 @@ class MainWindow(QMainWindow):
         self._apply_camera_preempted_ui(msg.camera_state == "preempted")
         self._update_proto_badge(msg.active_transport)
         self._populate_remote_capabilities(msg)
+        if (
+            not self._auto_codec_negotiated_for_session
+            and self._cfg.codec_mode == "auto"
+            and msg.codec_mode == "auto"
+            and msg.capabilities is not None
+        ):
+            self._auto_codec_negotiated_for_session = True
+            optimal = select_auto_codec(
+                msg.capabilities.codecs,
+                self._desktop_codecs,
+                width=msg.width,
+                height=msg.height,
+                fps=msg.fps,
+                active_transport=msg.active_transport,
+                rejected_codecs=self._rejected_codecs,
+            )
+            if optimal != self._active_codec:
+                self._server.send_control(ControlCommand.set_codec("auto", optimal))
         if self._cfg.aspect_mode == "match_input" and msg.fps > 0:
             src = self._canvas._active_source_size()
             self._sync_output_to_input(
@@ -1223,9 +1375,8 @@ class MainWindow(QMainWindow):
                 self._remote_br_combo.addItem(label, br)
             self._select_combo_value(self._remote_br_combo, msg.bitrate_kbps)
 
-            self._remote_transport_mode = msg.transport_mode
             self._select_combo_value(self._transport_combo, msg.transport_mode)
-            self._remote_bitrate_mode = msg.bitrate_mode
+            self._rebuild_codec_combo(caps, msg.codec_mode, msg.codec)
             self._abr_check.setChecked(msg.bitrate_mode == "auto")
             self._remote_active_br_kbps = msg.active_bitrate_kbps or msg.bitrate_kbps
             self._live_br_lbl.setText(f"{self._remote_active_br_kbps / 1000:.1f} Mbps")
@@ -1387,6 +1538,53 @@ class MainWindow(QMainWindow):
         if self._server.send_control(cmd):
             self._status_left.setText(f"已下发手机规格切换: {w}x{h} @ {fps}fps ({int(br)//1000}M)")
 
+    def _rebuild_codec_combo(self, caps: DeviceCapabilities, codec_mode: str, active_codec: str) -> None:
+        options = build_codec_intersection(
+            caps.codecs,
+            self._desktop_codecs,
+            rejected_codecs=self._rejected_codecs,
+        )
+        auto_choice = select_auto_codec(
+            caps.codecs,
+            self._desktop_codecs,
+            rejected_codecs=self._rejected_codecs,
+        )
+        self._codec_combo.blockSignals(True)
+        try:
+            self._codec_combo.clear()
+            self._codec_combo.addItem(f"自动 (优选 {auto_choice.upper()})", ("auto", auto_choice))
+            model = self._codec_combo.model()
+            for opt in options:
+                self._codec_combo.addItem(opt.label, ("manual", opt.name))
+                row_idx = self._codec_combo.count() - 1
+                if hasattr(model, "item"):
+                    item = model.item(row_idx)
+                    if item is not None:
+                        item.setEnabled(opt.enabled)
+                        if opt.reason:
+                            item.setToolTip(opt.reason)
+            if codec_mode == "auto":
+                self._codec_combo.setCurrentIndex(0)
+            else:
+                self._select_combo_value(self._codec_combo, ("manual", active_codec))
+        finally:
+            self._codec_combo.blockSignals(False)
+
+    def _on_codec_combo_changed(self) -> None:
+        if self._syncing_remote_ui:
+            return
+        data = self._codec_combo.currentData()
+        if not isinstance(data, tuple) or len(data) != 2:
+            return
+        mode, codec = str(data[0]), str(data[1])
+        self._cfg.codec_mode = mode
+        self._cfg.preferred_codec = codec
+        if not self._connected_device:
+            return
+        self._mark_remote_edit("codec", 1.2)
+        self._server.send_control(ControlCommand.set_codec(mode, codec))
+        self._status_left.setText(f"已下发编码格式切换: {mode.upper()} -> {codec.upper()}")
+
     def _on_transport_mode_changed(self) -> None:
         if self._syncing_remote_ui:
             return
@@ -1463,7 +1661,6 @@ class MainWindow(QMainWindow):
         if self._syncing_remote_ui:
             return
         self._mark_remote_edit("torch", 0.85)
-        self._torch_enabled = checked
         self._torch_btn.setIcon(
             load_icon("flash-on" if checked else "flash-off", "#FFFFFF" if checked else "#E2E8F0", 16)
         )
@@ -1602,20 +1799,18 @@ class MainWindow(QMainWindow):
             if self._camera_preempted:
                 out_frame = render_standby_frame(out_w, out_h)
             else:
-                _, frame, stream_rot = self._frame_buf.get()
-                if frame is None:
+                with self._transform_lock:
+                    cfg = TransformConfig(
+                        crop=self._transform.crop,
+                        rotation_deg=self._transform.rotation_deg,
+                        mirror_h=self._transform.mirror_h,
+                        fit_mode=self._transform.fit_mode,
+                        out_width=out_w,
+                        out_height=out_h,
+                    )
+                _, out_frame = self._frame_hub.get_output_for_vcam(cfg, self._vcam.pixel_format)
+                if out_frame is None:
                     out_frame = idle_black
-                else:
-                    with self._transform_lock:
-                        cfg = TransformConfig(
-                            crop=self._transform.crop,
-                            rotation_deg=(self._transform.rotation_deg + stream_rot) % 360,
-                            mirror_h=self._transform.mirror_h,
-                            fit_mode=self._transform.fit_mode,
-                            out_width=out_w,
-                            out_height=out_h,
-                        )
-                    out_frame = apply_transform(frame, cfg)
             try:
                 self._vcam.send(out_frame)
                 self._vcam.sleep_until_next_frame()
@@ -1637,11 +1832,8 @@ class MainWindow(QMainWindow):
             )
         if self._camera_preempted:
             return render_standby_frame(ow, oh)
-        _, frame, stream_rot = self._frame_buf.get()
-        if frame is None:
-            return None
-        base_cfg.rotation_deg = (base_cfg.rotation_deg + stream_rot) % 360
-        return apply_transform(frame, base_cfg)
+        _, out_rgb = self._frame_hub.get_output_rgb(base_cfg)
+        return out_rgb
 
     def _on_obs_mode_changed(self) -> None:
         mode = str(self._obs_mode_combo.currentData() or "cropped_mjpg")
@@ -1753,37 +1945,42 @@ class MainWindow(QMainWindow):
                 self._clean_feed_win.set_frame(standby)
             return
 
-        seq, frame, stream_rot = self._frame_buf.get()
-        if frame is None or seq == self._last_rendered_seq:
+        seq, raw_size, stream_rot = self._frame_hub.latest_meta()
+        if raw_size is None or seq == self._last_rendered_seq:
             return
         self._last_rendered_seq = seq
 
-        total_rot = (self._transform.rotation_deg + stream_rot) % 360
-        raw_h, raw_w = frame.shape[:2]
-        eff_w, eff_h = (raw_h, raw_w) if ((total_rot // 90) % 2 == 1) else (raw_w, raw_h)
-        if self._cfg.aspect_mode == "match_input":
-            self._sync_output_to_input(eff_w, eff_h, self._source_target_fps or None)
-
+        raw_w, raw_h = raw_size
         with self._transform_lock:
-            cfg = TransformConfig(
+            local_rot = self._transform.rotation_deg
+            mirror_h = self._transform.mirror_h
+            base_cfg = TransformConfig(
                 crop=self._transform.crop,
-                rotation_deg=total_rot,
-                mirror_h=self._transform.mirror_h,
+                rotation_deg=local_rot,
+                mirror_h=mirror_h,
                 fit_mode=self._transform.fit_mode,
                 out_width=self._transform.out_width,
                 out_height=self._transform.out_height,
             )
 
+        total_rot = (local_rot + stream_rot) % 360
+        eff_w, eff_h = (raw_h, raw_w) if ((total_rot // 90) % 2 == 1) else (raw_w, raw_h)
+        if self._cfg.aspect_mode == "match_input":
+            self._sync_output_to_input(eff_w, eff_h, self._source_target_fps or None)
+
         need_clean_feed = self._clean_feed_win is not None and self._clean_feed_win.isVisible()
-        out_img = apply_transform(frame, cfg) if (self._out_mode_btn.isChecked() or need_clean_feed) else None
+        out_img = None
+        if self._out_mode_btn.isChecked() or need_clean_feed:
+            _, out_img = self._frame_hub.get_output_rgb(base_cfg)
         if need_clean_feed and out_img is not None:
             self._clean_feed_win.set_frame(out_img)
 
         if self._out_mode_btn.isChecked() and out_img is not None:
             self._canvas.set_frame(out_img, is_source_frame=False)
         else:
-            display = orient_frame(frame, rotation_deg=cfg.rotation_deg, mirror_h=cfg.mirror_h)
-            self._canvas.set_frame(display, is_source_frame=True)
+            _, display = self._frame_hub.get_oriented_preview(local_rot, mirror_h)
+            if display is not None:
+                self._canvas.set_frame(display, is_source_frame=True)
 
     @staticmethod
     def _repolish(*widgets: QWidget) -> None:
@@ -1797,10 +1994,12 @@ class MainWindow(QMainWindow):
         if self._clean_feed_win is not None:
             self._clean_feed_win.close()
             self._clean_feed_win = None
+        self._adb_monitor.stop()
         self._obs_server.stop()
         self._stop_synthetic_stream()
         self._stop_vcam()
         self._server.stop()
+        self._decode_worker.stop()
         self._decoder.close()
         try:
             save_config(self._cfg)

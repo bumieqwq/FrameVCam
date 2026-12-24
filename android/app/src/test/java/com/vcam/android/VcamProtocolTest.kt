@@ -3,16 +3,21 @@ package com.vcam.android
 import com.vcam.android.camera.CameraCapabilities
 import com.vcam.android.camera.CameraCapabilityProfile
 import com.vcam.android.camera.DeviceOrientationTracker
+import com.vcam.android.camera.H264Encoder
 import com.vcam.android.camera.VideoResolution
+import com.vcam.android.net.StreamClient
 import com.vcam.android.protocol.VcamProtocol
 import com.vcam.android.ui.ZoomArcDialView
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
 
 class VcamProtocolTest {
@@ -174,5 +179,37 @@ class VcamProtocolTest {
         )
         assertTrue(stJson.contains("\"rtt_ms\":15"))
         assertTrue(stJson.contains("\"loss_pct\":0.5"))
+    }
+
+    @Test
+    fun v1xHeartbeatEchoTelemetryAndLoopbackAndKeyPrefixHelpers() {
+        val ts = 1798012345678L
+        val legacy8 = ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN).putLong(ts).array()
+        val legacyEcho = VcamProtocol.parseHeartbeatEcho(legacy8)
+        assertNotNull(legacyEcho)
+        assertEquals(ts, legacyEcho!!.sentTimestampMs)
+        assertNull(legacyEcho.rxLossPct)
+        assertNull(legacyEcho.rxFps)
+
+        val extended12 = ByteBuffer.allocate(12).order(ByteOrder.BIG_ENDIAN)
+            .putLong(ts)
+            .putShort(42) // 4.2% loss
+            .putShort(599) // 59.9 fps
+            .array()
+        val extEcho = VcamProtocol.parseHeartbeatEcho(extended12)
+        assertNotNull(extEcho)
+        assertEquals(ts, extEcho!!.sentTimestampMs)
+        assertEquals(4.2, extEcho.rxLossPct!!, 0.01)
+        assertEquals(59.9, extEcho.rxFps!!, 0.01)
+
+        assertTrue(StreamClient.isLoopbackHost("127.0.0.1"))
+        assertTrue(StreamClient.isLoopbackHost("localhost"))
+        assertFalse(StreamClient.isLoopbackHost("192.168.1.50"))
+
+        val sps = byteArrayOf(0, 0, 0, 1, 0x67, 0x42)
+        val idrWithSps = sps + byteArrayOf(0, 0, 0, 1, 0x65, 0x01)
+        val idrOnly = byteArrayOf(0, 0, 0, 1, 0x65, 0x01)
+        assertTrue(H264Encoder.startsWithBytes(idrWithSps, sps))
+        assertFalse(H264Encoder.startsWithBytes(idrOnly, sps))
     }
 }

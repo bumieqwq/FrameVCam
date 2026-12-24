@@ -1,0 +1,19 @@
+[package]
+name = "vcam-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-copy VCAM binary protocol, UDP/NACK/RS-FEC media transport, MPEG-TS muxer, ADB 5037 client, and SIMD pixel pipeline."
+
+[dependencies]
+fast_image_resize = "5.1"
+reed-solomon-simd = "3.0"
+thiserror = "2.0"
+yuvutils-rs = { version = "0.8", features = ["fast_mode"] }
+
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "proto_bench"
+harness = false

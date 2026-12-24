@@ -12,6 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from vcam_desktop.protocol.framing import decode_rotation_flags
+from vcam_desktop.rust_bridge import get_rust_core
 
 logger = logging.getLogger(__name__)
 
@@ -118,12 +119,22 @@ class UdpMediaAssembler:
         self._last_delivered_seq: int = -1
         self._last_pli_ts: float = 0.0
         self._recent_outcomes: deque[tuple[float, bool]] = deque()  # (ts, completed)
+        rc = get_rust_core()
+        self._rust = (
+            rc.RustUdpAssembler(max_frame_age_sec, pli_cooldown_sec)
+            if rc is not None
+            else None
+        )
+        self._used_rust_raw = False
 
     def reset(self, session_id: int) -> None:
         self._session_id = session_id & 0xFFFF
         self._pending.clear()
         self._last_delivered_seq = -1
         self._recent_outcomes.clear()
+        self._used_rust_raw = False
+        if self._rust is not None:
+            self._rust.reset(self._session_id)
 
     @property
     def loss_pct(self) -> float:
@@ -131,6 +142,8 @@ class UdpMediaAssembler:
 
     def compute_loss_pct(self, now: float | None = None) -> float:
         ts = time.monotonic() if now is None else now
+        if self._rust is not None and self._used_rust_raw:
+            return float(self._rust.compute_loss_pct(ts))
         while self._recent_outcomes and ts - self._recent_outcomes[0][0] > 3.0:
             self._recent_outcomes.popleft()
         total = len(self._recent_outcomes)
@@ -138,6 +151,33 @@ class UdpMediaAssembler:
             return 0.0
         lost = sum(1 for _, ok in self._recent_outcomes if not ok)
         return round(100.0 * lost / total, 1)
+
+    def feed_raw(
+        self,
+        data: bytes,
+        now: float | None = None,
+    ) -> tuple[ReassembledFrame | None, bool]:
+        """Fast path: parse & reassemble raw UDP datagram (uses Rust SIMD/RS-FEC assembler when available)."""
+        ts = time.monotonic() if now is None else now
+        if self._rust is not None:
+            self._used_rust_raw = True
+            frame_tuple, should_pli, _nack = self._rust.feed_raw(data, ts)
+            if frame_tuple is None:
+                return None, bool(should_pli)
+            seq, payload, rot, kf = frame_tuple
+            return (
+                ReassembledFrame(
+                    frame_seq=int(seq),
+                    payload=bytes(payload),
+                    rotation_deg=int(rot),
+                    is_keyframe=bool(kf),
+                ),
+                bool(should_pli),
+            )
+        dgram = parse_udp_datagram(data)
+        if dgram is None:
+            return None, False
+        return self.feed(dgram, now=ts)
 
     def feed(
         self,
@@ -255,7 +295,7 @@ class UdpMediaServer:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024 * 1024)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
         except OSError:
             pass
         sock.bind((host, port))
@@ -289,22 +329,24 @@ class UdpMediaServer:
             except OSError:
                 break
 
-            dgram = parse_udp_datagram(data)
-            if dgram is None:
+            if len(data) < UDP_HEADER_SIZE or data[:2] != UDP_MAGIC:
                 continue
 
-            if dgram.is_probe:
-                with self._lock:
-                    expected_sid = self._session_id
-                if expected_sid == 0 or dgram.session_id == expected_sid:
-                    try:
-                        self._sock.sendto(data[:UDP_HEADER_SIZE], addr)
-                    except OSError:
-                        pass
+            # Fast probe check (frag_cnt == 0 at header bytes 10..12)
+            if data[10] == 0 and data[11] == 0:
+                dgram = parse_udp_datagram(data)
+                if dgram is not None and dgram.is_probe:
+                    with self._lock:
+                        expected_sid = self._session_id
+                    if expected_sid == 0 or dgram.session_id == expected_sid:
+                        try:
+                            self._sock.sendto(data[:UDP_HEADER_SIZE], addr)
+                        except OSError:
+                            pass
                 continue
 
             with self._lock:
-                frame, need_pli = self._assembler.feed(dgram)
+                frame, need_pli = self._assembler.feed_raw(data)
 
             if frame is not None and self._on_video_frame is not None:
                 self._on_video_frame(frame.payload, frame.rotation_deg, frame.is_keyframe)
