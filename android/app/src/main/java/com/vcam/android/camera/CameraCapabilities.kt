@@ -471,4 +471,36 @@ object CameraCapabilities {
             120
         }
     }
+
+    enum class StreamReconfigAction {
+        NO_OP,
+        BITRATE_ONLY,
+        FULL_RECONFIG,
+    }
+
+    /**
+     * Prevent redundant encoder/Camera2 session teardowns when PC sends back-to-back commands
+     * with unchanged `(width, height, fps)` or identical full stream specs.
+     */
+    fun decideStreamReconfig(
+        isStreaming: Boolean,
+        curWidth: Int,
+        curHeight: Int,
+        curFps: Int,
+        curBitrateKbps: Int,
+        newWidth: Int,
+        newHeight: Int,
+        newFps: Int,
+        newBitrateKbps: Int,
+    ): StreamReconfigAction {
+        if (!isStreaming) return StreamReconfigAction.FULL_RECONFIG
+        if (curWidth == newWidth && curHeight == newHeight && curFps == newFps) {
+            return if (curBitrateKbps == newBitrateKbps) {
+                StreamReconfigAction.NO_OP
+            } else {
+                StreamReconfigAction.BITRATE_ONLY
+            }
+        }
+        return StreamReconfigAction.FULL_RECONFIG
+    }
 }

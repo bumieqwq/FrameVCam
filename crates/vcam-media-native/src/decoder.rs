@@ -117,14 +117,17 @@ fn candidate_decoders(codec: &str, prefer_hw: bool) -> Vec<(&'static str, bool)>
             "hevc" => {
                 out.push(("hevc_cuvid", true));
                 out.push(("hevc_qsv", true));
+                out.push(("hevc_amf", true));
             }
             "h264" => {
                 out.push(("h264_cuvid", true));
                 out.push(("h264_qsv", true));
+                out.push(("h264_amf", true));
             }
             "av1" => {
                 out.push(("av1_cuvid", true));
                 out.push(("av1_qsv", true));
+                out.push(("av1_amf", true));
             }
             _ => {}
         }
@@ -140,6 +143,46 @@ fn candidate_decoders(codec: &str, prefer_hw: bool) -> Vec<(&'static str, bool)>
     out
 }
 
+/// Detect unambiguous cross-codec stale Annex-B packets during live H.264 <-> HEVC hot-switches.
+pub fn is_clearly_mismatched_codec(codec: &str, data: &[u8]) -> bool {
+    let mut i = 0usize;
+    let n = data.len();
+    while i + 4 < n {
+        let start_len = if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            3
+        } else if i + 5 <= n && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1 {
+            4
+        } else {
+            i += 1;
+            continue;
+        };
+        let hdr_off = i + start_len;
+        if hdr_off + 1 >= n {
+            return false;
+        }
+        let b0 = data[hdr_off];
+        let b1 = data[hdr_off + 1];
+        if (b0 & 0x80) != 0 {
+            return false;
+        }
+        return match codec {
+            "hevc" => {
+                // Single-layer HEVC always has nuh_layer_id == 0 -> bit0 of b0 is 0.
+                // H.264 SPS(7), IDR(5), Non-IDR(1) always have odd b0 with nal_type in {1, 5, 7}.
+                let h264_type = b0 & 0x1F;
+                (b0 & 0x01) == 1 && matches!(h264_type, 1 | 5 | 7)
+            }
+            "h264" => {
+                // HEVC VPS(0x40), SPS(0x42), PPS(0x44), IDR_W_RADL(0x26), CRA(0x2A), TRAIL_R(0x02), TRAIL_N(0x00)
+                // followed by temporal_id_plus1=1 (0x01) cannot be valid H.264 camera NAL headers.
+                b1 == 0x01 && matches!(b0, 0x00 | 0x02 | 0x26 | 0x2A | 0x40 | 0x42 | 0x44)
+            }
+            _ => false,
+        };
+    }
+    false
+}
+
 pub struct NativeVideoDecoder {
     api: Arc<FfmpegApi>,
     codec_name: String,
@@ -148,6 +191,7 @@ pub struct NativeVideoDecoder {
     prefer_hw: bool,
     hw_failed_in_session: bool,
     hw_successes: u64,
+    consecutive_hw_errors: u32,
     ctx: *mut c_void,
     parser: *mut c_void,
     pkt: *mut c_void,
@@ -176,6 +220,7 @@ impl NativeVideoDecoder {
             prefer_hw,
             hw_failed_in_session: false,
             hw_successes: 0,
+            consecutive_hw_errors: 0,
             ctx: std::ptr::null_mut(),
             parser: std::ptr::null_mut(),
             pkt,
@@ -204,10 +249,11 @@ impl NativeVideoDecoder {
     }
 
     pub fn configure(&mut self, sps_pps: &[u8]) {
-        if !sps_pps.is_empty() {
+        if !sps_pps.is_empty() && !is_clearly_mismatched_codec(&self.codec_name, sps_pps) {
             self.sps_pps.clear();
             self.sps_pps.extend_from_slice(sps_pps);
             self.sent_config = false;
+            self.consecutive_hw_errors = 0;
         }
     }
 
@@ -216,6 +262,7 @@ impl NativeVideoDecoder {
         if norm != self.codec_name {
             self.codec_name = norm.to_string();
             self.hw_failed_in_session = false;
+            self.consecutive_hw_errors = 0;
             self.sps_pps.clear();
             self.sent_config = false;
             self.open_codec(false)?;
@@ -299,6 +346,7 @@ impl NativeVideoDecoder {
                 format!("native-sw:{name}")
             };
             self.hw_successes = 0;
+            self.consecutive_hw_errors = 0;
             self.sent_config = false;
             return Ok(());
         }
@@ -405,6 +453,10 @@ impl NativeVideoDecoder {
         if nalu_bytes.is_empty() || self.ctx.is_null() {
             return Ok(None);
         }
+        // Silently ignore trailing packets from the previous codec during live hot-switch
+        if is_clearly_mismatched_codec(&self.codec_name, nalu_bytes) {
+            return Ok(None);
+        }
         let owned;
         let data: &[u8] = if !self.sps_pps.is_empty() && !self.sent_config && !nalu_bytes.starts_with(&self.sps_pps) {
             let mut merged = Vec::with_capacity(self.sps_pps.len() + nalu_bytes.len());
@@ -422,17 +474,22 @@ impl NativeVideoDecoder {
             Ok(Some(df)) => {
                 if self.is_hwaccel {
                     self.hw_successes += 1;
+                    self.consecutive_hw_errors = 0;
                 }
                 Ok(Some(df))
             }
             Ok(None) => Ok(None),
             Err(err) => {
-                // Automatic runtime fallback from HW decoder (e.g. cuvid/qsv driver hiccup) to SW
-                if self.is_hwaccel && self.hw_successes == 0 {
-                    self.hw_failed_in_session = true;
-                    self.open_codec(true)?;
-                    self.sent_config = false;
-                    return self.decode(nalu_bytes);
+                // Require 3 consecutive real decode errors before permanently falling back from HW -> SW
+                // so 1-2 stale transition packets during camera/codec switch never poison HW decode.
+                if self.is_hwaccel {
+                    self.consecutive_hw_errors += 1;
+                    if self.consecutive_hw_errors >= 3 {
+                        self.hw_failed_in_session = true;
+                        self.open_codec(true)?;
+                        self.sent_config = false;
+                        return self.decode(nalu_bytes);
+                    }
                 }
                 self.sent_config = false;
                 Err(err)

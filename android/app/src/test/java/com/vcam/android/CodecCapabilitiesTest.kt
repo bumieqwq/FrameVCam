@@ -90,4 +90,64 @@ class CodecCapabilitiesTest {
         assertTrue(statusJson.contains("\"codec\":\"hevc\""))
         assertTrue(statusJson.contains("\"codec_mode\":\"auto\""))
     }
+
+    @Test
+    fun decidesIdempotentAndBitrateOnlyStreamReconfig() {
+        assertEquals(
+            com.vcam.android.camera.CameraCapabilities.StreamReconfigAction.NO_OP,
+            com.vcam.android.camera.CameraCapabilities.decideStreamReconfig(
+                isStreaming = true,
+                curWidth = 1920,
+                curHeight = 1080,
+                curFps = 60,
+                curBitrateKbps = 12000,
+                newWidth = 1920,
+                newHeight = 1080,
+                newFps = 60,
+                newBitrateKbps = 12000,
+            ),
+        )
+        assertEquals(
+            com.vcam.android.camera.CameraCapabilities.StreamReconfigAction.BITRATE_ONLY,
+            com.vcam.android.camera.CameraCapabilities.decideStreamReconfig(
+                isStreaming = true,
+                curWidth = 1920,
+                curHeight = 1080,
+                curFps = 60,
+                curBitrateKbps = 12000,
+                newWidth = 1920,
+                newHeight = 1080,
+                newFps = 60,
+                newBitrateKbps = 16000,
+            ),
+        )
+        assertEquals(
+            com.vcam.android.camera.CameraCapabilities.StreamReconfigAction.FULL_RECONFIG,
+            com.vcam.android.camera.CameraCapabilities.decideStreamReconfig(
+                isStreaming = true,
+                curWidth = 1920,
+                curHeight = 1080,
+                curFps = 60,
+                curBitrateKbps = 12000,
+                newWidth = 3840,
+                newHeight = 2160,
+                newFps = 60,
+                newBitrateKbps = 24000,
+            ),
+        )
+        assertEquals(
+            com.vcam.android.camera.CameraCapabilities.StreamReconfigAction.FULL_RECONFIG,
+            com.vcam.android.camera.CameraCapabilities.decideStreamReconfig(
+                isStreaming = false,
+                curWidth = 1920,
+                curHeight = 1080,
+                curFps = 60,
+                curBitrateKbps = 12000,
+                newWidth = 1920,
+                newHeight = 1080,
+                newFps = 60,
+                newBitrateKbps = 12000,
+            ),
+        )
+    }
 }
