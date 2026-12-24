@@ -18,6 +18,7 @@ import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.LockSupport
 
 /**
  * Hybrid TCP-control + UDP-media wireless streaming client:
@@ -56,6 +57,10 @@ class StreamClient(
 
     @Volatile
     var latestLossPct: Double = 0.0
+        private set
+
+    @Volatile
+    var latestRxLossPct: Double = -1.0
         private set
 
     @Volatile
@@ -106,12 +111,19 @@ class StreamClient(
 
     fun configureUdpTarget(udpPort: Int, sessionId: Int) {
         if (!running.get() || udpPort !in 1..65535 || remoteHost.isEmpty()) return
+        // Loopback USB (`adb reverse`) only tunnels TCP; skip pointless 1.4s UDP probe on 127.0.0.1
+        if (isLoopbackHost(remoteHost) && transportMode != "udp") {
+            Log.i(TAG, "USB loopback target ($remoteHost): skipping UDP probe and staying on high-throughput TCP")
+            closeUdp()
+            recomputeActiveTransport()
+            return
+        }
         closeUdp()
         try {
             val addr = InetAddress.getByName(remoteHost)
             val ds = DatagramSocket()
             ds.soTimeout = 350
-            ds.sendBufferSize = 512 * 1024
+            ds.sendBufferSize = 2 * 1024 * 1024
             udpSocket = ds
             udpTargetAddr = addr
             udpTargetPort = udpPort
@@ -188,6 +200,10 @@ class StreamClient(
                 val sock = Socket()
                 sock.connect(InetSocketAddress(host, port), 4000)
                 sock.tcpNoDelay = true
+                try {
+                    sock.sendBufferSize = 2 * 1024 * 1024
+                } catch (_: Exception) {
+                }
                 sock.soTimeout = 1500
                 socket = sock
 
@@ -269,8 +285,16 @@ class StreamClient(
                 payload = vid.naluBytes,
             )
             if (frags.isEmpty()) return false
-            for (frag in frags) {
-                ds.send(DatagramPacket(frag, frag.size, addr, port))
+            val needPacing = frags.size > 20
+            val reusedPkt = DatagramPacket(frags[0], frags[0].size, addr, port)
+            for (idx in frags.indices) {
+                val frag = frags[idx]
+                reusedPkt.setData(frag, 0, frag.size)
+                ds.send(reusedPkt)
+                // Smooth large 4K/keyframe UDP bursts to prevent router/OS socket queue overflow
+                if (needPacing && (idx + 1) % 10 == 0 && idx + 1 < frags.size) {
+                    LockSupport.parkNanos(200_000L) // 0.2ms pacing per 10 datagrams
+                }
             }
             true
         } catch (e: Exception) {
@@ -288,19 +312,22 @@ class StreamClient(
         smoothedRtt = -1.0
         latestRttMs = -1
         latestLossPct = 0.0
+        latestRxLossPct = -1.0
         udpHighLossStreak = 0
     }
 
     private fun rollLossWindowAndNotify() {
         val att = attemptedInWindow.getAndSet(0)
         val drp = droppedInWindow.getAndSet(0)
-        val pct = synchronized(recentBuckets) {
+        val txDropPct = synchronized(recentBuckets) {
             if (recentBuckets.size >= 3) recentBuckets.removeFirst()
             recentBuckets.addLast(att to drp)
             val totalAtt = recentBuckets.sumOf { it.first }
             val totalDrp = recentBuckets.sumOf { it.second }
             if (totalAtt <= 0) 0.0 else (100.0 * totalDrp / totalAtt).coerceIn(0.0, 100.0)
         }
+        val rxLoss = if (activeTransport == "udp" && latestRxLossPct >= 0.0) latestRxLossPct else 0.0
+        val pct = maxOf(txDropPct, rxLoss)
         latestLossPct = pct
 
         // Auto fallback from UDP to TCP if sustained congestion/loss exceeds threshold
@@ -368,6 +395,8 @@ class StreamClient(
         cameraState: String = "active",
         bitrateMode: String = "auto",
         activeBitrateKbps: Int = bitrateKbps,
+        codec: String = "h264",
+        codecMode: String = "auto",
     ) {
         val payload = VcamProtocol.buildStatusPayload(
             fps = fps,
@@ -387,6 +416,8 @@ class StreamClient(
             activeTransport = activeTransport,
             bitrateMode = bitrateMode,
             activeBitrateKbps = activeBitrateKbps,
+            codec = codec,
+            codecMode = codecMode,
         )
         enqueueControl(VcamProtocol.packFrame(VcamProtocol.MSG_STATUS, payload))
     }
@@ -422,11 +453,17 @@ class StreamClient(
                 for (frame in parser.feed(chunk, n)) {
                     when (frame.msgType) {
                         VcamProtocol.MSG_HEARTBEAT -> {
-                            val sentTs = VcamProtocol.parseHeartbeatTimestamp(frame.payload)
-                            if (sentTs != null) {
-                                val sample = (System.currentTimeMillis() - sentTs).coerceIn(1L, 9999L).toDouble()
+                            val echo = VcamProtocol.parseHeartbeatEcho(frame.payload)
+                            if (echo != null) {
+                                val sample = (System.currentTimeMillis() - echo.sentTimestampMs).coerceIn(1L, 9999L).toDouble()
                                 smoothedRtt = if (smoothedRtt < 0.0) sample else smoothedRtt + 0.4 * (sample - smoothedRtt)
                                 latestRttMs = smoothedRtt.toInt().coerceAtLeast(1)
+                                if (echo.rxLossPct != null) {
+                                    latestRxLossPct = echo.rxLossPct
+                                    if (activeTransport == "udp") {
+                                        latestLossPct = maxOf(latestLossPct, echo.rxLossPct)
+                                    }
+                                }
                                 onLinkMetrics(latestRttMs, latestLossPct)
                             }
                         }
@@ -491,5 +528,10 @@ class StreamClient(
     companion object {
         private const val TAG = "StreamClient"
         private const val VIDEO_QUEUE_CAPACITY = 20
+
+        internal fun isLoopbackHost(host: String): Boolean {
+            val h = host.trim().lowercase()
+            return h == "127.0.0.1" || h == "localhost" || h == "::1"
+        }
     }
 }

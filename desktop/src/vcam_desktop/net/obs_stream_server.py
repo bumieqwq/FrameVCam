@@ -1,10 +1,10 @@
 """Windowless local HTTP streaming server for OBS Media Source & Browser Source capture.
 
-Endpoints (default 127.0.0.1:9100, zero extra desktop windows required):
+Endpoints (default 127.0.0.1:19100, zero extra desktop windows required):
   - GET /view         : Full-bleed HTML wrapper for OBS Browser Source
   - GET /cropped.mjpg : Low-latency cropped/rotated/standby MJPEG stream (OBS Media/Browser Source)
   - GET /cropped.ts   : PyAV ultrafast/zerolatency H.264 MPEG-TS of cropped output (OBS Media Source)
-  - GET /raw.ts       : Zero-reencode direct pass-through H.264 MPEG-TS from phone (4K / 120-240 FPS)
+  - GET /raw.ts       : Zero-reencode direct pass-through H.264/HEVC MPEG-TS from phone (4K / 120-240 FPS)
 """
 
 from __future__ import annotations
@@ -21,6 +21,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import numpy as np
 from PIL import Image
+
+from vcam_desktop.rust_bridge import get_rust_core
 
 logger = logging.getLogger(__name__)
 
@@ -44,30 +46,23 @@ def _crc32_mpeg2(data: bytes) -> int:
     return crc
 
 
-class RawH264TsMuxer:
-    """Minimal zero-dependency 188-byte MPEG-TS muxer for raw H.264 Annex-B pass-through."""
+_PAT_BODY_CACHE: bytes | None = None
+_PMT_BODY_CACHE: dict[int, bytes] = {}
 
-    PID_PAT = 0x0000
-    PID_PMT = 0x1000
-    PID_VIDEO = 0x0100
 
-    def __init__(self) -> None:
-        self._cc_pat = 0
-        self._cc_pmt = 0
-        self._cc_vid = 0
-        self._t0 = time.monotonic()
-
-    def _build_pat(self) -> bytes:
-        # PAT section: table_id=0x00, section_syntax=1, section_len=13, tsid=1, ver=0, cur=1, prog1->PID_PMT
-        sec = struct.pack("!BHHBBBHH", 0x00, 0xB00D, 0x0001, 0xC1, 0x00, 0x00, 0x0001, 0xE000 | self.PID_PMT)
+def _precomputed_pat_body(pid_pmt: int) -> bytes:
+    global _PAT_BODY_CACHE
+    if _PAT_BODY_CACHE is None:
+        sec = struct.pack("!BHHBBBHH", 0x00, 0xB00D, 0x0001, 0xC1, 0x00, 0x00, 0x0001, 0xE000 | pid_pmt)
         sec += struct.pack("!I", _crc32_mpeg2(sec))
-        hdr = struct.pack("!BBHB", 0x47, 0x40, self.PID_PAT, 0x10 | (self._cc_pat & 0x0F))
-        self._cc_pat = (self._cc_pat + 1) & 0x0F
         body = b"\x00" + sec
-        return hdr + body + b"\xFF" * (188 - len(hdr) - len(body))
+        _PAT_BODY_CACHE = body + b"\xFF" * (184 - len(body))
+    return _PAT_BODY_CACHE
 
-    def _build_pmt(self) -> bytes:
-        # PMT section: program=1, PCR_PID=PID_VIDEO, stream_type=0x1B (H.264), elementary_PID=PID_VIDEO
+
+def _precomputed_pmt_body(pid_video: int, stream_type: int) -> bytes:
+    cached = _PMT_BODY_CACHE.get(stream_type)
+    if cached is None:
         sec = struct.pack(
             "!BHHBBBHHBHH",
             0x02,
@@ -76,17 +71,57 @@ class RawH264TsMuxer:
             0xC1,
             0x00,
             0x00,
-            0xE000 | self.PID_VIDEO,
+            0xE000 | pid_video,
             0xF000,
-            0x1B,
-            0xE000 | self.PID_VIDEO,
+            stream_type & 0xFF,
+            0xE000 | pid_video,
             0xF000,
         )
         sec += struct.pack("!I", _crc32_mpeg2(sec))
-        hdr = struct.pack("!BBHB", 0x47, 0x40, self.PID_PMT, 0x10 | (self._cc_pmt & 0x0F))
-        self._cc_pmt = (self._cc_pmt + 1) & 0x0F
         body = b"\x00" + sec
-        return hdr + body + b"\xFF" * (188 - len(hdr) - len(body))
+        cached = body + b"\xFF" * (184 - len(body))
+        _PMT_BODY_CACHE[stream_type] = cached
+    return cached
+
+
+class RawH264TsMuxer:
+    """Minimal zero-dependency 188-byte MPEG-TS muxer for raw H.264 (0x1B) / HEVC (0x24) pass-through."""
+
+    PID_PAT = 0x0000
+    PID_PMT = 0x1000
+    PID_VIDEO = 0x0100
+    STREAM_TYPE_H264 = 0x1B
+    STREAM_TYPE_HEVC = 0x24
+
+    def __init__(self, codec: str = "h264") -> None:
+        self._cc_pat = 0
+        self._cc_pmt = 0
+        self._cc_vid = 0
+        self._t0 = time.monotonic()
+        self._codec = "hevc" if codec.lower() in ("hevc", "h265") else "h264"
+        rc = get_rust_core()
+        self._rust = rc.RustTsMuxer(self._codec) if rc is not None else None
+
+    @property
+    def stream_type(self) -> int:
+        if self._rust is not None:
+            return int(self._rust.stream_type)
+        return self.STREAM_TYPE_HEVC if self._codec == "hevc" else self.STREAM_TYPE_H264
+
+    def set_codec(self, codec: str) -> None:
+        self._codec = "hevc" if codec.lower() in ("hevc", "h265") else "h264"
+        if self._rust is not None:
+            self._rust.set_codec(self._codec)
+
+    def _build_pat(self) -> bytes:
+        hdr = struct.pack("!BHB", 0x47, 0x4000 | self.PID_PAT, 0x10 | (self._cc_pat & 0x0F))
+        self._cc_pat = (self._cc_pat + 1) & 0x0F
+        return hdr + _precomputed_pat_body(self.PID_PMT)
+
+    def _build_pmt(self) -> bytes:
+        hdr = struct.pack("!BHB", 0x47, 0x4000 | self.PID_PMT, 0x10 | (self._cc_pmt & 0x0F))
+        self._cc_pmt = (self._cc_pmt + 1) & 0x0F
+        return hdr + _precomputed_pmt_body(self.PID_VIDEO, self.stream_type)
 
     @staticmethod
     def _encode_pts(pts90k: int) -> bytes:
@@ -104,9 +139,13 @@ class RawH264TsMuxer:
     def mux_access_unit(self, annex_b: bytes, is_keyframe: bool, sps_pps: bytes = b"") -> bytes:
         if not annex_b:
             return b""
+        if self._rust is not None:
+            return self._rust.mux_access_unit(annex_b, bool(is_keyframe), sps_pps, None)
         pts90k = int((time.monotonic() - self._t0) * 90000.0)
-        aud = b"\x00\x00\x00\x01\x09\xF0"
-        es = aud + (sps_pps if is_keyframe and sps_pps else b"") + annex_b
+        aud = b"\x00\x00\x00\x01\x46\x01\x50" if self._codec == "hevc" else b"\x00\x00\x00\x01\x09\xF0"
+        # Avoid duplicating SPS/PPS if the access unit already carries it in-band
+        prepend_cfg = sps_pps if (is_keyframe and sps_pps and not annex_b.startswith(sps_pps)) else b""
+        es = aud + prepend_cfg + annex_b
 
         pes = b"\x00\x00\x01\xE0\x00\x00\x80\x80\x05" + self._encode_pts(pts90k) + es
 
@@ -180,10 +219,11 @@ class ObsStreamServer:
         self._running = False
         self._bound_port = 0
 
-        # Raw H.264 pass-through subscriber queues
+        # Raw H.264/HEVC pass-through subscriber queues
         self._raw_lock = threading.Lock()
         self._sps_pps: bytes = b""
-        self._raw_subs: list[queue.Queue[tuple[bytes, bool, bytes]]] = []
+        self._raw_codec: str = "h264"
+        self._raw_subs: list[queue.Queue[tuple[bytes, bool, bytes, str]]] = []
 
     @property
     def is_running(self) -> bool:
@@ -207,6 +247,10 @@ class ObsStreamServer:
         with self._raw_lock:
             self._sps_pps = bytes(sps_pps)
 
+    def set_raw_codec(self, codec: str) -> None:
+        with self._raw_lock:
+            self._raw_codec = "hevc" if codec.lower() in ("hevc", "h265") else "h264"
+
     def push_raw_frame(self, annex_b: bytes, is_keyframe: bool) -> None:
         if not self._running:
             return
@@ -214,19 +258,20 @@ class ObsStreamServer:
             if not self._raw_subs:
                 return
             sps = self._sps_pps
+            codec = self._raw_codec
             subs = list(self._raw_subs)
         for q in subs:
             try:
-                q.put_nowait((annex_b, is_keyframe, sps))
+                q.put_nowait((annex_b, is_keyframe, sps, codec))
             except queue.Full:
                 try:
                     q.get_nowait()
-                    q.put_nowait((annex_b, is_keyframe, sps))
+                    q.put_nowait((annex_b, is_keyframe, sps, codec))
                 except queue.Empty:
                     pass
 
-    def _subscribe_raw(self) -> queue.Queue[tuple[bytes, bool, bytes]]:
-        q: queue.Queue[tuple[bytes, bool, bytes]] = queue.Queue(maxsize=30)
+    def _subscribe_raw(self) -> queue.Queue[tuple[bytes, bool, bytes, str]]:
+        q: queue.Queue[tuple[bytes, bool, bytes, str]] = queue.Queue(maxsize=30)
         with self._raw_lock:
             self._raw_subs.append(q)
         return q
@@ -332,14 +377,15 @@ class ObsStreamServer:
         handler.end_headers()
 
         sub = self._subscribe_raw()
-        muxer = RawH264TsMuxer()
+        muxer = RawH264TsMuxer(codec=self._raw_codec)
         got_key = False
         try:
             while self._running:
                 try:
-                    nalu, is_kf, sps_pps = sub.get(timeout=0.3)
+                    nalu, is_kf, sps_pps, codec = sub.get(timeout=0.3)
                 except queue.Empty:
                     continue
+                muxer.set_codec(codec)
                 if not got_key:
                     if not is_kf:
                         continue

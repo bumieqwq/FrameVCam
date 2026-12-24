@@ -174,6 +174,8 @@ object VcamProtocol {
         bitrateMode: String = "auto",
         activeBitrateKbps: Int = 0,
         cameraState: String = "active",
+        codec: String = "h264",
+        codecMode: String = "auto",
     ): ByteArray {
         val safeDevice = device.replace("\\", "\\\\").replace("\"", "\\\"")
         val safeTransMode = if (transportMode in listOf("auto", "udp", "tcp")) transportMode else "auto"
@@ -181,14 +183,21 @@ object VcamProtocol {
         val safeBrMode = if (bitrateMode == "manual") "manual" else "auto"
         val safeActiveBr = if (activeBitrateKbps > 0) activeBitrateKbps else bitrateKbps
         val safeCamState = if (cameraState == "preempted") "preempted" else "active"
-        val sb = StringBuilder(320)
+        val safeCodec = when (codec.trim().lowercase()) {
+            "hevc", "h265" -> "hevc"
+            "av1", "av01" -> "av1"
+            else -> "h264"
+        }
+        val safeCodecMode = if (codecMode == "manual") "manual" else "auto"
+        val sb = StringBuilder(384)
         sb.append('{')
         sb.append("\"device\":\"").append(safeDevice).append("\",")
         sb.append("\"width\":").append(width).append(',')
         sb.append("\"height\":").append(height).append(',')
         sb.append("\"fps\":").append(fps).append(',')
         sb.append("\"bitrate_kbps\":").append(bitrateKbps).append(',')
-        sb.append("\"codec\":\"h264\",")
+        sb.append("\"codec\":\"").append(safeCodec).append("\",")
+        sb.append("\"codec_mode\":\"").append(safeCodecMode).append("\",")
         sb.append("\"rotation\":").append(((rotation % 360) + 360) % 360).append(',')
         sb.append("\"rotation_mode\":\"").append(if (rotationMode == "manual") "manual" else "auto").append("\",")
         sb.append("\"facing\":\"").append(if (facing == "front") "front" else "back").append("\",")
@@ -241,6 +250,19 @@ object VcamProtocol {
                 sb.append(((z * 100f).toInt()) / 100.0)
             }
             sb.append("],\"has_flash\":").append(capabilities.hasFlash)
+            if (capabilities.codecs.isNotEmpty()) {
+                sb.append(",\"codecs\":[")
+                capabilities.codecs.forEachIndexed { idx, c ->
+                    if (idx > 0) sb.append(',')
+                    sb.append("{\"name\":\"").append(c.name)
+                        .append("\",\"hw_encode\":").append(c.hwEncode)
+                        .append(",\"max_w\":").append(c.maxWidth)
+                        .append(",\"max_h\":").append(c.maxHeight)
+                        .append(",\"low_latency\":").append(c.lowLatency)
+                        .append('}')
+                }
+                sb.append(']')
+            }
             sb.append('}')
         }
         sb.append('}')
@@ -252,9 +274,28 @@ object VcamProtocol {
         return packFrame(MSG_HEARTBEAT, payload)
     }
 
+    data class HeartbeatEcho(
+        val sentTimestampMs: Long,
+        val rxLossPct: Double? = null,
+        val rxFps: Double? = null,
+    )
+
     fun parseHeartbeatTimestamp(payload: ByteArray): Long? {
         if (payload.size < 8) return null
         return ByteBuffer.wrap(payload, 0, 8).order(ByteOrder.BIG_ENDIAN).long
+    }
+
+    /** Parses 8B legacy heartbeat or 12B v1.x echo carrying receiver loss_pct & rx_fps. */
+    fun parseHeartbeatEcho(payload: ByteArray): HeartbeatEcho? {
+        if (payload.size < 8) return null
+        val bb = ByteBuffer.wrap(payload).order(ByteOrder.BIG_ENDIAN)
+        val ts = bb.long
+        if (payload.size >= 12) {
+            val lossX10 = bb.short.toInt() and 0xFFFF
+            val fpsX10 = bb.short.toInt() and 0xFFFF
+            return HeartbeatEcho(ts, lossX10 / 10.0, fpsX10 / 10.0)
+        }
+        return HeartbeatEcho(ts, null, null)
     }
 
     fun buildStatusPayload(
@@ -275,6 +316,8 @@ object VcamProtocol {
         activeTransport: String = "tcp",
         bitrateMode: String = "auto",
         activeBitrateKbps: Int = 0,
+        codec: String = "h264",
+        codecMode: String = "auto",
     ): ByteArray {
         val fpsRounded = ((fps * 10.0).toInt()) / 10.0
         val zoomRounded = ((zoom * 100f).toInt()) / 100.0
@@ -286,8 +329,14 @@ object VcamProtocol {
         val safeATrans = if (activeTransport == "udp") "udp" else "tcp"
         val safeBMode = if (bitrateMode == "manual") "manual" else "auto"
         val safeABr = if (activeBitrateKbps > 0) activeBitrateKbps else bitrateKbps
+        val safeCodec = when (codec.trim().lowercase()) {
+            "hevc", "h265" -> "hevc"
+            "av1", "av01" -> "av1"
+            else -> "h264"
+        }
+        val safeCMode = if (codecMode == "manual") "manual" else "auto"
         val json =
-            """{"fps":$fpsRounded,"target_fps":$targetFps,"bitrate_kbps":$bitrateKbps,"facing":"$facing","torch":$torch,"zoom":$zoomRounded,"rotation_mode":"$mode","rotation":$rot,"width":$width,"height":$height,"rtt_ms":$rttMs,"loss_pct":$lossRounded,"camera_state":"$safeCam","transport_mode":"$safeTMode","active_transport":"$safeATrans","bitrate_mode":"$safeBMode","active_bitrate_kbps":$safeABr}"""
+            """{"fps":$fpsRounded,"target_fps":$targetFps,"bitrate_kbps":$bitrateKbps,"facing":"$facing","torch":$torch,"zoom":$zoomRounded,"rotation_mode":"$mode","rotation":$rot,"width":$width,"height":$height,"rtt_ms":$rttMs,"loss_pct":$lossRounded,"camera_state":"$safeCam","transport_mode":"$safeTMode","active_transport":"$safeATrans","bitrate_mode":"$safeBMode","active_bitrate_kbps":$safeABr,"codec":"$safeCodec","codec_mode":"$safeCMode"}"""
         return json.toByteArray(StandardCharsets.UTF_8)
     }
 

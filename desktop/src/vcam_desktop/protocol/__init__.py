@@ -15,8 +15,11 @@ from vcam_desktop.protocol.framing import (
     decode_rotation_flags,
     encode_rotation_flags,
     pack_frame,
+    pack_heartbeat_echo,
+    parse_heartbeat_echo,
 )
 from vcam_desktop.protocol.messages import (
+    CodecCapabilityInfo,
     ControlCommand,
     DeviceCapabilities,
     HelloMessage,
@@ -26,6 +29,7 @@ from vcam_desktop.protocol.messages import (
 )
 
 __all__ = [
+    "CodecCapabilityInfo",
     "ControlCommand",
     "DeviceCapabilities",
     "FLAG_KEYFRAME",
@@ -45,5 +49,7 @@ __all__ = [
     "decode_rotation_flags",
     "encode_rotation_flags",
     "pack_frame",
+    "pack_heartbeat_echo",
     "parse_connect_uri",
+    "parse_heartbeat_echo",
 ]

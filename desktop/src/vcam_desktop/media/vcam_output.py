@@ -1,11 +1,13 @@
-"""Cross-platform virtual camera output wrapper (Windows OBS/UnityCapture & macOS 12.7 OBS DAL)."""
+"""Cross-platform virtual camera output wrapper with native NV12/UYVY zero-roundtrip support."""
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
+import sys
 
 import numpy as np
+
+from vcam_desktop.media.pipeline import convert_rgb_to_vcam_format
 
 MACOS_DAL_PLUGIN_PATH = Path("/Library/CoreMediaIO/Plug-Ins/DAL/obs-mac-virtualcam.plugin")
 
@@ -16,6 +18,16 @@ def detect_available_backends() -> list[str]:
     if sys.platform == "darwin":
         return ["obs"]
     return ["v4l2loopback"]
+
+
+def preferred_native_format_for_backend(backend: str | None) -> list[str]:
+    """Return ordered pixel format candidates avoiding redundant CPU RGB<->YUV conversion."""
+    b = (backend or "").lower()
+    if sys.platform == "win32" and b in ("obs", ""):
+        return ["nv12", "rgb"]
+    if sys.platform == "darwin" and b in ("obs", ""):
+        return ["uyvy", "rgb"]
+    return ["rgb"]
 
 
 def build_missing_driver_help() -> str:
@@ -40,7 +52,7 @@ def build_missing_driver_help() -> str:
 
 
 class VirtualCamOutput:
-    """Thin lifecycle manager around pyvirtualcam.Camera."""
+    """Thin lifecycle manager around pyvirtualcam.Camera with native NV12/UYVY negotiation."""
 
     def __init__(self) -> None:
         self._cam = None
@@ -49,16 +61,22 @@ class VirtualCamOutput:
         self._fps = 30
         self._backend_name = ""
         self._device_name = ""
+        self._pixel_format = "rgb"
 
     @property
     def is_open(self) -> bool:
         return self._cam is not None
 
     @property
+    def pixel_format(self) -> str:
+        """Active negotiated pixel format: 'nv12' | 'uyvy' | 'i420' | 'rgb'."""
+        return self._pixel_format
+
+    @property
     def device_info(self) -> str:
         if not self.is_open:
             return ""
-        return f"{self._device_name} ({self._backend_name})"
+        return f"{self._device_name} ({self._backend_name}, {self._pixel_format.upper()})"
 
     def open(
         self,
@@ -66,12 +84,20 @@ class VirtualCamOutput:
         height: int = 720,
         fps: int = 30,
         preferred_backend: str = "auto",
+        prefer_native_format: bool = True,
     ) -> str:
         self.close()
         try:
             import pyvirtualcam
         except ImportError as exc:
             raise RuntimeError("未安装 pyvirtualcam，请先按平台依赖文件安装。") from exc
+
+        fmt_map = {
+            "rgb": pyvirtualcam.PixelFormat.RGB,
+            "nv12": pyvirtualcam.PixelFormat.NV12,
+            "uyvy": pyvirtualcam.PixelFormat.UYVY,
+            "i420": pyvirtualcam.PixelFormat.I420,
+        }
 
         backends: list[str | None]
         if preferred_backend and preferred_backend != "auto":
@@ -81,38 +107,51 @@ class VirtualCamOutput:
 
         last_err: Exception | None = None
         for backend in backends:
-            try:
-                kwargs = {
-                    "width": int(width),
-                    "height": int(height),
-                    "fps": int(fps),
-                    "fmt": pyvirtualcam.PixelFormat.RGB,
-                }
-                if backend is not None:
-                    kwargs["backend"] = backend
-                cam = pyvirtualcam.Camera(**kwargs)
-                self._cam = cam
-                self._width = int(width)
-                self._height = int(height)
-                self._fps = int(fps)
-                self._backend_name = str(cam.backend)
-                self._device_name = str(cam.device)
-                return self.device_info
-            except Exception as exc:
-                last_err = exc
+            fmt_candidates = preferred_native_format_for_backend(backend) if prefer_native_format else ["rgb"]
+            for fmt_key in fmt_candidates:
+                try:
+                    kwargs = {
+                        "width": int(width),
+                        "height": int(height),
+                        "fps": int(fps),
+                        "fmt": fmt_map[fmt_key],
+                    }
+                    if backend is not None:
+                        kwargs["backend"] = backend
+                    cam = pyvirtualcam.Camera(**kwargs)
+                    self._cam = cam
+                    self._width = int(width)
+                    self._height = int(height)
+                    self._fps = int(fps)
+                    self._backend_name = str(cam.backend)
+                    self._device_name = str(cam.device)
+                    self._pixel_format = fmt_key
+                    return self.device_info
+                except Exception as exc:
+                    last_err = exc
 
         raise RuntimeError(f"{build_missing_driver_help()}\n\n底层详情：{last_err}") from last_err
 
-    def send(self, frame_rgb: np.ndarray) -> None:
+    def send(self, frame: np.ndarray) -> None:
+        """Send a frame in either active native format or RGB24 (auto-converted if needed)."""
         if self._cam is None:
             return
-        if frame_rgb.shape != (self._height, self._width, 3):
-            raise ValueError(
-                f"Expected frame {(self._height, self._width, 3)}, got {frame_rgb.shape}"
-            )
-        if not frame_rgb.flags["C_CONTIGUOUS"]:
-            frame_rgb = np.ascontiguousarray(frame_rgb)
-        self._cam.send(frame_rgb)
+        if self._pixel_format == "rgb":
+            if frame.shape != (self._height, self._width, 3):
+                raise ValueError(
+                    f"Expected frame {(self._height, self._width, 3)}, got {frame.shape}"
+                )
+            if not frame.flags["C_CONTIGUOUS"]:
+                frame = np.ascontiguousarray(frame)
+            self._cam.send(frame)
+            return
+
+        # Allow callers (e.g. standby test card) to still pass RGB24 seamlessly
+        if frame.ndim == 3 and frame.shape == (self._height, self._width, 3):
+            frame = convert_rgb_to_vcam_format(frame, self._pixel_format)
+        elif not frame.flags["C_CONTIGUOUS"]:
+            frame = np.ascontiguousarray(frame)
+        self._cam.send(frame)
 
     def sleep_until_next_frame(self) -> None:
         if self._cam is not None:
@@ -127,3 +166,4 @@ class VirtualCamOutput:
             self._cam = None
             self._backend_name = ""
             self._device_name = ""
+            self._pixel_format = "rgb"

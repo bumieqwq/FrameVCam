@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import ipaddress
-import locale
 import re
 import socket
 import subprocess
