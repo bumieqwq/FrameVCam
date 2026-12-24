@@ -23,6 +23,7 @@ from vcam_desktop.debug_telemetry import percentile
 
 from vcam_desktop.media.decoder import BaseH264Decoder
 from vcam_desktop.media.pipeline import (
+    HwScaleSpec,
     LatestFrameBuffer,
     TransformConfig,
     apply_transform,
@@ -36,12 +37,13 @@ logger = logging.getLogger(__name__)
 
 @dataclass(slots=True)
 class _QueuedUnit:
-    kind: str  # "config" | "frame" | "reset" | "codec" | "engine"
+    kind: str  # "config" | "frame" | "reset" | "codec" | "engine" | "hw_scale"
     payload: bytes = b""
     rotation_deg: int = 0
     is_keyframe: bool = False
     codec_name: str = ""
     engine_name: str = ""
+    hw_scale_spec: HwScaleSpec | None = None
 
 
 class DecodeWorker:
@@ -132,6 +134,14 @@ class DecodeWorker:
             self._queue.append(_QueuedUnit(kind="engine", engine_name=engine_name))
             self._cond.notify()
 
+    def submit_hw_scale(self, spec: HwScaleSpec | None) -> None:
+        """Apply or clear NVDEC silicon crop+resize cleanly on the decode worker thread."""
+        with self._cond:
+            # Coalesce any pending hw_scale commands so rapid UI drags never pile up reopens
+            self._queue = deque(u for u in self._queue if u.kind != "hw_scale")
+            self._queue.append(_QueuedUnit(kind="hw_scale", hw_scale_spec=spec))
+            self._cond.notify()
+
     def submit_frame(self, payload: bytes, rotation_deg: int, is_keyframe: bool) -> None:
         with self._cond:
             # While switching codec or resetting stream, drop trailing non-keyframe P-frames cleanly
@@ -190,6 +200,20 @@ class DecodeWorker:
                     if fb_reason and self._on_engine_fallback is not None:
                         self._on_engine_fallback(unit.engine_name, actual_eng, fb_reason)
                 self._keyframe_fail_streak = 0
+                continue
+            if unit.kind == "hw_scale":
+                spec = unit.hw_scale_spec
+                if spec is None:
+                    self._decoder.clear_hw_crop_resize()
+                else:
+                    self._decoder.set_hw_crop_resize(
+                        spec.crop_top,
+                        spec.crop_bottom,
+                        spec.crop_left,
+                        spec.crop_right,
+                        spec.out_w,
+                        spec.out_h,
+                    )
                 continue
             if unit.kind == "config":
                 self._decoder.configure(unit.payload)
@@ -296,10 +320,31 @@ class FrameHub:
             return seq, (int(rgb.shape[1]), int(rgb.shape[0])), rot
         return seq, None, rot
 
-    def get_oriented_preview(self, local_rotation_deg: int, mirror_h: bool) -> tuple[int, np.ndarray | None]:
-        """Return cached oriented RGB24 source frame for CropCanvas edit view."""
-        seq, rgb, stream_rot = self._buf.get()
-        if rgb is None:
+    def latest_meta_ext(self) -> tuple[int, tuple[int, int] | None, int, bool, bool]:
+        """Return `(seq, raw_size, stream_rot, hw_pre_cropped, hw_pre_resized)` without RGB conversion."""
+        seq, rgb, avf, rot = self._buf.get_with_av()
+        if avf is not None and hasattr(avf, "width"):
+            return (
+                seq,
+                (int(avf.width), int(avf.height)),
+                rot,
+                bool(getattr(avf, "hw_pre_cropped", False)),
+                bool(getattr(avf, "hw_pre_resized", False)),
+            )
+        if rgb is not None:
+            return seq, (int(rgb.shape[1]), int(rgb.shape[0])), rot, False, False
+        return seq, None, rot, False, False
+
+    def get_oriented_preview(
+        self,
+        local_rotation_deg: int,
+        mirror_h: bool,
+        *,
+        max_edge: int = 1920,
+    ) -> tuple[int, np.ndarray | None]:
+        """Return cached oriented RGB24 frame for CropCanvas edit view (zero 4K RGB24 on RustDecodedFrame)."""
+        seq, rgb, avf, stream_rot = self._buf.get_with_av()
+        if rgb is None and avf is None:
             return seq, None
         total_rot = (local_rotation_deg + stream_rot) % 360
         key = (total_rot, bool(mirror_h))
@@ -308,7 +353,39 @@ class FrameHub:
                 self._transform_hits += 1
                 return seq, self._oriented_cache[key]
 
-        oriented = orient_frame(rgb, rotation_deg=total_rot, mirror_h=mirror_h)
+        oriented: np.ndarray | None = None
+        if avf is not None and hasattr(avf, "transform_rgb24"):
+            raw_w, raw_h = int(avf.width), int(avf.height)
+            eff_w, eff_h = (raw_h, raw_w) if ((total_rot // 90) % 2 == 1) else (raw_w, raw_h)
+            long_edge = max(eff_w, eff_h)
+            if max_edge > 0 and long_edge > max_edge:
+                scale = float(max_edge) / float(long_edge)
+                pv_w = max(16, int(round(eff_w * scale))) & ~1
+                pv_h = max(16, int(round(eff_h * scale))) & ~1
+            else:
+                pv_w = max(16, eff_w) & ~1
+                pv_h = max(16, eff_h) & ~1
+            try:
+                oriented = avf.transform_rgb24(
+                    0.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                    int(total_rot),
+                    bool(mirror_h),
+                    True,
+                    pv_w,
+                    pv_h,
+                )
+            except Exception:
+                oriented = None
+
+        if oriented is None:
+            _, src_rgb, _ = self._buf.get()
+            if src_rgb is None:
+                return seq, None
+            oriented = orient_frame(src_rgb, rotation_deg=total_rot, mirror_h=mirror_h)
+
         with self._cache_lock:
             if self._cache_seq == seq:
                 self._oriented_cache[key] = oriented

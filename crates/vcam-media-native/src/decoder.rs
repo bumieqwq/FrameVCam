@@ -2,10 +2,15 @@
 
 use std::ffi::{c_int, c_void, CString};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use thiserror::Error;
-use vcam_proto::pixel::{nv12_to_rgb24_simd, yuv420p_to_rgb24_simd};
+use vcam_proto::pixel::{
+    nv12_to_rgb24_simd, transform_nv12_simd, transform_yuv420p_simd, yuv420p_to_rgb24_simd,
+    CropSpec, OutputPixelFormat,
+};
+
+const AV_OPT_SEARCH_CHILDREN: c_int = 1;
 
 use crate::ffmpeg_dyn::{
     AvFrameHead, AvPacketHead, FfmpegApi, FfmpegLoadError, AV_CODEC_ID_AV1, AV_CODEC_ID_H264,
@@ -30,8 +35,90 @@ pub enum NativePixelFormat {
     Nv12,
 }
 
-/// Owned native decoded YUV frame copied cleanly out of FFmpeg's internal surface pool.
-#[derive(Debug, Clone)]
+impl NativePixelFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Yuv420p => "yuv420p",
+            Self::Nv12 => "nv12",
+        }
+    }
+}
+
+/// Optional NVIDIA NVDEC silicon hardware crop & resize spec (Stage 3 / Scheme 2 fast path).
+/// Crops `(top, bottom, left, right)` source pixels and scales inside GPU silicon before PCIe D2H copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HwCropResizeSpec {
+    pub crop_top: usize,
+    pub crop_bottom: usize,
+    pub crop_left: usize,
+    pub crop_right: usize,
+    pub out_w: usize,
+    pub out_h: usize,
+}
+
+impl HwCropResizeSpec {
+    pub fn normalized(self) -> Self {
+        Self {
+            crop_top: self.crop_top & !1,
+            crop_bottom: self.crop_bottom & !1,
+            crop_left: self.crop_left & !1,
+            crop_right: self.crop_right & !1,
+            out_w: (self.out_w.max(16)) & !1,
+            out_h: (self.out_h.max(16)) & !1,
+        }
+    }
+
+    pub fn has_crop(&self) -> bool {
+        self.crop_top > 0 || self.crop_bottom > 0 || self.crop_left > 0 || self.crop_right > 0
+    }
+}
+
+type PlaneTriple = (Vec<u8>, Vec<u8>, Vec<u8>);
+
+#[derive(Default)]
+struct PlanePool {
+    slots: Mutex<Vec<PlaneTriple>>,
+}
+
+impl PlanePool {
+    fn acquire(&self, y_cap: usize, uv_cap: usize, v_cap: usize) -> PlaneTriple {
+        if let Ok(mut g) = self.slots.lock() {
+            if let Some((mut y, mut u, mut v)) = g.pop() {
+                y.clear();
+                u.clear();
+                v.clear();
+                if y.capacity() < y_cap {
+                    y.reserve(y_cap - y.capacity());
+                }
+                if u.capacity() < uv_cap {
+                    u.reserve(uv_cap - u.capacity());
+                }
+                if v_cap > 0 && v.capacity() < v_cap {
+                    v.reserve(v_cap - v.capacity());
+                }
+                return (y, u, v);
+            }
+        }
+        (
+            Vec::with_capacity(y_cap),
+            Vec::with_capacity(uv_cap),
+            if v_cap > 0 { Vec::with_capacity(v_cap) } else { Vec::new() },
+        )
+    }
+
+    fn release(&self, mut y: Vec<u8>, mut u: Vec<u8>, mut v: Vec<u8>) {
+        if let Ok(mut g) = self.slots.lock() {
+            if g.len() < 4 {
+                y.clear();
+                u.clear();
+                v.clear();
+                g.push((y, u, v));
+            }
+        }
+    }
+}
+
+/// Owned native decoded YUV frame backed by a reusable zero-page-fault `PlanePool`.
 pub struct DecodedFrame {
     pub width: usize,
     pub height: usize,
@@ -39,9 +126,101 @@ pub struct DecodedFrame {
     pub y_plane: Vec<u8>,
     pub u_or_uv_plane: Vec<u8>,
     pub v_plane: Vec<u8>,
+    pub hw_pre_cropped: bool,
+    pub hw_pre_resized: bool,
+    pool: Option<Arc<PlanePool>>,
+}
+
+impl std::fmt::Debug for DecodedFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DecodedFrame")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("format", &self.format)
+            .field("hw_pre_cropped", &self.hw_pre_cropped)
+            .field("hw_pre_resized", &self.hw_pre_resized)
+            .finish()
+    }
+}
+
+impl Drop for DecodedFrame {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            let y = std::mem::take(&mut self.y_plane);
+            let u = std::mem::take(&mut self.u_or_uv_plane);
+            let v = std::mem::take(&mut self.v_plane);
+            pool.release(y, u, v);
+        }
+    }
 }
 
 impl DecodedFrame {
+    /// Transform directly in YUV/NV12 plane space via multi-core Rayon SIMD (ZERO 4K RGB24!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn transform_simd(
+        &self,
+        crop: CropSpec,
+        rotation_deg: u16,
+        mirror_h: bool,
+        stretch: bool,
+        out_w: usize,
+        out_h: usize,
+        out_fmt: OutputPixelFormat,
+    ) -> Result<Vec<u8>, NativeDecoderError> {
+        let eff_crop = if self.hw_pre_cropped {
+            CropSpec {
+                x: 0.0,
+                y: 0.0,
+                w: 1.0,
+                h: 1.0,
+            }
+        } else {
+            crop
+        };
+        match self.format {
+            NativePixelFormat::Nv12 => {
+                let uv_stride = self.width.div_ceil(2) * 2;
+                transform_nv12_simd(
+                    &self.y_plane,
+                    &self.u_or_uv_plane,
+                    self.width,
+                    uv_stride,
+                    self.width,
+                    self.height,
+                    eff_crop,
+                    rotation_deg,
+                    mirror_h,
+                    stretch,
+                    out_w,
+                    out_h,
+                    out_fmt,
+                )
+                .map_err(|e| NativeDecoderError::Decode(e.to_string()))
+            }
+            NativePixelFormat::Yuv420p => {
+                let cw = self.width.div_ceil(2);
+                transform_yuv420p_simd(
+                    &self.y_plane,
+                    &self.u_or_uv_plane,
+                    &self.v_plane,
+                    self.width,
+                    cw,
+                    cw,
+                    self.width,
+                    self.height,
+                    eff_crop,
+                    rotation_deg,
+                    mirror_h,
+                    stretch,
+                    out_w,
+                    out_h,
+                    out_fmt,
+                )
+                .map_err(|e| NativeDecoderError::Decode(e.to_string()))
+            }
+        }
+    }
+
     /// Convert this native YUV frame directly into contiguous RGB24 using `vcam-proto` SIMD.
     pub fn to_rgb24_simd(&self) -> Result<Vec<u8>, NativeDecoderError> {
         match self.format {
@@ -192,6 +371,10 @@ pub struct NativeVideoDecoder {
     hw_failed_in_session: bool,
     hw_successes: u64,
     consecutive_hw_errors: u32,
+    hw_crop_resize: Option<HwCropResizeSpec>,
+    hw_scale_disabled_for_session: bool,
+    hw_scale_active: bool,
+    plane_pool: Arc<PlanePool>,
     ctx: *mut c_void,
     parser: *mut c_void,
     pkt: *mut c_void,
@@ -221,6 +404,10 @@ impl NativeVideoDecoder {
             hw_failed_in_session: false,
             hw_successes: 0,
             consecutive_hw_errors: 0,
+            hw_crop_resize: None,
+            hw_scale_disabled_for_session: false,
+            hw_scale_active: false,
+            plane_pool: Arc::new(PlanePool::default()),
             ctx: std::ptr::null_mut(),
             parser: std::ptr::null_mut(),
             pkt,
@@ -248,6 +435,46 @@ impl NativeVideoDecoder {
         &self.api.avcodec_version_str
     }
 
+    pub fn is_hw_scale_active(&self) -> bool {
+        self.hw_scale_active
+    }
+
+    pub fn supports_hw_crop_resize(&self) -> bool {
+        self.is_hwaccel && self.active_backend.contains("_cuvid") && !self.hw_scale_disabled_for_session
+    }
+
+    #[cfg(test)]
+    pub(crate) fn plane_pool_len(&self) -> usize {
+        self.plane_pool.slots.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// Enable or clear NVIDIA NVDEC silicon hardware crop+resize (Scheme 2 fast path).
+    /// Returns `Ok(true)` if HW scale is active, `Ok(false)` if cleared or gracefully fallen back to Phase 1.
+    pub fn set_hw_crop_resize(&mut self, spec: Option<HwCropResizeSpec>) -> Result<bool, NativeDecoderError> {
+        let norm = spec.map(HwCropResizeSpec::normalized);
+        if norm == self.hw_crop_resize {
+            return Ok(self.hw_scale_active);
+        }
+        if norm.is_some() && !self.supports_hw_crop_resize() {
+            self.hw_crop_resize = None;
+            self.hw_scale_active = false;
+            return Ok(false);
+        }
+        self.hw_crop_resize = norm;
+        if let Err(err) = self.open_codec(false) {
+            if norm.is_some() {
+                // Automatic safe fallback to Phase 1 full-frame CUVID if driver rejects crop/resize
+                self.hw_crop_resize = None;
+                self.hw_scale_disabled_for_session = true;
+                self.hw_scale_active = false;
+                self.open_codec(false)?;
+                return Ok(false);
+            }
+            return Err(err);
+        }
+        Ok(self.hw_scale_active)
+    }
+
     pub fn configure(&mut self, sps_pps: &[u8]) {
         if !sps_pps.is_empty() && !is_clearly_mismatched_codec(&self.codec_name, sps_pps) {
             self.sps_pps.clear();
@@ -262,6 +489,8 @@ impl NativeVideoDecoder {
         if norm != self.codec_name {
             self.codec_name = norm.to_string();
             self.hw_failed_in_session = false;
+            self.hw_crop_resize = None;
+            self.hw_scale_active = false;
             self.consecutive_hw_errors = 0;
             self.sps_pps.clear();
             self.sent_config = false;
@@ -273,6 +502,11 @@ impl NativeVideoDecoder {
     pub fn reset(&mut self) -> Result<(), NativeDecoderError> {
         self.sps_pps.clear();
         self.sent_config = false;
+        if self.hw_scale_active || self.hw_crop_resize.is_some() {
+            self.hw_crop_resize = None;
+            self.hw_scale_active = false;
+            return self.open_codec(false);
+        }
         if !self.ctx.is_null() {
             unsafe { (self.api.avcodec_flush_buffers)(self.ctx) };
         }
@@ -320,6 +554,31 @@ impl NativeVideoDecoder {
             unsafe {
                 (self.api.av_opt_set)(ctx, flags_k.as_ptr(), flags_v.as_ptr(), 0);
             }
+            let mut applied_hw_scale = false;
+            if is_hw && name.ends_with("_cuvid") && !self.hw_scale_disabled_for_session {
+                if let Some(spec) = self.hw_crop_resize {
+                    let resize_k = CString::new("resize").unwrap();
+                    let resize_v = CString::new(format!("{}x{}", spec.out_w, spec.out_h)).unwrap();
+                    let rc_res = unsafe {
+                        (self.api.av_opt_set)(ctx, resize_k.as_ptr(), resize_v.as_ptr(), AV_OPT_SEARCH_CHILDREN)
+                    };
+                    let mut rc_crop = 0;
+                    if spec.has_crop() {
+                        let crop_k = CString::new("crop").unwrap();
+                        let crop_v = CString::new(format!(
+                            "{}x{}x{}x{}",
+                            spec.crop_top, spec.crop_bottom, spec.crop_left, spec.crop_right
+                        ))
+                        .unwrap();
+                        rc_crop = unsafe {
+                            (self.api.av_opt_set)(ctx, crop_k.as_ptr(), crop_v.as_ptr(), AV_OPT_SEARCH_CHILDREN)
+                        };
+                    }
+                    if rc_res == 0 && rc_crop == 0 {
+                        applied_hw_scale = true;
+                    }
+                }
+            }
             if !is_hw {
                 let threads_k = CString::new("threads").unwrap();
                 let threads_v = CString::new("4").unwrap();
@@ -334,14 +593,26 @@ impl NativeVideoDecoder {
             if rc < 0 {
                 let mut tmp = ctx;
                 unsafe { (self.api.avcodec_free_context)(&mut tmp) };
+                if applied_hw_scale {
+                    // Driver rejected CUVID crop/resize -> retry clean full-frame CUVID immediately
+                    self.hw_crop_resize = None;
+                    self.hw_scale_disabled_for_session = true;
+                    self.hw_scale_active = false;
+                    return self.open_codec(force_software);
+                }
                 last_err = NativeDecoderError::OpenFailed(name.to_string(), rc);
                 continue;
             }
             self.ctx = ctx;
             self.parser = unsafe { (self.api.av_parser_init)(parser_id) };
             self.is_hwaccel = is_hw;
+            self.hw_scale_active = applied_hw_scale;
             self.active_backend = if is_hw {
-                format!("native-hw:{name}")
+                if applied_hw_scale {
+                    format!("native-hw:{name}+hwscale")
+                } else {
+                    format!("native-hw:{name}")
+                }
             } else {
                 format!("native-sw:{name}")
             };
@@ -394,11 +665,8 @@ impl NativeVideoDecoder {
             return None;
         }
         let y_stride = head.linesize[0] as usize;
-        let mut y_plane = Vec::with_capacity(w * h);
-        for r in 0..h {
-            let row = std::slice::from_raw_parts(head.data[0].add(r * y_stride), w);
-            y_plane.extend_from_slice(row);
-        }
+        let hw_pre_cropped = self.hw_scale_active && self.hw_crop_resize.is_some_and(|s| s.has_crop());
+        let hw_pre_resized = self.hw_scale_active;
 
         if head.format == self.api.pix_fmt_nv12 {
             if head.data[1].is_null() || head.linesize[1] <= 0 {
@@ -407,10 +675,21 @@ impl NativeVideoDecoder {
             let uv_h = h.div_ceil(2);
             let uv_w = w.div_ceil(2) * 2;
             let uv_stride = head.linesize[1] as usize;
-            let mut uv_plane = Vec::with_capacity(uv_w * uv_h);
-            for r in 0..uv_h {
-                let row = std::slice::from_raw_parts(head.data[1].add(r * uv_stride), uv_w);
-                uv_plane.extend_from_slice(row);
+            let (mut y_plane, mut uv_plane, v_plane) = self.plane_pool.acquire(w * h, uv_w * uv_h, 0);
+
+            if y_stride == w {
+                y_plane.extend_from_slice(std::slice::from_raw_parts(head.data[0], w * h));
+            } else {
+                for r in 0..h {
+                    y_plane.extend_from_slice(std::slice::from_raw_parts(head.data[0].add(r * y_stride), w));
+                }
+            }
+            if uv_stride == uv_w {
+                uv_plane.extend_from_slice(std::slice::from_raw_parts(head.data[1], uv_w * uv_h));
+            } else {
+                for r in 0..uv_h {
+                    uv_plane.extend_from_slice(std::slice::from_raw_parts(head.data[1].add(r * uv_stride), uv_w));
+                }
             }
             return Some(DecodedFrame {
                 width: w,
@@ -418,7 +697,10 @@ impl NativeVideoDecoder {
                 format: NativePixelFormat::Nv12,
                 y_plane,
                 u_or_uv_plane: uv_plane,
-                v_plane: Vec::new(),
+                v_plane,
+                hw_pre_cropped,
+                hw_pre_resized,
+                pool: Some(Arc::clone(&self.plane_pool)),
             });
         }
 
@@ -430,11 +712,29 @@ impl NativeVideoDecoder {
             let ch = h.div_ceil(2);
             let u_stride = head.linesize[1] as usize;
             let v_stride = head.linesize[2] as usize;
-            let mut u_plane = Vec::with_capacity(cw * ch);
-            let mut v_plane = Vec::with_capacity(cw * ch);
-            for r in 0..ch {
-                u_plane.extend_from_slice(std::slice::from_raw_parts(head.data[1].add(r * u_stride), cw));
-                v_plane.extend_from_slice(std::slice::from_raw_parts(head.data[2].add(r * v_stride), cw));
+            let (mut y_plane, mut u_plane, mut v_plane) =
+                self.plane_pool.acquire(w * h, cw * ch, cw * ch);
+
+            if y_stride == w {
+                y_plane.extend_from_slice(std::slice::from_raw_parts(head.data[0], w * h));
+            } else {
+                for r in 0..h {
+                    y_plane.extend_from_slice(std::slice::from_raw_parts(head.data[0].add(r * y_stride), w));
+                }
+            }
+            if u_stride == cw {
+                u_plane.extend_from_slice(std::slice::from_raw_parts(head.data[1], cw * ch));
+            } else {
+                for r in 0..ch {
+                    u_plane.extend_from_slice(std::slice::from_raw_parts(head.data[1].add(r * u_stride), cw));
+                }
+            }
+            if v_stride == cw {
+                v_plane.extend_from_slice(std::slice::from_raw_parts(head.data[2], cw * ch));
+            } else {
+                for r in 0..ch {
+                    v_plane.extend_from_slice(std::slice::from_raw_parts(head.data[2].add(r * v_stride), cw));
+                }
             }
             return Some(DecodedFrame {
                 width: w,
@@ -443,6 +743,9 @@ impl NativeVideoDecoder {
                 y_plane,
                 u_or_uv_plane: u_plane,
                 v_plane,
+                hw_pre_cropped,
+                hw_pre_resized,
+                pool: Some(Arc::clone(&self.plane_pool)),
             });
         }
 
@@ -480,6 +783,15 @@ impl NativeVideoDecoder {
             }
             Ok(None) => Ok(None),
             Err(err) => {
+                // If NVDEC silicon hwscale failed mid-stream (e.g. resolution shrink invalidating crop),
+                // safely revert to Phase 1 full-frame CUVID first before counting HW errors.
+                if self.hw_scale_active {
+                    self.hw_crop_resize = None;
+                    self.hw_scale_active = false;
+                    self.open_codec(false)?;
+                    self.sent_config = false;
+                    return self.decode(nalu_bytes);
+                }
                 // Require 3 consecutive real decode errors before permanently falling back from HW -> SW
                 // so 1-2 stale transition packets during camera/codec switch never poison HW decode.
                 if self.is_hwaccel {

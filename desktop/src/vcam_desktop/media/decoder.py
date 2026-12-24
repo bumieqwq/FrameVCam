@@ -77,6 +77,8 @@ class BaseH264Decoder(ABC):
     codec_name: str = "h264"
     active_backend: str = "software"
     is_hwaccel: bool = False
+    is_hw_scale_active: bool = False
+    supports_hw_crop_resize: bool = False
 
     @abstractmethod
     def configure(self, sps_pps: bytes, width: int = 0, height: int = 0) -> None:
@@ -87,8 +89,24 @@ class BaseH264Decoder(ABC):
         """Decode one access unit into an RGB24 (H, W, 3) uint8 ndarray."""
 
     def decode_video_frame(self, nalu_bytes: bytes) -> Any | None:
-        """Optional zero-copy native VideoFrame output (falls back to ndarray)."""
+        """Optional zero-copy native VideoFrame / RustDecodedFrame output (falls back to ndarray)."""
         return self.decode(nalu_bytes)
+
+    def set_hw_crop_resize(
+        self,
+        crop_top: int,
+        crop_bottom: int,
+        crop_left: int,
+        crop_right: int,
+        out_w: int,
+        out_h: int,
+    ) -> bool:
+        """Optional GPU silicon crop+resize fast path (supported on NVIDIA NVDEC/CUVID)."""
+        return False
+
+    def clear_hw_crop_resize(self) -> bool:
+        """Disable GPU silicon crop+resize and return to full-frame decoding."""
+        return False
 
     def set_codec(self, codec_name: str) -> None:
         """Switch codec (e.g. h264 <-> hevc <-> av1) and reset decoder state."""
@@ -467,8 +485,13 @@ class NativeRustDecoder(BaseH264Decoder):
             prefer_hw=prefer_hw,
             lib_dirs=_pyav_ffmpeg_lib_dirs(),
         )
+        self._sync_native_state()
+
+    def _sync_native_state(self) -> None:
         self.active_backend = str(self._native.active_backend)
         self.is_hwaccel = bool(self._native.is_hwaccel)
+        self.is_hw_scale_active = bool(getattr(self._native, "is_hw_scale_active", False))
+        self.supports_hw_crop_resize = bool(getattr(self._native, "supports_hw_crop_resize", False))
 
     def configure(self, sps_pps: bytes, width: int = 0, height: int = 0) -> None:
         if sps_pps:
@@ -479,23 +502,80 @@ class NativeRustDecoder(BaseH264Decoder):
         if norm != self.codec_name:
             self._native.set_codec(norm)
             self.codec_name = norm
-            self.active_backend = str(self._native.active_backend)
-            self.is_hwaccel = bool(self._native.is_hwaccel)
+            self._sync_native_state()
+
+    def set_hw_crop_resize(
+        self,
+        crop_top: int,
+        crop_bottom: int,
+        crop_left: int,
+        crop_right: int,
+        out_w: int,
+        out_h: int,
+    ) -> bool:
+        if not hasattr(self._native, "set_hw_crop_resize"):
+            return False
+        try:
+            active = bool(
+                self._native.set_hw_crop_resize(
+                    int(crop_top),
+                    int(crop_bottom),
+                    int(crop_left),
+                    int(crop_right),
+                    int(out_w),
+                    int(out_h),
+                )
+            )
+            self._sync_native_state()
+            return active
+        except Exception as exc:
+            logger.debug("NativeRustDecoder set_hw_crop_resize fallback: %s", exc)
+            self._sync_native_state()
+            return False
+
+    def clear_hw_crop_resize(self) -> bool:
+        if not hasattr(self._native, "clear_hw_crop_resize"):
+            return False
+        try:
+            active = bool(self._native.clear_hw_crop_resize())
+            self._sync_native_state()
+            return active
+        except Exception as exc:
+            logger.debug("NativeRustDecoder clear_hw_crop_resize warning: %s", exc)
+            self._sync_native_state()
+            return False
+
+    def decode_video_frame(self, nalu_bytes: bytes) -> Any | None:
+        """Zero-4K-RGB native YUV/NV12 decode returning a `RustDecodedFrame` handle."""
+        if not nalu_bytes:
+            return None
+        try:
+            if hasattr(self._native, "decode_frame"):
+                frame = self._native.decode_frame(nalu_bytes)
+            else:
+                frame = self._native.decode_rgb24(nalu_bytes)
+            self._sync_native_state()
+            return frame
+        except Exception as exc:
+            logger.debug("NativeRustDecoder decode_frame warning: %s", exc)
+            self._sync_native_state()
+            return None
 
     def decode(self, nalu_bytes: bytes) -> np.ndarray | None:
         if not nalu_bytes:
             return None
         try:
             out = self._native.decode_rgb24(nalu_bytes)
-            self.active_backend = str(self._native.active_backend)
-            self.is_hwaccel = bool(self._native.is_hwaccel)
+            self._sync_native_state()
             return out
         except Exception as exc:
             logger.debug("NativeRustDecoder warning: %s", exc)
+            self._sync_native_state()
             return None
 
     def reset(self) -> None:
         self._native.reset()
+        self._sync_native_state()
 
     def close(self) -> None:
         pass
@@ -572,6 +652,34 @@ class ManagedDecoder(BaseH264Decoder):
             self.active_backend = str(self._inner.active_backend)
             self.is_hwaccel = bool(self._inner.is_hwaccel)
             self.codec_name = str(self._inner.codec_name)
+            self.is_hw_scale_active = bool(getattr(self._inner, "is_hw_scale_active", False))
+            self.supports_hw_crop_resize = bool(getattr(self._inner, "supports_hw_crop_resize", False))
+
+    def set_hw_crop_resize(
+        self,
+        crop_top: int,
+        crop_bottom: int,
+        crop_left: int,
+        crop_right: int,
+        out_w: int,
+        out_h: int,
+    ) -> bool:
+        with self._lock:
+            if self._inner is None:
+                return False
+            active = self._inner.set_hw_crop_resize(
+                crop_top, crop_bottom, crop_left, crop_right, out_w, out_h
+            )
+            self._sync_meta_locked()
+            return active
+
+    def clear_hw_crop_resize(self) -> bool:
+        with self._lock:
+            if self._inner is None:
+                return False
+            active = self._inner.clear_hw_crop_resize()
+            self._sync_meta_locked()
+            return active
 
     def _open_with_cascade(self, target_engine: str) -> tuple[str, str | None]:
         chain = _ENGINE_FALLBACK_ORDER.get(normalize_decoder_engine(target_engine), ("compat_pyav",))

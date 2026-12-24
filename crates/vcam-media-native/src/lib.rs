@@ -12,7 +12,9 @@ pub mod decoder;
 pub mod ffmpeg_dyn;
 pub mod session;
 
-pub use decoder::{DecodedFrame, NativeDecoderError, NativePixelFormat, NativeVideoDecoder};
+pub use decoder::{
+    DecodedFrame, HwCropResizeSpec, NativeDecoderError, NativePixelFormat, NativeVideoDecoder,
+};
 pub use ffmpeg_dyn::{discover_ffmpeg_libs, FfmpegApi, FfmpegLoadError};
 pub use session::{NativeMediaSession, NativeSessionStats, NativeTransformParams};
 
@@ -58,6 +60,54 @@ mod tests {
             assert!(!is_clearly_mismatched_codec("hevc", pkt));
             assert!(is_clearly_mismatched_codec("h264", pkt));
         }
+    }
+
+    #[test]
+    fn hw_crop_resize_spec_alignment_and_cuvid_toggle() {
+        let raw = HwCropResizeSpec {
+            crop_top: 101,
+            crop_bottom: 103,
+            crop_left: 205,
+            crop_right: 207,
+            out_w: 1281,
+            out_h: 721,
+        };
+        let norm = raw.normalized();
+        assert_eq!(norm.crop_top, 100);
+        assert_eq!(norm.crop_bottom, 102);
+        assert_eq!(norm.crop_left, 204);
+        assert_eq!(norm.crop_right, 206);
+        assert_eq!(norm.out_w, 1280);
+        assert_eq!(norm.out_h, 720);
+        assert!(norm.has_crop());
+
+        let no_crop = HwCropResizeSpec {
+            crop_top: 0,
+            crop_bottom: 0,
+            crop_left: 0,
+            crop_right: 0,
+            out_w: 1280,
+            out_h: 720,
+        };
+        assert!(!no_crop.has_crop());
+
+        if discover_ffmpeg_libs(&[]).is_none() {
+            return;
+        }
+        let mut dec = NativeVideoDecoder::new("hevc", true, &[]).expect("open hevc");
+        assert_eq!(dec.plane_pool_len(), 0);
+        let active = dec.set_hw_crop_resize(Some(norm)).expect("set hw crop resize");
+        if dec.supports_hw_crop_resize() {
+            assert!(active, "CUVID backend should activate hwscale");
+            assert!(dec.is_hw_scale_active());
+            assert!(dec.active_backend().ends_with("+hwscale"));
+        } else {
+            assert!(!active);
+        }
+        let cleared = dec.set_hw_crop_resize(None).expect("clear hw crop resize");
+        assert!(!cleared);
+        assert!(!dec.is_hw_scale_active());
+        assert!(!dec.active_backend().ends_with("+hwscale"));
     }
 }
 
