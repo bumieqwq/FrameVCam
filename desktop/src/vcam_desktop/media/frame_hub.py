@@ -14,9 +14,12 @@ from collections.abc import Callable
 from dataclasses import dataclass
 import logging
 import threading
+import time
 from typing import Any
 
 import numpy as np
+
+from vcam_desktop.debug_telemetry import percentile
 
 from vcam_desktop.media.decoder import BaseH264Decoder
 from vcam_desktop.media.pipeline import (
@@ -63,11 +66,25 @@ class DecodeWorker:
         self._thread: threading.Thread | None = None
         self._dropped_frames = 0
         self._keyframe_fail_streak = 0
+        self._decode_ms_samples: deque[float] = deque(maxlen=120)
+        self._decoded_total = 0
 
     @property
     def dropped_frames(self) -> int:
         with self._cond:
             return self._dropped_frames
+
+    def perf_snapshot(self) -> dict[str, float | int]:
+        with self._cond:
+            samples = list(self._decode_ms_samples)
+            dropped = self._dropped_frames
+            decoded_total = self._decoded_total
+        return {
+            "decode_p50_ms": round(percentile(samples, 50), 3),
+            "decode_p95_ms": round(percentile(samples, 95), 3),
+            "decoded_total": decoded_total,
+            "dropped_frames": dropped,
+        }
 
     def start(self) -> None:
         if self._running:
@@ -155,8 +172,13 @@ class DecodeWorker:
                 self._decoder.configure(unit.payload)
                 continue
 
+            t0 = time.perf_counter()
             decoded = self._decoder.decode_video_frame(unit.payload)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
             if decoded is not None:
+                with self._cond:
+                    self._decode_ms_samples.append(elapsed_ms)
+                    self._decoded_total += 1
                 self._keyframe_fail_streak = 0
                 if isinstance(decoded, np.ndarray):
                     seq = self._hub.publish(rgb_frame=decoded, av_frame=None, stream_rotation=unit.rotation_deg)
@@ -182,11 +204,25 @@ class FrameHub:
         self._oriented_cache: dict[tuple[int, bool], np.ndarray] = {}
         self._transform_hits = 0
         self._transform_misses = 0
+        self._transform_ms_samples: deque[float] = deque(maxlen=120)
 
     @property
     def cache_stats(self) -> tuple[int, int]:
         with self._cache_lock:
             return self._transform_hits, self._transform_misses
+
+    def perf_snapshot(self) -> dict[str, float | int]:
+        with self._cache_lock:
+            samples = list(self._transform_ms_samples)
+            hits = self._transform_hits
+            misses = self._transform_misses
+        total = hits + misses
+        hit_pct = round(100.0 * hits / total, 1) if total > 0 else 0.0
+        return {
+            "transform_p50_ms": round(percentile(samples, 50), 3),
+            "transform_p95_ms": round(percentile(samples, 95), 3),
+            "cache_hit_pct": hit_pct,
+        }
 
     def publish(
         self,
@@ -257,17 +293,20 @@ class FrameHub:
                 self._transform_hits += 1
                 return seq, self._rgb_cache[key]
 
+        t0 = time.perf_counter()
         out = fast_transform_avframe_to_vcam(avf, eff_cfg, "rgb")
         if out is None:
             _, src_rgb, _ = self._buf.get()
             if src_rgb is None:
                 return seq, None
             out = apply_transform(src_rgb, eff_cfg)
+        xform_ms = (time.perf_counter() - t0) * 1000.0
 
         with self._cache_lock:
             if self._cache_seq == seq:
                 self._rgb_cache[key] = out
             self._transform_misses += 1
+            self._transform_ms_samples.append(xform_ms)
         return seq, out
 
     def get_output_for_vcam(
@@ -297,6 +336,7 @@ class FrameHub:
                 self._transform_hits += 1
                 return seq, self._vcam_cache[vkey]
 
+        t0 = time.perf_counter()
         # 1. Try direct zero-RGB YUV -> NV12/UYVY fast path first
         out = fast_transform_avframe_to_vcam(avf, eff_cfg, fmt)
         if out is None:
@@ -305,9 +345,11 @@ class FrameHub:
             if rgb_out is None:
                 return seq, None
             out = convert_rgb_to_vcam_format(rgb_out, fmt)
+        xform_ms = (time.perf_counter() - t0) * 1000.0
 
         with self._cache_lock:
             if self._cache_seq == seq:
                 self._vcam_cache[vkey] = out
             self._transform_misses += 1
+            self._transform_ms_samples.append(xform_ms)
         return seq, out

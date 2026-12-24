@@ -2,6 +2,7 @@ package com.vcam.android
 
 import android.Manifest
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.SurfaceTexture
 import android.hardware.Sensor
@@ -12,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.util.TypedValue
 import android.view.GestureDetector
 import android.view.Gravity
@@ -67,6 +69,7 @@ class MainActivity : AppCompatActivity() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val sentFrameCounter = AtomicInteger(0)
+    private var telemetryTickCount = 0
 
     private var isStreaming = false
     private var cameraPreempted = false
@@ -153,6 +156,16 @@ class MainActivity : AppCompatActivity() {
                 binding.tvTelemetry.text = if (cameraPreempted) "待机" else String.format("%.1f FPS · %s", fps, brStr)
                 positionStatusPillForOrientation(currentUiIconAngle)
                 pushStatusToPc(fps)
+                telemetryTickCount += 1
+                if (telemetryTickCount % 3 == 1) {
+                    Log.i(
+                        "VCamField",
+                        "TX res=${selectedWidth}x${selectedHeight}@${selectedFps}fps actualFps=${String.format("%.1f", fps)} " +
+                            "codec=$selectedCodec($codecMode) br=${activeBitrateKbps}kbps transport=${streamClient.activeTransport} " +
+                            "rtt=${streamClient.latestRttMs}ms loss=${String.format("%.1f", streamClient.latestLossPct)}% " +
+                            "preempted=$cameraPreempted",
+                    )
+                }
                 mainHandler.postDelayed(this, 1500L)
             }
         }
@@ -216,6 +229,29 @@ class MainActivity : AppCompatActivity() {
 
         binding.etHost.setText(prefs.host)
         binding.etPort.setText(prefs.port.toString())
+
+        // Debug-only field-test intent extras (ignored in non-debuggable builds)
+        val isDebuggable = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (isDebuggable && intent != null) {
+            val extraHost = intent.getStringExtra("vcam_host")?.trim().orEmpty()
+            val extraPort = intent.getIntExtra("vcam_port", 0)
+            if (extraHost.isNotEmpty()) {
+                binding.etHost.setText(extraHost)
+                prefs.host = extraHost
+            }
+            if (extraPort in 1..65535) {
+                binding.etPort.setText(extraPort.toString())
+                prefs.port = extraPort
+            }
+            if (intent.getBooleanExtra("vcam_auto_start", false)) {
+                Log.i("VCamField", "Debug intent auto-start scheduled -> ${binding.etHost.text}:${binding.etPort.text}")
+                mainHandler.postDelayed({
+                    if (!isStreaming && hasCameraPermission()) {
+                        startStreaming()
+                    }
+                }, 1500L)
+            }
+        }
 
         cameraEngine = Camera2StreamEngine(
             context = this,
@@ -1338,6 +1374,12 @@ class MainActivity : AppCompatActivity() {
             }
             isStreaming = true
             sentFrameCounter.set(0)
+            telemetryTickCount = 0
+            Log.i(
+                "VCamField",
+                "StreamConnected res=${selectedWidth}x${selectedHeight}@${selectedFps}fps codec=$selectedCodec($codecMode) " +
+                    "br=${activeBitrateKbps}kbps transport=${streamClient.activeTransport}",
+            )
             setStreamButtonState(StreamBtnState.STREAMING)
             setDrawerExpanded(false)
             binding.llLinkMetrics.visibility = View.VISIBLE
@@ -1356,6 +1398,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun stopStreaming(reason: String? = null) {
+        if (isStreaming || reason != null) {
+            Log.i("VCamField", "StreamStopped reason=${reason ?: "user"}")
+        }
         isStreaming = false
         mainHandler.removeCallbacks(telemetryRunnable)
         val oldEnc = encoder
@@ -1448,6 +1493,7 @@ class MainActivity : AppCompatActivity() {
                     reqFps
                 }
                 val br = json.optInt("bitrate_kbps", selectedBitrateKbps)
+                Log.i("VCamField", "PC cmd set_stream_config: ${w}x${h}@${reqFps}fps(safe=$safeFps) br=${br}kbps")
                 applyStreamSpecSelection(w, h, safeFps, br)
             }
             "set_rotation_mode" -> {
@@ -1467,6 +1513,7 @@ class MainActivity : AppCompatActivity() {
             "set_codec" -> {
                 val mode = json.optString("mode", "auto")
                 val codec = json.optString("codec", "h264")
+                Log.i("VCamField", "PC cmd set_codec: mode=$mode codec=$codec")
                 setCodecSelection(mode, codec)
             }
             "reacquire_camera" -> {

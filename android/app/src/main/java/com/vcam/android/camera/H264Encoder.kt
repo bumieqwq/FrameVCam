@@ -55,9 +55,11 @@ class H264Encoder(
         }
 
         val mediaCodec = MediaCodec.createEncoderByType(mime)
+        var usedFallback = false
         try {
             mediaCodec.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         } catch (firstErr: Exception) {
+            usedFallback = true
             Log.w(TAG, "Primary MediaCodec.configure($mime) failed (${firstErr.message}); retrying base format")
             val fallbackFmt = MediaFormat.createVideoFormat(mime, width, height).apply {
                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
@@ -69,6 +71,11 @@ class H264Encoder(
         }
         val encSurface = mediaCodec.createInputSurface()
         mediaCodec.start()
+        Log.i(
+            TAG,
+            "Encoder started: codec=$normalizedCodec mime=$mime impl=${mediaCodec.name} " +
+                "${width}x${height}@${fps}fps ${bitrateBps / 1000}kbps fallback=$usedFallback",
+        )
 
         codec = mediaCodec
         surface = encSurface

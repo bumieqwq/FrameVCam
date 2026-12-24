@@ -28,6 +28,8 @@ from PySide6.QtWidgets import (
 )
 
 from vcam_desktop.config import AppConfig, load_config, save_config
+from vcam_desktop.debug_telemetry import TelemetryRecorder
+from vcam_desktop.rust_bridge import rust_enabled
 from vcam_desktop.media import (
     CropRect,
     DecodeWorker,
@@ -132,9 +134,17 @@ class MainWindow(QMainWindow):
     sig_usb_reverse_restored = Signal(object, int)
     sig_codec_fallback = Signal(str)
 
-    def __init__(self, config: AppConfig | None = None) -> None:
+    def __init__(
+        self,
+        config: AppConfig | None = None,
+        telemetry_recorder: TelemetryRecorder | None = None,
+    ) -> None:
         super().__init__()
         self._cfg = config or load_config()
+        self._telemetry = telemetry_recorder
+        self._latest_rtt_ms = -1
+        self._latest_loss_pct = 0.0
+        self._latest_rx_mbps = 0.0
 
         self.setWindowTitle("VCam Desktop - 无线虚拟摄像头")
         self.setWindowIcon(load_icon("videocam-outline", "#38BDF8", 24))
@@ -1295,6 +1305,20 @@ class MainWindow(QMainWindow):
         self._status_left.setText(
             f"已连接: {msg.device} ({msg.width}x{msg.height} @ {msg.fps}fps {msg.active_transport.upper()})"
         )
+        logger.info(
+            "[FIELD] HELLO device=%s res=%dx%d@%dfps codec=%s(%s) transport=%s(%s) br=%dkbps caps_codecs=%s decoder=%s",
+            msg.device,
+            msg.width,
+            msg.height,
+            msg.fps,
+            self._active_codec,
+            msg.codec_mode,
+            msg.active_transport,
+            msg.transport_mode,
+            msg.bitrate_kbps,
+            msg.capabilities.codecs if msg.capabilities else [],
+            self._decoder.active_backend,
+        )
 
     def _apply_camera_preempted_ui(self, preempted: bool) -> None:
         self._camera_preempted = preempted
@@ -1453,6 +1477,8 @@ class MainWindow(QMainWindow):
             self._loss_badge.setStyleSheet(f"color: {loss_color}; font-weight: 700; font-family: Consolas, monospace;")
 
     def _on_status(self, st: StatusMessage) -> None:
+        self._latest_rtt_ms = st.rtt_ms
+        self._latest_loss_pct = st.loss_pct
         self._update_proto_badge(st.active_transport)
         self._update_link_metrics_ui(st.rtt_ms, st.loss_pct)
         self._apply_camera_preempted_ui(st.camera_state == "preempted")
@@ -1493,6 +1519,7 @@ class MainWindow(QMainWindow):
             self._sync_output_to_input(input_fps=st.target_fps)
 
     def _on_error(self, message: str) -> None:
+        logger.warning("[FIELD] Stream error: %s", message)
         self._status_left.setText(f"流警告: {message}")
 
     # ------------------------------------------------------------------ Remote Phone Commands
@@ -1933,8 +1960,38 @@ class MainWindow(QMainWindow):
             self._rx_fps = self._rx_frame_count / elapsed
             self._rx_frame_count = 0
             self._last_fps_ts = now
+            self._latest_rx_mbps = self._server.pop_rx_bitrate_mbps(elapsed)
             proto = self._active_transport.upper() if self._connected_device else "-"
-            self._status_right.setText(f"来源: {self._source_res_text} | {proto} | FPS: {self._rx_fps:.1f}")
+            self._status_right.setText(
+                f"来源: {self._source_res_text} | {proto} {self._active_codec.upper()} | "
+                f"{self._latest_rx_mbps:.1f}Mbps | FPS: {self._rx_fps:.1f}"
+            )
+            if self._telemetry is not None:
+                dec_snap = self._decode_worker.perf_snapshot()
+                hub_snap = self._frame_hub.perf_snapshot()
+                with self._transform_lock:
+                    out_res = f"{self._transform.out_width}x{self._transform.out_height}"
+                self._telemetry.record(
+                    {
+                        "device": self._connected_device,
+                        "transport": self._active_transport,
+                        "codec": self._active_codec,
+                        "decoder_backend": self._decoder.active_backend,
+                        "rust_enabled": rust_enabled(),
+                        "source_res": self._source_res_text,
+                        "source_target_fps": self._source_target_fps,
+                        "out_res": out_res,
+                        "rx_fps": round(self._rx_fps, 2),
+                        "rx_bitrate_mbps": self._latest_rx_mbps,
+                        "rtt_ms": self._latest_rtt_ms,
+                        "sender_loss_pct": self._latest_loss_pct,
+                        "udp_loss_pct": self._server.udp_loss_pct,
+                        "vcam_open": self._vcam.is_open,
+                        "vcam_pix_fmt": self._vcam.pixel_format if self._vcam.is_open else "",
+                        **dec_snap,
+                        **hub_snap,
+                    }
+                )
 
         if self._camera_preempted:
             with self._transform_lock:
