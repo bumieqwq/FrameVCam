@@ -62,17 +62,21 @@ jobs:
 
       - name: Install dependencies and build Rust PyO3 core
         working-directory: desktop
+        shell: bash
         env:
           MACOSX_DEPLOYMENT_TARGET: "12.0"
         run: |
           python -m pip install --upgrade pip
           pip install -r ${{ matrix.req-file }} "maturin>=1.7,<2.0"
           pip install --no-deps -e .
+          rm -rf ../target/wheels
+          PY_EXE="$(python -c 'import sys; print(sys.executable)')"
           if [ "${{ runner.os }}" = "macOS" ]; then
-            maturin develop --release --target x86_64-apple-darwin -m ../crates/vcam-core-py/Cargo.toml
+            maturin build --release --target x86_64-apple-darwin --interpreter "$PY_EXE" -m ../crates/vcam-core-py/Cargo.toml --out ../target/wheels
           else
-            maturin develop --release -m ../crates/vcam-core-py/Cargo.toml
+            maturin build --release --interpreter "$PY_EXE" -m ../crates/vcam-core-py/Cargo.toml --out ../target/wheels
           fi
+          pip install --force-reinstall --no-deps ../target/wheels/vcam_core-*.whl
 
       - name: Verify macOS 12 compatible NumPy pin
         if: runner.os == 'macOS'
