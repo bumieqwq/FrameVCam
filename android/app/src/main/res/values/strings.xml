@@ -14,8 +14,10 @@
     <string name="label_fps">帧率</string>
     <string name="label_bitrate">码率与动态带宽</string>
     <string name="label_transport">传输协议</string>
+    <string name="label_codec">视频编码格式</string>
     <string name="label_rotation">方向同步</string>
     <string name="label_connection">连接目标</string>
+    <string name="codec_auto">自动 (推荐)</string>
     <string name="rot_auto">自动挡 (跟随转动)</string>
     <string name="rot_manual">手动挡 (锁定)</string>
     <string name="rot_manual_ui_follow">手动挡UI跟随: 开</string>

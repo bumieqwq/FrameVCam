@@ -33,6 +33,7 @@ import com.journeyapps.barcodescanner.ScanOptions
 import com.vcam.android.camera.Camera2StreamEngine
 import com.vcam.android.camera.CameraCapabilities
 import com.vcam.android.camera.CameraCapabilityProfile
+import com.vcam.android.camera.CodecCapabilities
 import com.vcam.android.camera.DeviceOrientationTracker
 import com.vcam.android.camera.H264Encoder
 import com.vcam.android.data.PrefsRepository
@@ -80,6 +81,9 @@ class MainActivity : AppCompatActivity() {
     private var activeBitrateKbps = 6000
     private var bitrateMode = "auto" // "auto" | "manual"
     private var transportMode = "auto" // "auto" | "udp" | "tcp"
+    private var codecMode = "auto" // "auto" | "manual"
+    private var selectedCodec = "h264" // "h264" | "hevc" | "av1"
+    private val rejectedCodecs = mutableSetOf<String>()
     private var rotationMode = "auto" // "auto" | "manual"
     private var manualRotationDeg = 0
     private var manualUiRotate = false
@@ -198,6 +202,8 @@ class MainActivity : AppCompatActivity() {
         activeBitrateKbps = selectedBitrateKbps
         bitrateMode = prefs.bitrateMode
         transportMode = prefs.transportMode
+        codecMode = prefs.codecMode
+        selectedCodec = prefs.preferredCodec
         rotationMode = prefs.rotationMode
         manualRotationDeg = prefs.manualRotationDeg
         manualUiRotate = prefs.manualUiRotate
@@ -420,7 +426,31 @@ class MainActivity : AppCompatActivity() {
 
         rebuildBitratePills(profile)
         rebuildTransportPills()
+        rebuildCodecPills(profile)
         rebuildRotationPills()
+    }
+
+    private fun rebuildCodecPills(profile: CameraCapabilityProfile) {
+        binding.llCodecPills.removeAllViews()
+        binding.llCodecPills.addView(
+            makePillButton(getString(R.string.codec_auto), codecMode == "auto") {
+                setCodecSelection("auto", selectedCodec)
+            },
+        )
+        for (c in profile.codecs) {
+            if (!c.hwEncode || c.name in rejectedCodecs) continue
+            val label = when (c.name) {
+                "hevc" -> "H.265 (HEVC)"
+                "av1" -> "AV1"
+                else -> "H.264 (AVC)"
+            }
+            val active = (codecMode == "manual" && selectedCodec == c.name)
+            binding.llCodecPills.addView(
+                makePillButton(label, active) {
+                    setCodecSelection("manual", c.name)
+                },
+            )
+        }
     }
 
     private fun rebuildBitratePills(profile: CameraCapabilityProfile) {
@@ -1069,6 +1099,29 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun setCodecSelection(mode: String, requestedCodec: String) {
+        val safeMode = if (mode == "manual") "manual" else "auto"
+        val norm = CodecCapabilities.normalizeCodecName(requestedCodec)
+        val supportedNames = currentProfile?.codecs
+            ?.filter { it.hwEncode && it.name !in rejectedCodecs }
+            ?.map { it.name }
+            .orEmpty()
+        val chosen = if (norm in supportedNames) norm else "h264"
+        val changed = (chosen != selectedCodec || safeMode != codecMode)
+        val codecChanged = (chosen != selectedCodec)
+        codecMode = safeMode
+        selectedCodec = chosen
+        prefs.codecMode = safeMode
+        prefs.preferredCodec = chosen
+        currentProfile?.let { rebuildCodecPills(it) }
+        updateSpecPillText()
+        if (isStreaming && !cameraPreempted && codecChanged) {
+            hotReconfigureStream(selectedWidth, selectedHeight, selectedFps, activeBitrateKbps)
+        } else if (isStreaming && changed) {
+            pushStatusToPc(0.0)
+        }
+    }
+
     private fun setBitrateMode(mode: String, bitrateKbps: Int) {
         val safeMode = if (mode == "manual") "manual" else "auto"
         bitrateMode = safeMode
@@ -1135,7 +1188,7 @@ class MainActivity : AppCompatActivity() {
     private fun hotReconfigureStream(width: Int, height: Int, fps: Int, bitrateKbps: Int) {
         val oldEncoder = encoder
         try {
-            val newEnc = createEncoder(width, height, fps, bitrateKbps)
+            val newEnc = createEncoder(width, height, fps, bitrateKbps, selectedCodec)
             val newSurface = newEnc.start()
             encoder = newEnc
 
@@ -1146,13 +1199,43 @@ class MainActivity : AppCompatActivity() {
             streamClient.sendHello(buildHelloPayload())
             pushStatusToPc(0.0)
         } catch (e: Exception) {
+            if (selectedCodec != "h264") {
+                val failed = selectedCodec
+                rejectedCodecs.add(failed)
+                selectedCodec = "h264"
+                prefs.preferredCodec = "h264"
+                currentProfile?.let { rebuildCodecPills(it) }
+                Toast.makeText(
+                    this,
+                    "编码器 ${failed.uppercase()} 初始化失败，已自动回退至 H.264 稳定推流",
+                    Toast.LENGTH_LONG,
+                ).show()
+                try {
+                    val fbEnc = createEncoder(width, height, fps, bitrateKbps, "h264")
+                    val fbSurface = fbEnc.start()
+                    encoder = fbEnc
+                    cameraEngine.reconfigureStreaming(width, height, fps, fbSurface) {
+                        oldEncoder?.stop()
+                    }
+                    streamClient.sendHello(buildHelloPayload())
+                    pushStatusToPc(0.0)
+                    return
+                } catch (_: Exception) {
+                }
+            }
             Toast.makeText(this, "切换规格失败: ${e.message}", Toast.LENGTH_LONG).show()
             oldEncoder?.stop()
             stopStreaming("编码器重配失败")
         }
     }
 
-    private fun createEncoder(width: Int, height: Int, fps: Int, bitrateKbps: Int): H264Encoder {
+    private fun createEncoder(
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateKbps: Int,
+        codec: String = selectedCodec,
+    ): H264Encoder {
         return H264Encoder(
             width = width,
             height = height,
@@ -1166,6 +1249,7 @@ class MainActivity : AppCompatActivity() {
             onError = { err ->
                 runOnUiThread { stopStreaming(err) }
             },
+            codecName = codec,
         )
     }
 
@@ -1187,6 +1271,8 @@ class MainActivity : AppCompatActivity() {
             bitrateMode = bitrateMode,
             activeBitrateKbps = activeBitrateKbps,
             cameraState = if (cameraPreempted) "preempted" else "active",
+            codec = selectedCodec,
+            codecMode = codecMode,
         )
     }
 
@@ -1206,6 +1292,8 @@ class MainActivity : AppCompatActivity() {
             cameraState = if (cameraPreempted) "preempted" else "active",
             bitrateMode = bitrateMode,
             activeBitrateKbps = activeBitrateKbps,
+            codec = selectedCodec,
+            codecMode = codecMode,
         )
     }
 
@@ -1375,6 +1463,11 @@ class MainActivity : AppCompatActivity() {
                 val mode = json.optString("mode", "auto")
                 val br = json.optInt("bitrate_kbps", selectedBitrateKbps)
                 setBitrateMode(mode, br)
+            }
+            "set_codec" -> {
+                val mode = json.optString("mode", "auto")
+                val codec = json.optString("codec", "h264")
+                setCodecSelection(mode, codec)
             }
             "reacquire_camera" -> {
                 triggerReacquireCamera()

@@ -1,0 +1,12 @@
+[package]
+name = "vcam-media-native"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Plan C native Rust media kernel: runtime-loaded FFmpeg H.264/HEVC/AV1 HW/SW decode + GIL-free background worker + SIMD pixel pipeline."
+
+[dependencies]
+crossbeam-channel = "0.5"
+libloading = "0.8"
+thiserror = "2.0"
+vcam-proto = { path = "../vcam-proto" }

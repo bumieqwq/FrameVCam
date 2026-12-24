@@ -9,6 +9,41 @@ from urllib.parse import parse_qs, urlparse
 
 
 @dataclass(slots=True)
+class CodecCapabilityInfo:
+    name: str = "h264"
+    hw_encode: bool = True
+    max_width: int = 3840
+    max_height: int = 2160
+    low_latency: bool = True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "hw_encode": bool(self.hw_encode),
+            "max_w": int(self.max_width),
+            "max_h": int(self.max_height),
+            "low_latency": bool(self.low_latency),
+        }
+
+    @classmethod
+    def from_dict(cls, obj: dict[str, Any]) -> CodecCapabilityInfo:
+        raw_name = str(obj.get("name", "h264")).strip().lower()
+        if raw_name in ("h265", "hevc"):
+            name = "hevc"
+        elif raw_name in ("av1", "av01"):
+            name = "av1"
+        else:
+            name = "h264"
+        return cls(
+            name=name,
+            hw_encode=bool(obj.get("hw_encode", True)),
+            max_width=max(320, int(obj.get("max_w", obj.get("max_width", 3840)))),
+            max_height=max(240, int(obj.get("max_h", obj.get("max_height", 2160)))),
+            low_latency=bool(obj.get("low_latency", True)),
+        )
+
+
+@dataclass(slots=True)
 class DeviceCapabilities:
     resolutions: list[tuple[int, int]] = field(
         default_factory=lambda: [(848, 480), (1280, 720), (1920, 1080)]
@@ -22,6 +57,9 @@ class DeviceCapabilities:
     zoom_max: float = 4.0
     zoom_presets: list[float] = field(default_factory=lambda: [1.0, 2.0])
     has_flash: bool = True
+    codecs: list[CodecCapabilityInfo] = field(
+        default_factory=lambda: [CodecCapabilityInfo(name="h264", hw_encode=True)]
+    )
 
     def fps_for_resolution(self, width: int, height: int) -> list[int]:
         key = f"{width}x{height}"
@@ -42,6 +80,8 @@ class DeviceCapabilities:
         }
         if self.fps_by_resolution:
             out["fps_by_resolution"] = {k: list(v) for k, v in self.fps_by_resolution.items()}
+        if self.codecs:
+            out["codecs"] = [c.to_dict() for c in self.codecs]
         return out
 
     @classmethod
@@ -79,6 +119,19 @@ class DeviceCapabilities:
         if not raw_zp:
             raw_zp = [1.0] if z_max <= 1.2 else [1.0, min(2.0, z_max)]
 
+        raw_codecs = obj.get("codecs")
+        codecs: list[CodecCapabilityInfo] = []
+        if isinstance(raw_codecs, list):
+            seen_names: set[str] = set()
+            for item in raw_codecs:
+                if isinstance(item, dict):
+                    info = CodecCapabilityInfo.from_dict(item)
+                    if info.name not in seen_names:
+                        seen_names.add(info.name)
+                        codecs.append(info)
+        if not codecs:
+            codecs = [CodecCapabilityInfo(name="h264", hw_encode=True)]
+
         return cls(
             resolutions=resolutions,
             fps=raw_fps,
@@ -88,6 +141,7 @@ class DeviceCapabilities:
             zoom_max=z_max,
             zoom_presets=raw_zp,
             has_flash=bool(obj.get("has_flash", True)),
+            codecs=codecs,
         )
 
 
@@ -99,6 +153,7 @@ class HelloMessage:
     fps: int = 30
     bitrate_kbps: int = 6000
     codec: str = "h264"
+    codec_mode: str = "auto"  # "auto" | "manual"
     rotation: int = 0
     rotation_mode: str = "auto"  # "auto" | "manual"
     facing: str = "back"
@@ -119,6 +174,7 @@ class HelloMessage:
             "fps": self.fps,
             "bitrate_kbps": self.bitrate_kbps,
             "codec": self.codec,
+            "codec_mode": self.codec_mode,
             "rotation": self.rotation,
             "rotation_mode": self.rotation_mode,
             "facing": self.facing,
@@ -150,13 +206,17 @@ class HelloMessage:
         br = int(obj.get("bitrate_kbps", 6000))
         a_br = int(obj.get("active_bitrate_kbps", br)) or br
         c_state = "preempted" if str(obj.get("camera_state", "active")) == "preempted" else "active"
+        c_mode = "manual" if str(obj.get("codec_mode", "auto")) == "manual" else "auto"
+        raw_codec = str(obj.get("codec", "h264")).strip().lower()
+        codec_norm = "hevc" if raw_codec in ("hevc", "h265") else ("av1" if raw_codec in ("av1", "av01") else "h264")
         return cls(
             device=str(obj.get("device", "Android")),
             width=int(obj.get("width", 1280)),
             height=int(obj.get("height", 720)),
             fps=int(obj.get("fps", 30)),
             bitrate_kbps=br,
-            codec=str(obj.get("codec", "h264")),
+            codec=codec_norm,
+            codec_mode=c_mode,
             rotation=int(obj.get("rotation", 0)) % 360,
             rotation_mode=rot_mode,
             facing=str(obj.get("facing", "back")),
@@ -190,6 +250,8 @@ class StatusMessage:
     active_transport: str = "tcp"  # "udp" | "tcp"
     bitrate_mode: str = "auto"  # "auto" | "manual"
     active_bitrate_kbps: int = 0
+    codec: str = "h264"
+    codec_mode: str = "auto"
 
     def to_bytes(self) -> bytes:
         return json.dumps(
@@ -211,6 +273,8 @@ class StatusMessage:
                 "active_transport": self.active_transport,
                 "bitrate_mode": self.bitrate_mode,
                 "active_bitrate_kbps": self.active_bitrate_kbps or self.bitrate_kbps,
+                "codec": self.codec,
+                "codec_mode": self.codec_mode,
             },
             separators=(",", ":"),
         ).encode("utf-8")
@@ -229,6 +293,9 @@ class StatusMessage:
         br = int(obj.get("bitrate_kbps", 0))
         a_br = int(obj.get("active_bitrate_kbps", br)) or br
         c_state = "preempted" if str(obj.get("camera_state", "active")) == "preempted" else "active"
+        raw_codec = str(obj.get("codec", "h264")).strip().lower()
+        codec_norm = "hevc" if raw_codec in ("hevc", "h265") else ("av1" if raw_codec in ("av1", "av01") else "h264")
+        c_mode = "manual" if str(obj.get("codec_mode", "auto")) == "manual" else "auto"
         return cls(
             fps=float(obj.get("fps", 0.0)),
             target_fps=int(obj.get("target_fps", 0)),
@@ -247,6 +314,8 @@ class StatusMessage:
             active_transport=a_trans,
             bitrate_mode=b_mode,
             active_bitrate_kbps=a_br,
+            codec=codec_norm,
+            codec_mode=c_mode,
         )
 
 
@@ -320,6 +389,13 @@ class ControlCommand:
             "udp_ready",
             {"udp_port": int(udp_port), "session_id": int(session_id) & 0xFFFF},
         )
+
+    @classmethod
+    def set_codec(cls, mode: str, codec: str = "h264") -> ControlCommand:
+        safe_mode = "manual" if mode == "manual" else "auto"
+        low = codec.strip().lower()
+        safe_codec = "hevc" if low in ("hevc", "h265") else ("av1" if low in ("av1", "av01") else "h264")
+        return cls("set_codec", {"mode": safe_mode, "codec": safe_codec})
 
     @classmethod
     def reacquire_camera(cls) -> ControlCommand:

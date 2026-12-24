@@ -1,7 +1,8 @@
-"""H.264 Annex-B decoders: PyAV primary decoder and FFmpeg subprocess fallback."""
+"""Hardware-accelerated Annex-B video decoders (H.264 / HEVC / AV1 via PyAV + FFmpeg fallback)."""
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 import logging
 import os
 import queue
@@ -9,25 +10,68 @@ import shutil
 import subprocess
 import sys
 import threading
-from abc import ABC, abstractmethod
+from typing import Any
 
 import numpy as np
 
 logger = logging.getLogger(__name__)
 
+SUPPORTED_CODECS = ("h264", "hevc", "av1")
+
+
+def _normalize_codec_name(name: str | None) -> str:
+    low = (name or "h264").strip().lower()
+    if low in ("h265", "hevc", "video/hevc"):
+        return "hevc"
+    if low in ("av1", "av01", "video/av01"):
+        return "av1"
+    return "h264"
+
+
+def _platform_hw_candidates() -> tuple[str, ...]:
+    if sys.platform == "win32":
+        return ("d3d11va", "dxva2", "cuda", "qsv", "amf")
+    if sys.platform == "darwin":
+        return ("videotoolbox",)
+    return ("vaapi", "cuda")
+
+
+def _resolve_hwaccel_pref(prefer_hw: bool) -> str:
+    env = os.environ.get("VCAM_HWACCEL", "").strip().lower()
+    if env in ("0", "off", "false", "no", "sw", "software"):
+        return "off"
+    if env and env != "auto":
+        return env
+    return "auto" if prefer_hw else "off"
+
 
 class BaseH264Decoder(ABC):
+    """Base interface for video access-unit decoders (H.264 / HEVC / AV1)."""
+
+    codec_name: str = "h264"
+    active_backend: str = "software"
+    is_hwaccel: bool = False
+
     @abstractmethod
     def configure(self, sps_pps: bytes, width: int = 0, height: int = 0) -> None:
-        """Provide Annex-B SPS/PPS parameter sets."""
+        """Provide Annex-B parameter sets (SPS/PPS or VPS/SPS/PPS)."""
 
     @abstractmethod
     def decode(self, nalu_bytes: bytes) -> np.ndarray | None:
-        """Decode one Annex-B H.264 access unit into an RGB24 (H, W, 3) uint8 ndarray."""
+        """Decode one access unit into an RGB24 (H, W, 3) uint8 ndarray."""
+
+    def decode_video_frame(self, nalu_bytes: bytes) -> Any | None:
+        """Optional zero-copy native VideoFrame output (falls back to ndarray)."""
+        return self.decode(nalu_bytes)
+
+    def set_codec(self, codec_name: str) -> None:
+        """Switch codec (e.g. h264 <-> hevc <-> av1) and reset decoder state."""
+        self.codec_name = _normalize_codec_name(codec_name)
+        self.reset()
 
     @abstractmethod
     def reset(self) -> None:
-        """Reset internal decoder state on stream reconnect."""
+        """Reset internal decoder state on stream reconnect or spec change."""
 
     @abstractmethod
     def close(self) -> None:
@@ -35,36 +79,96 @@ class BaseH264Decoder(ABC):
 
 
 class PyAvH264Decoder(BaseH264Decoder):
-    """Low-latency Annex-B H.264 decoder powered by PyAV (no OpenCV required)."""
+    """Low-latency Annex-B decoder powered by PyAV (in-process FFmpeg with auto GPU HWAccel)."""
 
-    def __init__(self, prefer_hw: bool = False) -> None:
+    def __init__(self, prefer_hw: bool = True, codec_name: str = "h264") -> None:
         import av  # Lazy import so ffmpeg fallback still works if PyAV is absent
 
         self._av = av
         self._prefer_hw = prefer_hw
+        self.codec_name = _normalize_codec_name(codec_name)
         self._codec = None
         self._sps_pps: bytes = b""
         self._sent_config = False
         self._lock = threading.Lock()
+        self._hw_disabled_for_session = False
+        self._hw_decode_successes = 0
+        self._consecutive_hw_errors = 0
+        self.active_backend = f"sw({self.codec_name})"
+        self.is_hwaccel = False
         self._init_codec()
 
-    def _init_codec(self) -> None:
+    def _create_hw_codec(self, av, target_hw: str):
+        # 1. Modern PyAV (>=14) unified HWAccel API (Windows d3d11va/dxva2/cuda/qsv/amf & macOS videotoolbox)
+        hw_mod = getattr(getattr(av, "codec", None), "hwaccel", None)
+        if hw_mod is not None and hasattr(hw_mod, "HWAccel"):
+            available = set()
+            if hasattr(hw_mod, "hwdevices_available"):
+                try:
+                    available = {str(x).lower() for x in hw_mod.hwdevices_available()}
+                except Exception:
+                    available = set()
+            candidates = (target_hw,) if target_hw != "auto" else _platform_hw_candidates()
+            for dev in candidates:
+                if available and dev not in available:
+                    continue
+                try:
+                    hw = hw_mod.HWAccel(device_type=dev, allow_software_fallback=True)
+                    ctx = av.CodecContext.create(self.codec_name, "r", hwaccel=hw)
+                    if getattr(ctx, "is_hwaccel", False):
+                        logger.info("Using %s hardware decoder for %s", dev, self.codec_name)
+                        return ctx, f"hw:{dev}({self.codec_name})", True
+                except Exception as exc:
+                    logger.debug("HWAccel %s unavailable for %s: %s", dev, self.codec_name, exc)
+
+        # 2. Legacy macOS PyAV 12-13 explicit VideoToolbox decoder name fallback
+        if sys.platform == "darwin" and target_hw in ("auto", "videotoolbox"):
+            vt_name = f"{self.codec_name}_videotoolbox"
+            if vt_name in av.codecs_available:
+                try:
+                    ctx = av.CodecContext.create(vt_name, "r")
+                    logger.info("Using legacy macOS VideoToolbox decoder: %s", vt_name)
+                    return ctx, f"hw:videotoolbox({self.codec_name})", True
+                except Exception as exc:
+                    logger.debug("Legacy %s unavailable: %s", vt_name, exc)
+
+        return None, "", False
+
+    def _create_sw_codec(self, av):
+        ctx = av.CodecContext.create(self.codec_name, "r")
+        # SLICE threading avoids frame-queue latency while leveraging multiple cores when slices exist
+        ctx.thread_type = "SLICE"
+        ctx.thread_count = min(4, max(2, os.cpu_count() or 2))
+        return ctx, f"sw({self.codec_name})", False
+
+    def _init_codec(self, force_software: bool = False) -> None:
         av = self._av
         codec = None
-        if self._prefer_hw and sys.platform == "darwin":
-            try:
-                codec = av.CodecContext.create("h264_videotoolbox", "r")
-                logger.info("Using macOS VideoToolbox H.264 hardware decoder")
-            except Exception:
-                codec = None
+        backend_label = f"sw({self.codec_name})"
+        is_hw = False
+
+        hw_pref = "off" if (force_software or self._hw_disabled_for_session) else _resolve_hwaccel_pref(self._prefer_hw)
+        if hw_pref != "off":
+            codec, backend_label, is_hw = self._create_hw_codec(av, hw_pref)
 
         if codec is None:
-            codec = av.CodecContext.create("h264", "r")
-            codec.thread_type = "SLICE"
-            codec.thread_count = 2
+            codec, backend_label, is_hw = self._create_sw_codec(av)
 
         self._codec = codec
+        self.active_backend = backend_label
+        self.is_hwaccel = is_hw
         self._sent_config = False
+        self._hw_decode_successes = 0
+        self._consecutive_hw_errors = 0
+
+    def set_codec(self, codec_name: str) -> None:
+        normalized = _normalize_codec_name(codec_name)
+        with self._lock:
+            if normalized != self.codec_name:
+                self.codec_name = normalized
+                self._hw_disabled_for_session = False
+                self._sps_pps = b""
+                self._init_codec()
 
     def configure(self, sps_pps: bytes, width: int = 0, height: int = 0) -> None:
         with self._lock:
@@ -72,7 +176,23 @@ class PyAvH264Decoder(BaseH264Decoder):
                 self._sps_pps = bytes(sps_pps)
                 self._sent_config = False
 
-    def decode(self, nalu_bytes: bytes) -> np.ndarray | None:
+    def _decode_packet_locked(self, data: bytes):
+        packets = self._codec.parse(data)
+        if not packets:
+            pkt = self._av.Packet(data)
+            packets = [pkt]
+
+        latest_frame = None
+        for pkt in packets:
+            if pkt.size == 0:
+                continue
+            frames = self._codec.decode(pkt)
+            for frame in frames:
+                latest_frame = frame
+        return latest_frame
+
+    def decode_video_frame(self, nalu_bytes: bytes) -> Any | None:
+        """Decode one access unit and return native `av.VideoFrame` (YUV420p/NV12) with zero RGB copy."""
         if not nalu_bytes:
             return None
 
@@ -85,26 +205,44 @@ class PyAvH264Decoder(BaseH264Decoder):
                 data = self._sps_pps + nalu_bytes
                 self._sent_config = True
 
-            latest_rgb: np.ndarray | None = None
             try:
-                packets = self._codec.parse(data)
-                if not packets:
-                    # Fallback direct packet wrap if parser buffers single access unit
-                    pkt = self._av.Packet(data)
-                    packets = [pkt]
-
-                for pkt in packets:
-                    if pkt.size == 0:
-                        continue
-                    frames = self._codec.decode(pkt)
-                    for frame in frames:
-                        latest_rgb = frame.to_ndarray(format="rgb24")
+                frame = self._decode_packet_locked(data)
+                if frame is not None and self.is_hwaccel:
+                    self._hw_decode_successes += 1
+                    self._consecutive_hw_errors = 0
+                return frame
             except Exception as exc:
-                logger.debug("H.264 decode warning (waiting next keyframe): %s", exc)
+                logger.debug("Video decode warning (%s, %s): %s", self.active_backend, self.codec_name, exc)
                 self._sent_config = False
+                if self.is_hwaccel:
+                    self._consecutive_hw_errors += 1
+                    # If HW context fails immediately before decoding any frame (or 3x consecutively), fall back to SW
+                    if self._hw_decode_successes == 0 or self._consecutive_hw_errors >= 3:
+                        logger.warning(
+                            "Hardware decoder %s failed (%s); falling back to software decoder",
+                            self.active_backend,
+                            exc,
+                        )
+                        self._hw_disabled_for_session = True
+                        self._init_codec(force_software=True)
+                        retry_data = self._sps_pps + nalu_bytes if self._sps_pps else nalu_bytes
+                        self._sent_config = bool(self._sps_pps)
+                        try:
+                            return self._decode_packet_locked(retry_data)
+                        except Exception:
+                            self._sent_config = False
+                            return None
                 return None
 
-            return latest_rgb
+    def decode(self, nalu_bytes: bytes) -> np.ndarray | None:
+        frame = self.decode_video_frame(nalu_bytes)
+        if frame is None:
+            return None
+        try:
+            return frame.to_ndarray(format="rgb24")
+        except Exception as exc:
+            logger.debug("VideoFrame to_ndarray(rgb24) failed: %s", exc)
+            return None
 
     def reset(self) -> None:
         with self._lock:
@@ -118,12 +256,21 @@ class PyAvH264Decoder(BaseH264Decoder):
 
 
 class FfmpegSubprocessDecoder(BaseH264Decoder):
-    """Fallback H.264 decoder via external `ffmpeg` binary (zero C-extension risk on old macOS)."""
+    """Fallback decoder via external `ffmpeg` binary (zero C-extension risk if PyAV is absent)."""
 
-    def __init__(self, width: int = 1280, height: int = 720, ffmpeg_bin: str | None = None) -> None:
+    def __init__(
+        self,
+        width: int = 1280,
+        height: int = 720,
+        ffmpeg_bin: str | None = None,
+        codec_name: str = "h264",
+    ) -> None:
         self._bin = ffmpeg_bin or shutil.which("ffmpeg")
         if not self._bin:
             raise RuntimeError("未在 PATH 中找到 ffmpeg 可执行文件，无法启用 FFmpeg 兜底解码器")
+        self.codec_name = _normalize_codec_name(codec_name)
+        self.active_backend = f"ffmpeg-cli({self.codec_name})"
+        self.is_hwaccel = False
         self._width = width
         self._height = height
         self._sps_pps = b""
@@ -134,6 +281,7 @@ class FfmpegSubprocessDecoder(BaseH264Decoder):
 
     def _start_proc(self) -> None:
         self._stop_proc()
+        in_fmt = "hevc" if self.codec_name == "hevc" else "h264"
         cmd = [
             self._bin or "ffmpeg",
             "-loglevel",
@@ -143,7 +291,7 @@ class FfmpegSubprocessDecoder(BaseH264Decoder):
             "-flags",
             "low_delay",
             "-f",
-            "h264",
+            in_fmt,
             "-i",
             "pipe:0",
             "-f",
@@ -154,12 +302,14 @@ class FfmpegSubprocessDecoder(BaseH264Decoder):
             f"{self._width}x{self._height}",
             "pipe:1",
         ]
+        creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
         self._proc = subprocess.Popen(
             cmd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             bufsize=0,
+            creationflags=creationflags,
         )
         self._reader_thread = threading.Thread(
             target=self._read_loop,
@@ -251,16 +401,93 @@ class FfmpegSubprocessDecoder(BaseH264Decoder):
             self._stop_proc()
 
 
-def create_decoder(backend: str | None = None, width: int = 1280, height: int = 720) -> BaseH264Decoder:
-    """Create configured H.264 decoder (respects VCAM_DECODER=auto|pyav|ffmpeg)."""
+def _pyav_ffmpeg_lib_dirs() -> list[str]:
+    dirs: list[str] = []
+    try:
+        import av
+        from pathlib import Path
+
+        av_dir = Path(av.__file__).resolve().parent
+        for cand in (av_dir.parent / "av.libs", av_dir / ".dylibs", av_dir):
+            if cand.is_dir():
+                dirs.append(str(cand))
+    except Exception:
+        pass
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        from pathlib import Path
+
+        mp = Path(meipass)
+        for cand in (mp / "av.libs", mp / "av" / ".dylibs", mp):
+            if cand.is_dir():
+                dirs.append(str(cand))
+    return dirs
+
+
+class NativeRustDecoder(BaseH264Decoder):
+    """Plan C native Rust decoder (`vcam_core.RustNativeDecoder`) dynamically loading bundled FFmpeg."""
+
+    def __init__(self, prefer_hw: bool = True, codec_name: str = "h264") -> None:
+        import vcam_core
+
+        self.codec_name = _normalize_codec_name(codec_name)
+        self._native = vcam_core.RustNativeDecoder(
+            codec=self.codec_name,
+            prefer_hw=prefer_hw,
+            lib_dirs=_pyav_ffmpeg_lib_dirs(),
+        )
+        self.active_backend = str(self._native.active_backend)
+        self.is_hwaccel = bool(self._native.is_hwaccel)
+
+    def configure(self, sps_pps: bytes, width: int = 0, height: int = 0) -> None:
+        if sps_pps:
+            self._native.configure(bytes(sps_pps))
+
+    def set_codec(self, codec_name: str) -> None:
+        norm = _normalize_codec_name(codec_name)
+        if norm != self.codec_name:
+            self._native.set_codec(norm)
+            self.codec_name = norm
+            self.active_backend = str(self._native.active_backend)
+            self.is_hwaccel = bool(self._native.is_hwaccel)
+
+    def decode(self, nalu_bytes: bytes) -> np.ndarray | None:
+        if not nalu_bytes:
+            return None
+        try:
+            out = self._native.decode_rgb24(nalu_bytes)
+            self.active_backend = str(self._native.active_backend)
+            self.is_hwaccel = bool(self._native.is_hwaccel)
+            return out
+        except Exception as exc:
+            logger.debug("NativeRustDecoder warning: %s", exc)
+            return None
+
+    def reset(self) -> None:
+        self._native.reset()
+
+    def close(self) -> None:
+        pass
+
+
+def create_decoder(
+    backend: str | None = None,
+    width: int = 1280,
+    height: int = 720,
+    prefer_hw: bool = True,
+    codec_name: str = "h264",
+) -> BaseH264Decoder:
+    """Create configured video decoder (respects VCAM_DECODER=auto|rust_native|pyav|ffmpeg & VCAM_HWACCEL)."""
     choice = (backend or os.environ.get("VCAM_DECODER", "auto")).strip().lower()
+    if choice in ("rust", "rust_native", "native"):
+        return NativeRustDecoder(prefer_hw=prefer_hw, codec_name=codec_name)
     if choice == "ffmpeg":
-        return FfmpegSubprocessDecoder(width=width, height=height)
+        return FfmpegSubprocessDecoder(width=width, height=height, codec_name=codec_name)
     if choice == "pyav":
-        return PyAvH264Decoder(prefer_hw=False)
+        return PyAvH264Decoder(prefer_hw=prefer_hw, codec_name=codec_name)
 
     try:
-        return PyAvH264Decoder(prefer_hw=False)
+        return PyAvH264Decoder(prefer_hw=prefer_hw, codec_name=codec_name)
     except ImportError:
         logger.warning("PyAV unavailable, falling back to ffmpeg subprocess decoder")
-        return FfmpegSubprocessDecoder(width=width, height=height)
+        return FfmpegSubprocessDecoder(width=width, height=height, codec_name=codec_name)
