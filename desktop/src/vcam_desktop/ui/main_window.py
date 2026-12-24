@@ -35,9 +35,11 @@ from vcam_desktop.media import (
     CropRect,
     DecodeWorker,
     FrameHub,
+    HwScaleSpec,
     ManagedDecoder,
     TransformConfig,
     VirtualCamOutput,
+    compute_nvdec_hw_scale_spec,
     create_decoder,
     detect_available_backends,
     normalize_decoder_engine,
@@ -230,6 +232,9 @@ class MainWindow(QMainWindow):
         self._remote_active_br_kbps = 6000
         self._source_res_text = "-"
         self._last_source_size: tuple[int, int] = (0, 0)
+        self._stream_source_size: tuple[int, int] = (0, 0)
+        self._last_stream_rotation: int = 0
+        self._active_hw_scale_spec: HwScaleSpec | None = None
         self._source_target_fps: int = 0
         self._remote_rot_mode: str = "auto"
         self._remote_rot_deg: int = 0
@@ -256,6 +261,11 @@ class MainWindow(QMainWindow):
         self._zoom_throttle_timer.setInterval(75)
         self._zoom_throttle_timer.setSingleShot(True)
         self._zoom_throttle_timer.timeout.connect(self._flush_pending_zoom)
+
+        self._hw_scale_debounce_timer = QTimer(self)
+        self._hw_scale_debounce_timer.setInterval(1200)
+        self._hw_scale_debounce_timer.setSingleShot(True)
+        self._hw_scale_debounce_timer.timeout.connect(self._apply_nvdec_hw_scale_if_eligible)
 
         self._ui_timer = QTimer(self)
         self._ui_timer.timeout.connect(self._on_ui_tick)
@@ -760,6 +770,13 @@ class MainWindow(QMainWindow):
         self._decoder_backend_lbl.setObjectName("MutedLabel")
         v.addWidget(self._decoder_backend_lbl)
 
+        self._nvdec_hw_scale_check = QCheckBox("NVIDIA NVDEC 硬件裁缩快路径 (自动)")
+        self._nvdec_hw_scale_check.setToolTip(
+            "检测到 NVIDIA CUVID 硬解且画面稳定 1.2 秒后，将降采样/裁剪下沉至 GPU 硅片执行，显著降低 4K 显存拷贝带宽；"
+            "切回裁剪框编辑或拖动选框时立即无感退回全帧模式"
+        )
+        v.addWidget(self._nvdec_hw_scale_check)
+
         b_row = QHBoxLayout()
         self._abr_check = QCheckBox("开启自动动态码率 (ABR)")
         self._abr_check.setChecked(True)
@@ -817,6 +834,7 @@ class MainWindow(QMainWindow):
         self._transport_combo.currentIndexChanged.connect(self._on_transport_mode_changed)
         self._codec_combo.currentIndexChanged.connect(self._on_codec_combo_changed)
         self._engine_combo.currentIndexChanged.connect(self._on_engine_combo_changed)
+        self._nvdec_hw_scale_check.toggled.connect(self._on_nvdec_hw_scale_toggled)
         self._abr_check.toggled.connect(self._on_abr_toggled)
         self._reacquire_cam_btn.clicked.connect(
             lambda: self._server.send_control(ControlCommand.reacquire_camera())
@@ -865,6 +883,9 @@ class MainWindow(QMainWindow):
         if idx >= 0:
             self._transport_combo.setCurrentIndex(idx)
         self._sync_engine_combo_ui(self._decoder.active_engine)
+        self._nvdec_hw_scale_check.blockSignals(True)
+        self._nvdec_hw_scale_check.setChecked(self._cfg.nvdec_hw_scale != "off")
+        self._nvdec_hw_scale_check.blockSignals(False)
         idx = self._obs_mode_combo.findData(self._cfg.obs_stream_mode)
         if idx >= 0:
             self._obs_mode_combo.setCurrentIndex(idx)
@@ -911,6 +932,7 @@ class MainWindow(QMainWindow):
             self._transform.out_height = h
         self._canvas.set_output_target_size(w, h, maximize_crop=maximize_crop)
         self._last_rendered_seq = -1
+        self._schedule_hw_scale_reeval(immediate_clear_if_ineligible=True)
 
         if reopen_if_running and self._vcam_running:
             self._stop_vcam()
@@ -1153,6 +1175,7 @@ class MainWindow(QMainWindow):
         self._out_mode_btn.setChecked(output_only)
         self._canvas.set_preview_output_only(output_only)
         self._last_rendered_seq = -1
+        self._schedule_hw_scale_reeval(immediate_clear_if_ineligible=True)
 
     def _set_remote_controls_enabled(self, enabled: bool) -> None:
         for w in (
@@ -1235,6 +1258,8 @@ class MainWindow(QMainWindow):
             return
         self._rejected_codecs.add(failed_codec)
         self._active_codec = "h264"
+        self._hw_scale_debounce_timer.stop()
+        self._active_hw_scale_spec = None
         self._obs_server.set_raw_codec("h264")
         self._decode_worker.submit_codec("h264")
         self._server.send_control(ControlCommand.set_codec("manual", "h264"))
@@ -1247,9 +1272,13 @@ class MainWindow(QMainWindow):
     def _on_client_connected(self, peer: str) -> None:
         self._rejected_codecs.clear()
         self._auto_codec_negotiated_for_session = False
+        self._hw_scale_debounce_timer.stop()
+        self._active_hw_scale_spec = None
         self._decode_worker.submit_reset()
         self._frame_hub.clear()
         self._last_source_size = (0, 0)
+        self._stream_source_size = (0, 0)
+        self._last_stream_rotation = 0
         self._connected_device = peer
         self._camera_preempted = False
         self._reacquire_cam_btn.setVisible(False)
@@ -1262,6 +1291,8 @@ class MainWindow(QMainWindow):
         self._status_left.setText(f"手机已接入: {peer}")
 
     def _on_client_disconnected(self, peer: str) -> None:
+        self._hw_scale_debounce_timer.stop()
+        self._active_hw_scale_spec = None
         self._frame_hub.clear()
         self._canvas.set_frame(None)
         self._connected_device = ""
@@ -1269,6 +1300,8 @@ class MainWindow(QMainWindow):
         self._reacquire_cam_btn.setVisible(False)
         self._source_res_text = "-"
         self._last_source_size = (0, 0)
+        self._stream_source_size = (0, 0)
+        self._last_stream_rotation = 0
         self._source_target_fps = 0
         self._set_remote_controls_enabled(False)
         self._reset_link_metrics_ui()
@@ -1284,12 +1317,19 @@ class MainWindow(QMainWindow):
         self._remote_edit_guard_until.pop("stream_config", None)
         new_size = (msg.width, msg.height)
         if self._last_source_size != (0, 0) and self._last_source_size != new_size:
+            self._hw_scale_debounce_timer.stop()
+            self._active_hw_scale_spec = None
             self._decode_worker.submit_reset()
         self._last_source_size = new_size
+        if msg.width > 0 and msg.height > 0:
+            self._stream_source_size = new_size
+            self._schedule_hw_scale_reeval(immediate_clear_if_ineligible=False)
         if msg.codec:
             self._active_codec = msg.codec.lower()
             self._obs_server.set_raw_codec(self._active_codec)
             if self._active_codec != self._decoder.codec_name:
+                self._hw_scale_debounce_timer.stop()
+                self._active_hw_scale_spec = None
                 self._decode_worker.submit_codec(self._active_codec)
             self._decoder_backend_lbl.setText(f"解码后端: {self._decoder.active_backend}")
         self._connected_device = msg.device
@@ -1655,11 +1695,84 @@ class MainWindow(QMainWindow):
     def _on_engine_combo_changed(self) -> None:
         engine = str(self._engine_combo.currentData() or "rust_native")
         self._cfg.decoder_engine = engine
+        self._hw_scale_debounce_timer.stop()
+        self._active_hw_scale_spec = None
         logger.info("[FIELD] User switched decoder engine -> %s", engine)
         self._decode_worker.submit_engine(engine)
         if self._connected_device:
             self._server.send_control(ControlCommand.request_keyframe())
+        self._schedule_hw_scale_reeval(immediate_clear_if_ineligible=False)
         self._status_left.setText(f"正在切换解码引擎: {self._engine_combo.currentText()}...")
+
+    def _on_nvdec_hw_scale_toggled(self, checked: bool) -> None:
+        self._cfg.nvdec_hw_scale = "auto" if checked else "off"
+        if not checked:
+            self._clear_hw_scale_immediately(request_kf=True)
+            self._status_left.setText("已关闭 NVIDIA NVDEC 硬件裁缩快路径，使用 Rust 全帧多核渲染")
+        else:
+            self._schedule_hw_scale_reeval(immediate_clear_if_ineligible=True)
+            self._status_left.setText("已启用 NVIDIA NVDEC 硬件裁缩快路径 (画面稳定 1.2s 自动介入)")
+
+    def _compute_desired_hw_scale_spec(self) -> HwScaleSpec | None:
+        src_w, src_h = self._stream_source_size
+        if src_w < 64 or src_h < 64:
+            return None
+        with self._transform_lock:
+            cfg_copy = TransformConfig(
+                crop=self._transform.crop,
+                rotation_deg=self._transform.rotation_deg,
+                mirror_h=self._transform.mirror_h,
+                fit_mode=self._transform.fit_mode,
+                out_width=self._transform.out_width,
+                out_height=self._transform.out_height,
+            )
+        return compute_nvdec_hw_scale_spec(
+            src_w,
+            src_h,
+            cfg_copy,
+            stream_rotation=self._last_stream_rotation,
+            in_edit_view=not self._out_mode_btn.isChecked(),
+            nvdec_hw_scale_pref=str(self._cfg.nvdec_hw_scale or "auto"),
+            supports_hw_scale=bool(getattr(self._decoder, "supports_hw_crop_resize", False)),
+        )
+
+    def _clear_hw_scale_immediately(self, request_kf: bool = True) -> None:
+        if hasattr(self, "_hw_scale_debounce_timer"):
+            self._hw_scale_debounce_timer.stop()
+        was_active = self._active_hw_scale_spec is not None or bool(
+            getattr(self._decoder, "is_hw_scale_active", False)
+        )
+        self._active_hw_scale_spec = None
+        if was_active:
+            self._decode_worker.submit_hw_scale(None)
+            if request_kf and self._connected_device:
+                self._server.send_control(ControlCommand.request_keyframe())
+            logger.info("[FIELD] NVDEC hw_scale cleared immediately -> Phase 1 full-frame")
+
+    def _schedule_hw_scale_reeval(self, *, immediate_clear_if_ineligible: bool = True) -> None:
+        if not hasattr(self, "_hw_scale_debounce_timer"):
+            return
+        desired = self._compute_desired_hw_scale_spec()
+        if desired is None:
+            if immediate_clear_if_ineligible:
+                self._clear_hw_scale_immediately(request_kf=True)
+            else:
+                self._hw_scale_debounce_timer.stop()
+            return
+        if desired == self._active_hw_scale_spec:
+            self._hw_scale_debounce_timer.stop()
+            return
+        self._hw_scale_debounce_timer.start()
+
+    def _apply_nvdec_hw_scale_if_eligible(self) -> None:
+        desired = self._compute_desired_hw_scale_spec()
+        if desired == self._active_hw_scale_spec:
+            return
+        self._active_hw_scale_spec = desired
+        self._decode_worker.submit_hw_scale(desired)
+        if self._connected_device:
+            self._server.send_control(ControlCommand.request_keyframe())
+        logger.info("[FIELD] NVDEC hw_scale debounced apply -> %s", desired)
 
     def _on_engine_fallback_from_worker(self, prev_engine: str, next_engine: str, reason: str) -> None:
         self.sig_engine_fallback.emit(prev_engine, next_engine, reason)
@@ -1759,6 +1872,7 @@ class MainWindow(QMainWindow):
         self._cfg.crop_x, self._cfg.crop_y = crop.x, crop.y
         self._cfg.crop_w, self._cfg.crop_h = crop.w, crop.h
         self._last_rendered_seq = -1
+        self._schedule_hw_scale_reeval(immediate_clear_if_ineligible=True)
 
     def _on_aspect_combo_changed(self) -> None:
         mode = str(self._aspect_combo.currentData())
@@ -1770,6 +1884,7 @@ class MainWindow(QMainWindow):
         with self._transform_lock:
             self._transform.fit_mode = "stretch" if fit == "stretch" else "letterbox"
         self._last_rendered_seq = -1
+        self._schedule_hw_scale_reeval(immediate_clear_if_ineligible=True)
 
     def _on_rotate_clicked(self) -> None:
         with self._transform_lock:
@@ -1778,12 +1893,14 @@ class MainWindow(QMainWindow):
         self._cfg.rotation_deg = rot
         self._rotate_btn.setText(f"本地旋转 ({rot}°)" if rot else "本地旋转 90°")
         self._last_rendered_seq = -1
+        self._schedule_hw_scale_reeval(immediate_clear_if_ineligible=True)
 
     def _on_mirror_toggled(self, checked: bool) -> None:
         self._cfg.mirror_h = checked
         with self._transform_lock:
             self._transform.mirror_h = checked
         self._last_rendered_seq = -1
+        self._schedule_hw_scale_reeval(immediate_clear_if_ineligible=True)
 
     def _on_eco_toggled(self, checked: bool) -> None:
         self._cfg.eco_preview_fps = checked
@@ -2038,6 +2155,7 @@ class MainWindow(QMainWindow):
                         "codec": self._active_codec,
                         "decoder_engine": getattr(self._decoder, "active_engine", "rust_native"),
                         "decoder_backend": self._decoder.active_backend,
+                        "nvdec_hw_scale_active": bool(getattr(self._decoder, "is_hw_scale_active", False)),
                         "rust_enabled": rust_enabled(),
                         "source_res": self._source_res_text,
                         "source_target_fps": self._source_target_fps,
@@ -2063,12 +2181,23 @@ class MainWindow(QMainWindow):
                 self._clean_feed_win.set_frame(standby)
             return
 
-        seq, raw_size, stream_rot = self._frame_hub.latest_meta()
+        seq, raw_size, stream_rot, _hw_pre_cropped, hw_pre_resized = self._frame_hub.latest_meta_ext()
         if raw_size is None or seq == self._last_rendered_seq:
             return
         self._last_rendered_seq = seq
 
-        raw_w, raw_h = raw_size
+        if not hw_pre_resized and raw_size != self._stream_source_size:
+            self._stream_source_size = raw_size
+            self._schedule_hw_scale_reeval(immediate_clear_if_ineligible=False)
+        if stream_rot != self._last_stream_rotation:
+            self._last_stream_rotation = stream_rot
+            self._schedule_hw_scale_reeval(immediate_clear_if_ineligible=True)
+
+        true_src_w, true_src_h = (
+            self._stream_source_size
+            if (hw_pre_resized and self._stream_source_size != (0, 0))
+            else raw_size
+        )
         with self._transform_lock:
             local_rot = self._transform.rotation_deg
             mirror_h = self._transform.mirror_h
@@ -2082,7 +2211,7 @@ class MainWindow(QMainWindow):
             )
 
         total_rot = (local_rot + stream_rot) % 360
-        eff_w, eff_h = (raw_h, raw_w) if ((total_rot // 90) % 2 == 1) else (raw_w, raw_h)
+        eff_w, eff_h = (true_src_h, true_src_w) if ((total_rot // 90) % 2 == 1) else (true_src_w, true_src_h)
         if self._cfg.aspect_mode == "match_input":
             self._sync_output_to_input(eff_w, eff_h, self._source_target_fps or None)
 
@@ -2098,7 +2227,11 @@ class MainWindow(QMainWindow):
         else:
             _, display = self._frame_hub.get_oriented_preview(local_rot, mirror_h)
             if display is not None:
-                self._canvas.set_frame(display, is_source_frame=True)
+                self._canvas.set_frame(
+                    display,
+                    is_source_frame=True,
+                    logical_source_size=(eff_w, eff_h),
+                )
 
     @staticmethod
     def _repolish(*widgets: QWidget) -> None:
@@ -2109,6 +2242,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event: QCloseEvent) -> None:
         self._ui_timer.stop()
         self._zoom_throttle_timer.stop()
+        self._hw_scale_debounce_timer.stop()
         if self._clean_feed_win is not None:
             self._clean_feed_win.close()
             self._clean_feed_win = None

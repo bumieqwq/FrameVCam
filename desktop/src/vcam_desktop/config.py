@@ -29,6 +29,7 @@ class AppConfig:
     codec_mode: str = "auto"  # "auto", "manual"
     preferred_codec: str = "h264"  # "h264", "hevc", "av1"
     decoder_engine: str = "rust_native"  # "rust_native" (default HW->SW), "rust_sw", "compat_pyav"
+    nvdec_hw_scale: str = "auto"  # "auto" (NVDEC silicon crop+resize fast path) | "off"
     obs_stream_port: int = 19100
     obs_stream_mode: str = "cropped_mjpg"  # "cropped_mjpg" | "cropped_ts" | "raw_ts"
     last_host: str = ""

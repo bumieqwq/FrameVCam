@@ -7,7 +7,7 @@ use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
 
 use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
-use vcam_proto::pixel::{transform_rgb24_simd, CropSpec, OutputPixelFormat};
+use vcam_proto::pixel::{CropSpec, OutputPixelFormat};
 
 use crate::decoder::{DecodedFrame, NativeDecoderError, NativeVideoDecoder};
 
@@ -65,7 +65,6 @@ struct LatestSlot {
     seq: u64,
     stream_rotation: u16,
     frame: Option<DecodedFrame>,
-    cached_rgb_src: Option<Vec<u8>>,
     cached_out_key: Option<(u32, u32, u32, u32, u16, bool, bool, usize, usize, u8)>,
     cached_out_bytes: Option<Vec<u8>>,
 }
@@ -98,7 +97,6 @@ impl NativeMediaSession {
             seq: 0,
             stream_rotation: 0,
             frame: None,
-            cached_rgb_src: None,
             cached_out_key: None,
             cached_out_bytes: None,
         }));
@@ -121,7 +119,6 @@ impl NativeMediaSession {
                             let _ = decoder.reset();
                             if let Ok(mut slot) = latest_w.write() {
                                 slot.frame = None;
-                                slot.cached_rgb_src = None;
                                 slot.cached_out_key = None;
                                 slot.cached_out_bytes = None;
                                 slot.seq += 1;
@@ -150,7 +147,6 @@ impl NativeMediaSession {
                                     slot.seq = seq;
                                     slot.stream_rotation = stream_rotation;
                                     slot.frame = Some(df);
-                                    slot.cached_rgb_src = None;
                                     slot.cached_out_key = None;
                                     slot.cached_out_bytes = None;
                                 }
@@ -261,16 +257,8 @@ impl NativeMediaSession {
             return Ok(Some((slot.seq, nv12)));
         }
 
-        let src_w = frame.width;
-        let src_h = frame.height;
-        if slot.cached_rgb_src.is_none() {
-            slot.cached_rgb_src = Some(frame.to_rgb24_simd()?);
-        }
-        let src_rgb = slot.cached_rgb_src.as_deref().unwrap();
-        let out = transform_rgb24_simd(
-            src_rgb,
-            src_w,
-            src_h,
+        // Direct multi-core Rayon YUV/NV12 transform (ZERO 4K RGB24 conversion!)
+        let out = frame.transform_simd(
             CropSpec {
                 x: eff_params.crop_x,
                 y: eff_params.crop_y,
@@ -283,8 +271,7 @@ impl NativeMediaSession {
             eff_params.out_w,
             eff_params.out_h,
             out_fmt,
-        )
-        .map_err(|e| NativeDecoderError::Decode(e.to_string()))?;
+        )?;
 
         slot.cached_out_key = Some(key);
         slot.cached_out_bytes = Some(out.clone());

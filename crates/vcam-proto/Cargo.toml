@@ -7,6 +7,7 @@ description = "Zero-copy VCAM binary protocol, UDP/NACK/RS-FEC media transport, 
 
 [dependencies]
 fast_image_resize = "5.1"
+rayon = "1.10"
 reed-solomon-simd = "3.0"
 thiserror = "2.0"
 yuvutils-rs = { version = "0.8", features = ["fast_mode"] }

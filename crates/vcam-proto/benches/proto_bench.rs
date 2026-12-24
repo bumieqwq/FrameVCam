@@ -1,7 +1,7 @@
 use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
 use vcam_proto::framing::{encode_rotation_flags, pack_frame, FrameParser, MsgType};
 use vcam_proto::mpegts::RawVideoTsMuxer;
-use vcam_proto::pixel::{transform_rgb24_simd, CropSpec, OutputPixelFormat};
+use vcam_proto::pixel::{transform_nv12_simd, transform_rgb24_simd, CropSpec, OutputPixelFormat};
 use vcam_proto::udp::{fragment_udp_frame, RsFecBlock, UdpMediaAssembler};
 
 fn bench_framing_and_udp(c: &mut Criterion) {
@@ -96,6 +96,53 @@ fn bench_pixel_simd(c: &mut Criterion) {
                         1280,
                         720,
                         OutputPixelFormat::Nv12,
+                    )
+                    .unwrap(),
+                )
+            });
+        });
+        let y_plane = vec![120u8; w * h];
+        let uv_plane = vec![128u8; w * h / 2];
+        group.throughput(Throughput::Bytes((w * h * 3 / 2) as u64));
+        group.bench_function(format!("direct_nv12_rot90_720p_nv12_{label}"), |b| {
+            b.iter(|| {
+                black_box(
+                    transform_nv12_simd(
+                        black_box(&y_plane),
+                        black_box(&uv_plane),
+                        w,
+                        w,
+                        w,
+                        h,
+                        crop,
+                        90,
+                        true,
+                        false,
+                        1280,
+                        720,
+                        OutputPixelFormat::Nv12,
+                    )
+                    .unwrap(),
+                )
+            });
+        });
+        group.bench_function(format!("direct_nv12_rot90_720p_rgb_{label}"), |b| {
+            b.iter(|| {
+                black_box(
+                    transform_nv12_simd(
+                        black_box(&y_plane),
+                        black_box(&uv_plane),
+                        w,
+                        w,
+                        w,
+                        h,
+                        crop,
+                        90,
+                        true,
+                        false,
+                        1280,
+                        720,
+                        OutputPixelFormat::Rgb24,
                     )
                     .unwrap(),
                 )
