@@ -87,6 +87,12 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
 
+      - name: Run Rust unit tests & build OBS plugin and DirectShow driver
+        shell: pwsh
+        run: |
+          cargo test -p vcam-proto -p vcam-media-native -p vcam-obs-plugin -p vcam-vcam-dshow
+          cargo build --release -p vcam-obs-plugin -p vcam-vcam-dshow
+
       - name: Install dependencies, build Rust core & PyInstaller
         working-directory: desktop
         run: |
@@ -118,12 +124,33 @@ jobs:
             --add-binary "src\vcam_desktop\vendor\adb\AdbWinUsbApi.dll;vcam_desktop\vendor\adb" `
             --add-data "src\vcam_desktop\vendor\adb\NOTICE.txt;vcam_desktop\vendor\adb" `
             --hidden-import vcam_core `
+            --collect-binaries vcam_core `
             --collect-submodules av `
             --collect-binaries av `
             --collect-submodules pyvirtualcam `
             --collect-binaries pyvirtualcam `
             pyinstaller_entry.py
           Copy-Item ..\LICENSE dist\VCamDesktop\LICENSE
+
+          # Bundle OBS Studio native SHM plugin (vcam_obs.dll)
+          New-Item -ItemType Directory -Force -Path dist\VCamDesktop\plugins | Out-Null
+          New-Item -ItemType Directory -Force -Path dist\VCamDesktop\_internal\vcam_desktop\vendor\obs_plugin | Out-Null
+          Copy-Item ..\target\release\vcam_obs.dll dist\VCamDesktop\plugins\vcam_obs.dll
+          Copy-Item ..\target\release\vcam_obs.dll dist\VCamDesktop\_internal\vcam_desktop\vendor\obs_plugin\vcam_obs.dll
+
+          # Bundle standalone Windows DirectShow virtual camera driver (vcam_virtualcam64.dll)
+          New-Item -ItemType Directory -Force -Path dist\VCamDesktop\drivers | Out-Null
+          New-Item -ItemType Directory -Force -Path dist\VCamDesktop\_internal\vcam_desktop\vendor\vcam_driver | Out-Null
+          Copy-Item ..\target\release\vcam_virtualcam64.dll dist\VCamDesktop\drivers\vcam_virtualcam64.dll
+          Copy-Item ..\target\release\vcam_virtualcam64.dll dist\VCamDesktop\_internal\vcam_desktop\vendor\vcam_driver\vcam_virtualcam64.dll
+          Set-Content -Path dist\VCamDesktop\drivers\vcam-virtualcam-install.bat -Encoding ASCII -Value "@echo off`r`nregsvr32 /s `"%~dp0vcam_virtualcam64.dll`"`r`nif errorlevel 1 (`r`n  echo Please run this script as Administrator.`r`n  pause`r`n) else (`r`n  echo VCam Virtual Camera driver registered.`r`n)`r`n"
+          Set-Content -Path dist\VCamDesktop\drivers\vcam-virtualcam-uninstall.bat -Encoding ASCII -Value "@echo off`r`nregsvr32 /u /s `"%~dp0vcam_virtualcam64.dll`"`r`nif errorlevel 1 (`r`n  echo Please run this script as Administrator.`r`n  pause`r`n) else (`r`n  echo VCam Virtual Camera driver unregistered.`r`n)`r`n"
+
+          # Verify frozen executable boots cleanly
+          $env:QT_QPA_PLATFORM = "offscreen"
+          & dist\VCamDesktop\VCamDesktop.exe --smoke-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
           New-Item -ItemType Directory -Force -Path ..\release-dist | Out-Null
           Compress-Archive -Path dist\VCamDesktop\* -DestinationPath "..\release-dist\vcam-desktop-windows-x64-${{ steps.meta.outputs.tag }}.zip" -Force
 
@@ -165,6 +192,16 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
 
+      - name: Run Rust tests & build macOS Intel OBS plugin
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        shell: bash
+        run: |
+          cargo test -p vcam-proto -p vcam-media-native -p vcam-obs-plugin
+          cargo build --release --target x86_64-apple-darwin -p vcam-obs-plugin
+          mkdir -p target/release
+          cp target/x86_64-apple-darwin/release/libvcam_obs.dylib target/release/libvcam_obs.dylib
+
       - name: Install dependencies, build Rust core & PyInstaller
         working-directory: desktop
         env:
@@ -203,7 +240,9 @@ jobs:
             --add-data "src/vcam_desktop/assets/icons:vcam_desktop/assets/icons" \
             --add-binary "src/vcam_desktop/vendor/adb/adb:vcam_desktop/vendor/adb" \
             --add-data "src/vcam_desktop/vendor/adb/NOTICE.txt:vcam_desktop/vendor/adb" \
+            --add-binary "../target/x86_64-apple-darwin/release/libvcam_obs.dylib:vcam_desktop/vendor/obs_plugin" \
             --hidden-import vcam_core \
+            --collect-binaries vcam_core \
             --collect-submodules av \
             --collect-binaries av \
             --collect-submodules pyvirtualcam \
@@ -322,35 +361,52 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          REPO: ${{ github.repository }}
         shell: bash
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          cat > release-notes.md <<EOF
-          ## VCam ${TAG} 发布说明
+          python3 - <<'PY'
+          import os, pathlib, re
 
-          本版本全部二进制文件均由 GitHub Actions CI/CD 直接从源码自动构建，并附带 \`SHA256SUMS.txt\` 校验文件与 GitHub 官方 SLSA 构建溯源证明，可独立验证构建来源。
+          tag = os.environ["TAG"]
+          repo = os.environ["REPO"]
+          ver = tag.lstrip("v")
+          changelog_path = pathlib.Path("CHANGELOG.md")
+          bullets = []
+          if changelog_path.is_file():
+              text = changelog_path.read_text(encoding="utf-8", errors="replace")
+              m = re.search(rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S)
+              if m:
+                  for line in m.group(1).splitlines():
+                      s = line.strip()
+                      if s.startswith("- "):
+                          bullets.append(s)
+
+          if bullets:
+              changes_md = "\n".join(bullets)
+          else:
+              changes_md = f"- 详见 [CHANGELOG.md](https://github.com/{repo}/blob/{tag}/CHANGELOG.md)。"
+
+          notes = f"""## VCam {tag}
 
           ### 更新内容
-          详见仓库内 [CHANGELOG.md](https://github.com/${{ github.repository }}/blob/${TAG}/CHANGELOG.md)。
+          {changes_md}
 
-          ### 下载文件说明
-          - **Android 客户端**：\`vcam-android-${TAG}.apk\`（适用于 Android 7.0 及以上）
-          - **Windows 桌面端 (x64)**：\`vcam-desktop-windows-x64-${TAG}.zip\`（解压后运行 \`VCamDesktop.exe\`）
-          - **macOS 桌面端 (Intel x86_64)**：\`vcam-desktop-macos-intel-${TAG}.dmg\`（适用于 macOS 12.7+ Intel，双击挂载并将 \`VCamDesktop.app\` 拖入「应用程序」）
-          - **完整性校验**：\`SHA256SUMS.txt\`
+          ### 下载说明
+          - **Windows (x64)**：`vcam-desktop-windows-x64-{tag}.zip`（解压运行 `VCamDesktop.exe`，内置 OBS 插件与独立驱动）
+          - **macOS (Intel x86_64)**：`vcam-desktop-macos-intel-{tag}.dmg`（适用于 macOS 12.7+，拖入「应用程序」使用）
+          - **Android 客户端**：`vcam-android-{tag}.apk`（适用于 Android 7.0+）
+          - **完整性校验**：`SHA256SUMS.txt`
 
-          > **macOS 首次打开提示**：由于开源项目未使用苹果付费开发者公证证书，如系统提示「无法验证开发者」或「已损坏」，在终端执行一次以下命令解除下载隔离属性后即可正常双击打开：
-          > \`\`\`bash
-          > xattr -cr /Applications/VCamDesktop.app
-          > \`\`\`
+          > **macOS 首次打开提示**：如系统提示「无法验证开发者」或「已损坏」，在终端运行一次 `xattr -cr /Applications/VCamDesktop.app` 即可正常打开。
 
-          ### 验证构建可信度
-          \`\`\`bash
-          gh attestation verify vcam-desktop-windows-x64-${TAG}.zip --repo ${{ github.repository }}
-          \`\`\`
-
-          本项目采用 **GNU General Public License v3.0 (GPL-3.0)** 开源许可。
-          EOF
+          完整历史变更见 [CHANGELOG.md](https://github.com/{repo}/blob/{tag}/CHANGELOG.md) · 本项目基于 **GPL-3.0** 开源。
+          """
+          pathlib.Path("release-notes.md").write_text(
+              "\n".join(ln[10:] if ln.startswith("          ") else ln for ln in notes.splitlines()).strip() + "\n",
+              encoding="utf-8",
+          )
+          PY
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" release-dist/* --clobber

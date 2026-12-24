@@ -45,8 +45,20 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
 
-      - name: Run Rust protocol & native media unit tests
-        run: cargo test -p vcam-proto -p vcam-media-native
+      - name: Run Rust unit tests & build native plugins/drivers
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            cargo test -p vcam-proto -p vcam-media-native -p vcam-obs-plugin -p vcam-vcam-dshow
+            cargo build --release -p vcam-obs-plugin -p vcam-vcam-dshow
+          else
+            cargo test -p vcam-proto -p vcam-media-native -p vcam-obs-plugin
+            cargo build --release --target x86_64-apple-darwin -p vcam-obs-plugin
+            mkdir -p target/release
+            cp target/x86_64-apple-darwin/release/libvcam_obs.dylib target/release/libvcam_obs.dylib
+          fi
 
       - name: Install dependencies and build Rust PyO3 core
         working-directory: desktop
