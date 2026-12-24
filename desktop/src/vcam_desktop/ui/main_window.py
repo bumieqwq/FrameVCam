@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+import sys
 import threading
 import time
 
@@ -30,7 +31,7 @@ from PySide6.QtWidgets import (
 
 from vcam_desktop.config import AppConfig, load_config, save_config
 from vcam_desktop.debug_telemetry import TelemetryRecorder
-from vcam_desktop.rust_bridge import rust_enabled
+from vcam_desktop.rust_bridge import get_rust_core, rust_enabled
 from vcam_desktop.media import (
     CropRect,
     DecodeWorker,
@@ -38,6 +39,7 @@ from vcam_desktop.media import (
     HwScaleSpec,
     ManagedDecoder,
     TransformConfig,
+    VCAM_DEFAULT_SHM_CHANNEL,
     VirtualCamOutput,
     apply_output_mirror_to_config,
     backend_resolution_warning,
@@ -45,7 +47,10 @@ from vcam_desktop.media import (
     convert_rgb_to_vcam_format,
     create_decoder,
     detect_available_backends,
+    is_vcam_native_driver_registered,
     normalize_decoder_engine,
+    register_vcam_native_driver,
+    unregister_vcam_native_driver,
 )
 from vcam_desktop.media.codec_probe import (
     build_codec_intersection,
@@ -63,6 +68,11 @@ from vcam_desktop.net import (
     get_network_interfaces,
     list_adb_devices,
     setup_usb_reverse,
+)
+from vcam_desktop.net.obs_plugin_installer import (
+    install_obs_plugin,
+    is_obs_plugin_installed,
+    uninstall_obs_plugin,
 )
 from vcam_desktop.net.obs_stream_server import ObsStreamServer
 from vcam_desktop.protocol import ControlCommand, DeviceCapabilities, HelloMessage, StatusMessage
@@ -231,6 +241,9 @@ class MainWindow(QMainWindow):
             get_cropped_frame_with_seq=self._render_current_output_frame_with_seq,
             get_cropped_nv12_with_seq=self._render_current_output_nv12_with_seq,
         )
+        self._obs_shm_running = False
+        self._obs_shm_writer = None
+        self._obs_shm_thread: threading.Thread | None = None
         self._clean_feed_win: CleanFeedWindow | None = None
         self._remote_caps: DeviceCapabilities | None = None
 
@@ -550,6 +563,19 @@ class MainWindow(QMainWindow):
         self._vcam_btn.setIconSize(icon_size(18))
         v.addWidget(self._vcam_btn)
 
+        if sys.platform == "win32":
+            drv_row = QHBoxLayout()
+            self._vcam_drv_reg_btn = QPushButton(
+                "卸载 VCam 独立驱动" if is_vcam_native_driver_registered() else "注册 VCam 独立驱动"
+            )
+            self._vcam_drv_reg_btn.setToolTip(
+                "注册自带 VCam Virtual Camera 独立 DirectShow 驱动（免装 OBS，零冲突，原生 NV12 支持 4K60/竖屏）"
+            )
+            drv_row.addWidget(self._vcam_drv_reg_btn, 1)
+            v.addLayout(drv_row)
+        else:
+            self._vcam_drv_reg_btn = None
+
         self._vcam_status_lbl = QLabel("未开启输出")
         self._vcam_status_lbl.setObjectName("MutedLabel")
         self._vcam_status_lbl.setWordWrap(True)
@@ -597,6 +623,20 @@ class MainWindow(QMainWindow):
         btn_row.addWidget(self._obs_copy_url_btn)
         btn_row.addWidget(self._clean_feed_btn)
         v.addLayout(btn_row)
+
+        shm_row = QHBoxLayout()
+        self._obs_shm_btn = QPushButton("插件直连 (共享内存 <3ms)")
+        self._obs_shm_btn.setCheckable(True)
+        self._obs_shm_btn.setToolTip(
+            "通过无锁三缓冲共享内存直喂 OBS 原生插件（零二次编码、4K60/120fps 仅 1-3ms 延迟）"
+        )
+        self._obs_plugin_btn = QPushButton(
+            "卸载 OBS 插件" if is_obs_plugin_installed() else "安装 OBS 插件"
+        )
+        self._obs_plugin_btn.setToolTip("一键安装/卸载纯 Rust VCam OBS 共享内存插件（兼容 OBS 28-32+）")
+        shm_row.addWidget(self._obs_shm_btn, 1)
+        shm_row.addWidget(self._obs_plugin_btn)
+        v.addLayout(shm_row)
 
         self._obs_status_lbl = QLabel("未开启 | OBS 媒体源请取消「本地文件」并将「网络缓存」设为 0 MB")
         self._obs_status_lbl.setObjectName("MutedLabel")
@@ -835,11 +875,15 @@ class MainWindow(QMainWindow):
         self._fps_combo.currentIndexChanged.connect(self._on_output_fps_changed)
         self._vcam_mirror_check.toggled.connect(self._on_vcam_mirror_toggled)
         self._vcam_btn.clicked.connect(self._toggle_vcam)
+        if self._vcam_drv_reg_btn is not None:
+            self._vcam_drv_reg_btn.clicked.connect(self._on_toggle_vcam_native_driver)
 
         self._obs_mode_combo.currentIndexChanged.connect(self._on_obs_mode_changed)
         self._obs_stream_btn.clicked.connect(self._toggle_obs_stream_server)
         self._obs_copy_url_btn.clicked.connect(self._copy_obs_stream_url)
         self._clean_feed_btn.clicked.connect(self._toggle_clean_feed_window)
+        self._obs_shm_btn.clicked.connect(self._toggle_obs_shm_direct)
+        self._obs_plugin_btn.clicked.connect(self._on_toggle_obs_plugin_install)
 
         # Remote phone & network sync controls
         self._remote_res_combo.currentIndexChanged.connect(self._on_remote_res_changed)
@@ -1223,6 +1267,12 @@ class MainWindow(QMainWindow):
             self._hw_scale_debounce_timer.stop()
         self._active_hw_scale_spec = None
         self._obs_server.clear_raw_cache()
+        if self._obs_shm_writer is not None:
+            try:
+                self._obs_shm_writer.set_inactive()
+            except Exception:
+                pass
+        self._vcam.set_inactive()
         self._decode_worker.submit_reset()
         self._frame_hub.clear()
         self._canvas.set_frame(None)
@@ -2161,6 +2211,116 @@ class MainWindow(QMainWindow):
         QGuiApplication.clipboard().setText(url)
         self._status_left.setText(f"已复制 OBS 拉流地址: {url}")
 
+    def _on_toggle_vcam_native_driver(self) -> None:
+        if is_vcam_native_driver_registered():
+            ok, msg = unregister_vcam_native_driver(elevated=True)
+        else:
+            ok, msg = register_vcam_native_driver(elevated=True)
+        self._status_left.setText(msg)
+        if not ok:
+            QMessageBox.warning(self, "VCam 独立驱动操作失败", msg)
+        else:
+            QMessageBox.information(self, "VCam 独立驱动", msg)
+        if self._vcam_drv_reg_btn is not None:
+            self._vcam_drv_reg_btn.setText(
+                "卸载 VCam 独立驱动" if is_vcam_native_driver_registered() else "注册 VCam 独立驱动"
+            )
+
+    def _on_toggle_obs_plugin_install(self) -> None:
+        if is_obs_plugin_installed():
+            ok, msg = uninstall_obs_plugin()
+        else:
+            ok, msg = install_obs_plugin()
+        self._status_left.setText(msg)
+        if not ok:
+            QMessageBox.warning(self, "OBS 插件管理", msg)
+        else:
+            QMessageBox.information(self, "OBS 插件管理", msg)
+        self._obs_plugin_btn.setText("卸载 OBS 插件" if is_obs_plugin_installed() else "安装 OBS 插件")
+
+    def _toggle_obs_shm_direct(self) -> None:
+        if self._obs_shm_running:
+            self._stop_obs_shm_direct()
+            return
+        rc = get_rust_core()
+        if rc is None or not hasattr(rc, "RustShmVideoWriter"):
+            self._obs_shm_btn.setChecked(False)
+            QMessageBox.warning(self, "OBS 插件直连不可用", "当前环境未加载 Rust 共享内存内核 (vcam_core)。")
+            return
+        try:
+            self._obs_shm_writer = rc.RustShmVideoWriter(VCAM_DEFAULT_SHM_CHANNEL)
+        except Exception as exc:
+            self._obs_shm_btn.setChecked(False)
+            QMessageBox.warning(self, "共享内存初始化失败", str(exc))
+            return
+
+        self._obs_shm_running = True
+        self._obs_shm_thread = threading.Thread(
+            target=self._obs_shm_push_loop,
+            name="vcam-obs-shm-writer",
+            daemon=True,
+        )
+        self._obs_shm_thread.start()
+        self._obs_shm_btn.setChecked(True)
+        self._obs_shm_btn.setText("停止插件直连")
+        self._obs_status_lbl.setText(
+            f"共享内存直连运行中 ({VCAM_DEFAULT_SHM_CHANNEL}) | 请在 OBS 来源中添加「VCam Direct (Shared Memory)」"
+        )
+        self._status_left.setText(f"OBS 共享内存直连已启动 ({VCAM_DEFAULT_SHM_CHANNEL})")
+
+    def _stop_obs_shm_direct(self) -> None:
+        self._obs_shm_running = False
+        if self._obs_shm_thread is not None:
+            self._obs_shm_thread.join(timeout=1.5)
+            self._obs_shm_thread = None
+        if self._obs_shm_writer is not None:
+            try:
+                self._obs_shm_writer.set_inactive()
+            except Exception:
+                pass
+            self._obs_shm_writer = None
+        self._obs_shm_btn.setChecked(False)
+        self._obs_shm_btn.setText("插件直连 (共享内存 <3ms)")
+        if not self._obs_server.is_running:
+            self._obs_status_lbl.setText("未开启 | OBS 媒体源请取消「本地文件」并将「网络缓存」设为 0 MB")
+
+    def _obs_shm_push_loop(self) -> None:
+        last_seq = -1
+        while self._obs_shm_running and self._obs_shm_writer is not None:
+            cur_seq, has_frame = self._frame_hub.wait_for_frame(last_seq, 0.15)
+            if not self._obs_shm_running:
+                break
+            if not has_frame and not self._camera_preempted:
+                if last_seq >= 0:
+                    try:
+                        self._obs_shm_writer.set_inactive()
+                    except Exception:
+                        pass
+                    last_seq = -1
+                continue
+            if cur_seq == last_seq and not self._camera_preempted:
+                continue
+            seq, dims, nv12 = self._render_current_output_nv12_with_seq()
+            if nv12 is None or dims[0] < 16 or dims[1] < 16:
+                continue
+            try:
+                flat = np.ascontiguousarray(nv12, dtype=np.uint8).reshape(-1)
+                self._obs_shm_writer.write_frame(
+                    flat,
+                    int(dims[0]),
+                    int(dims[1]),
+                    max(15, int(self._cfg.out_fps)),
+                    1,
+                    "nv12",
+                    0,
+                    False,
+                    time.monotonic_ns(),
+                )
+                last_seq = seq
+            except Exception as exc:
+                logger.debug("OBS SHM push warning: %s", exc)
+                time.sleep(0.02)
+
     def _toggle_clean_feed_window(self) -> None:
         if self._clean_feed_win is not None and self._clean_feed_win.isVisible():
             self._clean_feed_win.close()
@@ -2334,6 +2494,7 @@ class MainWindow(QMainWindow):
             self._clean_feed_win.close()
             self._clean_feed_win = None
         self._adb_monitor.stop()
+        self._stop_obs_shm_direct()
         self._obs_server.stop()
         self._stop_synthetic_stream()
         self._stop_vcam()

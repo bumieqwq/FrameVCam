@@ -307,7 +307,12 @@ class _LowLatencyRawQueue:
             self._cond.notify_all()
 
 
-def _configure_stream_socket(handler: BaseHTTPRequestHandler) -> None:
+def _recommended_sndbuf_bytes(width: int, height: int) -> int:
+    """Scale TCP kernel send buffer cleanly: 512 KB for >1080p IDR bursts, 128 KB for <=1080p."""
+    return 524288 if (int(width) * int(height)) > (1920 * 1080) else 131072
+
+
+def _configure_stream_socket(handler: BaseHTTPRequestHandler, sndbuf_bytes: int = 131072) -> None:
     """Disable Nagle and cap kernel send buffer so stale frames never pile up in TCP queues."""
     sock = getattr(handler, "connection", None)
     if sock is None:
@@ -317,7 +322,7 @@ def _configure_stream_socket(handler: BaseHTTPRequestHandler) -> None:
     except OSError:
         pass
     try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 131072)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, int(sndbuf_bytes))
     except OSError:
         pass
 
@@ -413,6 +418,9 @@ def _open_low_latency_h264_encoder(
             ctx.gop_size = gop
             ctx.max_b_frames = 0
             ctx.time_base = Fraction(1, 90000)
+            # Critical for libx264: without explicit framerate, x264 divides bit_rate by
+            # 1/time_base (90,000 fps -> ~8 bytes/frame!) collapsing all P-frames to 56B skip blocks.
+            ctx.framerate = Fraction(rate, 1)
 
             if enc_name == "h264_nvenc":
                 ctx.options = {
@@ -430,13 +438,23 @@ def _open_low_latency_h264_encoder(
             elif enc_name == "h264_videotoolbox":
                 ctx.options = {"realtime": "1", "allow_sw": "1"}
             else:
+                br_kbps = max(2000, bitrate // 1000)
+                vbv_buf_kbps = max(2000, br_kbps)
+                # Use CRF + VBV cap (bit_rate=0) so libx264 never starves post-IDR P-frames
+                # while keeping strict zero-lookahead, single-slice real-time latency.
+                ctx.bit_rate = 0
+                try:
+                    ctx.thread_type = "SLICE"
+                except Exception:
+                    pass
                 ctx.options = {
                     "preset": "ultrafast",
                     "tune": "zerolatency",
                     "threads": "4",
                     "x264-params": (
-                        "repeat-headers=1:annexb=1:bframes=0:rc-lookahead=0:"
-                        "sync-lookahead=0:sliced-threads=1:scenecut=0"
+                        f"repeat-headers=1:annexb=1:bframes=0:rc-lookahead=0:"
+                        f"sync-lookahead=0:sliced-threads=1:scenecut=0:"
+                        f"crf=22:vbv-maxrate={br_kbps}:vbv-bufsize={vbv_buf_kbps}"
                     ),
                 }
 
@@ -467,24 +485,44 @@ class _FastJpegEncoder:
         self._dims: tuple[int, int] = (0, 0)
         self._av_failed = False
 
+    def _ensure_av_ctx(self, w: int, h: int) -> Any:
+        if self._ctx is None or self._dims != (w, h):
+            ctx = self._av.CodecContext.create("mjpeg", "w")
+            ctx.width = w
+            ctx.height = h
+            ctx.pix_fmt = "yuvj420p"
+            ctx.time_base = Fraction(1, 60)
+            ctx.qmin = 5
+            ctx.qmax = 8
+            ctx.options = {"strict": "unofficial"}
+            ctx.open()
+            self._ctx = ctx
+            self._dims = (w, h)
+        return self._ctx
+
+    def encode_nv12(self, nv12_flat: np.ndarray, width: int, height: int) -> bytes | None:
+        """Fast direct NV12 -> yuvj420p -> JPEG path avoiding 4K 24.9MB RGB24 conversion."""
+        w, h = int(width), int(height)
+        if self._av is None or self._av_failed or (w % 2 != 0) or (h % 2 != 0):
+            return None
+        try:
+            ctx = self._ensure_av_ctx(w, h)
+            vf = _make_nv12_av_frame(self._av, nv12_flat, w, h).reformat(format="yuvj420p")
+            pkts = ctx.encode(vf)
+            if pkts:
+                return bytes(pkts[0])
+        except Exception:
+            self._av_failed = True
+            self._ctx = None
+        return None
+
     def encode(self, frame_rgb: np.ndarray) -> bytes:
         h, w = frame_rgb.shape[:2]
         if self._av is not None and not self._av_failed and (w % 2 == 0) and (h % 2 == 0):
             try:
-                if self._ctx is None or self._dims != (w, h):
-                    ctx = self._av.CodecContext.create("mjpeg", "w")
-                    ctx.width = w
-                    ctx.height = h
-                    ctx.pix_fmt = "yuvj420p"
-                    ctx.time_base = Fraction(1, 60)
-                    ctx.qmin = 5
-                    ctx.qmax = 8
-                    ctx.options = {"strict": "unofficial"}
-                    ctx.open()
-                    self._ctx = ctx
-                    self._dims = (w, h)
+                ctx = self._ensure_av_ctx(w, h)
                 vf = self._av.VideoFrame.from_ndarray(frame_rgb, format="rgb24").reformat(format="yuvj420p")
-                pkts = self._ctx.encode(vf)
+                pkts = ctx.encode(vf)
                 if pkts:
                     return bytes(pkts[0])
             except Exception:
@@ -530,10 +568,11 @@ class ObsStreamServer:
         self._last_raw_kf: tuple[bytes, bytes, str, float] | None = None
         self._raw_subs: list[_LowLatencyRawQueue] = []
 
-        # Shared JPEG cache keyed by (frame_seq, width, height) across concurrent MJPEG clients
-        self._mjpeg_cache_lock = threading.Lock()
+        # Shared Singleflight JPEG cache keyed by (frame_seq, width, height) across concurrent MJPEG clients
+        self._mjpeg_cache_cond = threading.Condition()
         self._mjpeg_cache_key: tuple[int, int, int] = (-1, 0, 0)
         self._mjpeg_cache_bytes: bytes = b""
+        self._mjpeg_in_flight_key: tuple[int, int, int] | None = None
         self._mjpeg_encode_count = 0
 
     @property
@@ -644,6 +683,9 @@ class ObsStreamServer:
         with self._raw_lock:
             for q in self._raw_subs:
                 q.wake()
+        with self._mjpeg_cache_cond:
+            self._mjpeg_in_flight_key = None
+            self._mjpeg_cache_cond.notify_all()
         if self._httpd is not None:
             try:
                 self._httpd.shutdown()
@@ -664,21 +706,57 @@ class ObsStreamServer:
             return -1, None
         return -2, frame
 
-    def _get_or_encode_jpeg(self, seq: int, frame: np.ndarray, encoder: _FastJpegEncoder) -> bytes:
-        h, w = frame.shape[:2]
+    def _get_or_encode_jpeg(
+        self,
+        seq: int,
+        frame: np.ndarray,
+        encoder: _FastJpegEncoder,
+        *,
+        nv12_dims: tuple[int, int] | None = None,
+    ) -> bytes:
+        if nv12_dims is not None:
+            w, h = int(nv12_dims[0]), int(nv12_dims[1])
+        else:
+            h, w = frame.shape[:2]
+
         if seq >= 0:
             key = (seq, w, h)
-            with self._mjpeg_cache_lock:
+            with self._mjpeg_cache_cond:
+                while self._mjpeg_in_flight_key == key and self._running:
+                    self._mjpeg_cache_cond.wait(timeout=0.5)
                 if self._mjpeg_cache_key == key and self._mjpeg_cache_bytes:
                     return self._mjpeg_cache_bytes
-            jpg = encoder.encode(frame)
-            with self._mjpeg_cache_lock:
-                self._mjpeg_cache_key = key
-                self._mjpeg_cache_bytes = jpg
-                self._mjpeg_encode_count += 1
-            return jpg
-        with self._mjpeg_cache_lock:
+                self._mjpeg_in_flight_key = key
+
+            try:
+                jpg: bytes | None = None
+                if nv12_dims is not None:
+                    jpg = encoder.encode_nv12(frame, w, h)
+                if jpg is None:
+                    if nv12_dims is not None:
+                        _, fallback_rgb = self._fetch_rgb_with_seq()
+                        if fallback_rgb is None:
+                            return b""
+                        jpg = encoder.encode(fallback_rgb)
+                    else:
+                        jpg = encoder.encode(frame)
+            finally:
+                with self._mjpeg_cache_cond:
+                    if self._mjpeg_in_flight_key == key:
+                        self._mjpeg_in_flight_key = None
+                    if "jpg" in locals() and jpg:
+                        self._mjpeg_cache_key = key
+                        self._mjpeg_cache_bytes = jpg
+                        self._mjpeg_encode_count += 1
+                    self._mjpeg_cache_cond.notify_all()
+            return jpg or b""
+
+        with self._mjpeg_cache_cond:
             self._mjpeg_encode_count += 1
+        if nv12_dims is not None:
+            jpg = encoder.encode_nv12(frame, w, h)
+            if jpg is not None:
+                return jpg
         return encoder.encode(frame)
 
     def _serve_mjpeg(self, handler: BaseHTTPRequestHandler) -> None:
@@ -694,6 +772,7 @@ class ObsStreamServer:
         last_sent_seq = -1
         last_send_ts = 0.0
         next_deadline = time.perf_counter()
+        cur_sndbuf = 131072
 
         while self._running:
             fps = max(5, min(120, int(self._get_target_fps())))
@@ -724,14 +803,37 @@ class ObsStreamServer:
                 frame_start_ts = time.perf_counter()
                 next_deadline = max(frame_start_ts, next_deadline + interval)
 
-            seq, frame = self._fetch_rgb_with_seq()
-            if frame is None:
-                last_sent_seq = -1
-                if self._wait_for_frame is None:
-                    time.sleep(0.03)
+            seq = -1
+            jpg = b""
+            frame_w = 0
+            frame_h = 0
+
+            # Prefer direct NV12 -> yuvj420p -> JPEG when available (skips 24.9MB 4K RGB24 conversion)
+            if self._get_cropped_nv12_with_seq is not None and not encoder._av_failed and encoder._av is not None:
+                nseq, dims, nv12_arr = self._get_cropped_nv12_with_seq()
+                if nv12_arr is not None and dims[0] >= 16 and dims[1] >= 16 and (dims[0] % 2 == 0) and (dims[1] % 2 == 0):
+                    seq = nseq
+                    frame_w, frame_h = dims
+                    jpg = self._get_or_encode_jpeg(seq, nv12_arr, encoder, nv12_dims=dims)
+
+            if not jpg:
+                seq, frame = self._fetch_rgb_with_seq()
+                if frame is None:
+                    last_sent_seq = -1
+                    if self._wait_for_frame is None:
+                        time.sleep(0.03)
+                    continue
+                frame_h, frame_w = frame.shape[:2]
+                jpg = self._get_or_encode_jpeg(seq, frame, encoder)
+
+            if not jpg:
                 continue
 
-            jpg = self._get_or_encode_jpeg(seq, frame, encoder)
+            want_sndbuf = _recommended_sndbuf_bytes(frame_w, frame_h)
+            if want_sndbuf != cur_sndbuf:
+                cur_sndbuf = want_sndbuf
+                _configure_stream_socket(handler, sndbuf_bytes=cur_sndbuf)
+
             header = (
                 f"--vcamframe\r\nContent-Type: image/jpeg\r\nContent-Length: {len(jpg)}\r\n\r\n"
             ).encode("ascii")
@@ -760,6 +862,7 @@ class ObsStreamServer:
 
         muxer = RawH264TsMuxer(codec=self._raw_codec)
         got_key = False
+        second_pli_sent = False
         stream_t0: float | None = None
         connect_ts = time.monotonic()
 
@@ -796,6 +899,18 @@ class ObsStreamServer:
                         continue
                     got_key = True
                     stream_t0 = arrived_ts
+                elif (
+                    not second_pli_sent
+                    and self._on_raw_subscriber_connected is not None
+                    and stream_t0 is not None
+                    and (arrived_ts - stream_t0) >= 0.11
+                ):
+                    # Second IDR shortly after start lets FFmpeg/OBS finish MPEG-TS probe ~250ms faster
+                    second_pli_sent = True
+                    try:
+                        self._on_raw_subscriber_connected()
+                    except Exception:
+                        pass
 
                 assert stream_t0 is not None
                 pts90k = max(0, int((arrived_ts - stream_t0) * 90000.0)) + PCR_LEAD_90K
@@ -840,14 +955,14 @@ class ObsStreamServer:
             handler.send_error(503, "No active video frame")
             return
 
-        _configure_stream_socket(handler)
+        cur_w, cur_h = init_dims[0] & ~1, init_dims[1] & ~1
+        _configure_stream_socket(handler, sndbuf_bytes=_recommended_sndbuf_bytes(cur_w, cur_h))
         handler.send_response(200)
         handler.send_header("Content-Type", "video/mp2t")
         handler.send_header("Cache-Control", "no-cache, no-store")
         handler.send_header("Connection", "close")
         handler.end_headers()
 
-        cur_w, cur_h = init_dims[0] & ~1, init_dims[1] & ~1
         cur_fps = max(15, min(120, int(self._get_target_fps())))
         force_sw = False
         muxer = RawH264TsMuxer(codec="h264")
@@ -862,62 +977,131 @@ class ObsStreamServer:
         next_deadline = stream_t0
         frame_idx = 0
 
+        # Optional 1-slot latest-frame async prefetch worker to overlap FrameHub 4K transform
+        # with NVENC encode + TCP write (prevents serial 22ms + 6ms bottleneck on 4K60 rot90).
+        prefetch_stop = threading.Event()
+        prefetch_cond = threading.Condition()
+        prefetch_box: dict[str, Any] = {"seq": -1, "dims": None, "nv12": None, "rgb": None, "ts": 0.0}
+        prefetch_thread: threading.Thread | None = None
+        use_prefetch = self._wait_for_frame is not None and (
+            self._get_cropped_nv12_with_seq is not None or self._get_cropped_frame_with_seq is not None
+        )
+
+        if use_prefetch:
+            def _prefetch_loop() -> None:
+                p_last_seq = -1
+                while self._running and not prefetch_stop.is_set():
+                    assert self._wait_for_frame is not None
+                    cseq, has_f = self._wait_for_frame(p_last_seq, 0.20)
+                    if not self._running or prefetch_stop.is_set():
+                        break
+                    if not has_f:
+                        p_last_seq = -1
+                        continue
+                    if cseq == p_last_seq:
+                        continue
+                    t_fetch = time.perf_counter()
+                    p_dims: tuple[int, int] | None = None
+                    p_nv12: np.ndarray | None = None
+                    p_rgb: np.ndarray | None = None
+                    got_seq = cseq
+                    if self._get_cropped_nv12_with_seq is not None:
+                        got_seq, dims, nv = self._get_cropped_nv12_with_seq()
+                        if nv is not None and dims[0] >= 16 and dims[1] >= 16:
+                            p_dims = (dims[0] & ~1, dims[1] & ~1)
+                            p_nv12 = nv
+                    if p_nv12 is None:
+                        got_seq, rgb = self._fetch_rgb_with_seq()
+                        if rgb is not None:
+                            p_dims = (int(rgb.shape[1]) & ~1, int(rgb.shape[0]) & ~1)
+                            p_rgb = rgb
+                    if p_dims is None:
+                        continue
+                    p_last_seq = got_seq
+                    with prefetch_cond:
+                        prefetch_box["seq"] = got_seq
+                        prefetch_box["dims"] = p_dims
+                        prefetch_box["nv12"] = p_nv12
+                        prefetch_box["rgb"] = p_rgb
+                        prefetch_box["ts"] = t_fetch
+                        prefetch_cond.notify_all()
+
+            prefetch_thread = threading.Thread(
+                target=_prefetch_loop,
+                name="vcam-obs-ts-prefetch",
+                daemon=True,
+            )
+            prefetch_thread.start()
+
         try:
             while self._running:
                 target_fps = max(15, min(120, int(self._get_target_fps())))
                 interval = 1.0 / float(target_fps)
 
-                frame_start_ts = time.perf_counter()
-                if self._wait_for_frame is not None and last_sent_seq >= 0:
-                    cur_seq, has_frame = self._wait_for_frame(last_sent_seq, 0.25)
-                    if not self._running:
-                        break
-                    if not has_frame:
-                        last_sent_seq = -1
-                        continue
-                    frame_start_ts = time.perf_counter()
-                    if cur_seq == last_sent_seq and (frame_start_ts - last_encode_ts) < 0.25:
-                        continue
-                    if last_encode_ts > 0.0 and cur_seq != last_sent_seq:
-                        if (frame_start_ts - last_encode_ts) < interval * 0.72:
-                            last_sent_seq = cur_seq
-                            continue
-                elif self._wait_for_frame is None:
-                    now = frame_start_ts
-                    rem = next_deadline - now
-                    if rem > 0.002:
-                        time.sleep(min(rem - 0.001, 0.001))
-                    while self._running and time.perf_counter() < next_deadline:
-                        time.sleep(0)
-                    frame_start_ts = time.perf_counter()
-                    next_deadline = max(frame_start_ts, next_deadline + interval)
-
                 seq = -1
                 vf = None
                 frame_dims: tuple[int, int] | None = None
+                nv12_arr: np.ndarray | None = None
+                rgb_frame: np.ndarray | None = None
+                frame_start_ts = time.perf_counter()
 
-                if enc_pix_fmt == "nv12" and self._get_cropped_nv12_with_seq is not None:
-                    seq, dims, nv12_arr = self._get_cropped_nv12_with_seq()
-                    if nv12_arr is not None and dims[0] >= 16 and dims[1] >= 16:
-                        frame_dims = (dims[0] & ~1, dims[1] & ~1)
-                        if frame_dims == (cur_w, cur_h):
-                            vf = _make_nv12_av_frame(av, nv12_arr, cur_w, cur_h)
+                if use_prefetch:
+                    with prefetch_cond:
+                        if prefetch_box["seq"] == last_sent_seq or prefetch_box["dims"] is None:
+                            prefetch_cond.wait(timeout=0.25)
+                        if not self._running:
+                            break
+                        if prefetch_box["dims"] is None:
+                            continue
+                        cur_seq = int(prefetch_box["seq"])
+                        frame_start_ts = time.perf_counter()
+                        if cur_seq == last_sent_seq and (frame_start_ts - last_encode_ts) < 0.25:
+                            continue
+                        if last_encode_ts > 0.0 and cur_seq != last_sent_seq:
+                            if (frame_start_ts - last_encode_ts) < interval * 0.72:
+                                last_sent_seq = cur_seq
+                                continue
+                        seq = cur_seq
+                        frame_dims = prefetch_box["dims"]
+                        nv12_arr = prefetch_box["nv12"]
+                        rgb_frame = prefetch_box["rgb"]
+                else:
+                    if self._wait_for_frame is not None and last_sent_seq >= 0:
+                        cur_seq, has_frame = self._wait_for_frame(last_sent_seq, 0.25)
+                        if not self._running:
+                            break
+                        if not has_frame:
+                            last_sent_seq = -1
+                            continue
+                        frame_start_ts = time.perf_counter()
+                        if cur_seq == last_sent_seq and (frame_start_ts - last_encode_ts) < 0.25:
+                            continue
+                        if last_encode_ts > 0.0 and cur_seq != last_sent_seq:
+                            if (frame_start_ts - last_encode_ts) < interval * 0.72:
+                                last_sent_seq = cur_seq
+                                continue
+                    elif self._wait_for_frame is None:
+                        now = frame_start_ts
+                        rem = next_deadline - now
+                        if rem > 0.002:
+                            time.sleep(min(rem - 0.001, 0.001))
+                        while self._running and time.perf_counter() < next_deadline:
+                            time.sleep(0)
+                        frame_start_ts = time.perf_counter()
+                        next_deadline = max(frame_start_ts, next_deadline + interval)
 
-                if vf is None and frame_dims is None:
-                    seq, rgb_frame = self._fetch_rgb_with_seq()
-                    if rgb_frame is None:
-                        last_sent_seq = -1
-                        if self._wait_for_frame is None:
-                            time.sleep(0.03)
-                        continue
-                    fw, fh = int(rgb_frame.shape[1]) & ~1, int(rgb_frame.shape[0]) & ~1
-                    frame_dims = (fw, fh)
-                    if frame_dims == (cur_w, cur_h):
-                        if rgb_frame.shape[1] != cur_w or rgb_frame.shape[0] != cur_h:
-                            rgb_frame = rgb_frame[:cur_h, :cur_w]
-                        vf = av.VideoFrame.from_ndarray(np.ascontiguousarray(rgb_frame), format="rgb24")
-                        if enc_pix_fmt != "rgb24":
-                            vf = vf.reformat(format=enc_pix_fmt)
+                    if self._get_cropped_nv12_with_seq is not None:
+                        seq, dims, nv12_arr = self._get_cropped_nv12_with_seq()
+                        if nv12_arr is not None and dims[0] >= 16 and dims[1] >= 16:
+                            frame_dims = (dims[0] & ~1, dims[1] & ~1)
+                    if frame_dims is None:
+                        seq, rgb_frame = self._fetch_rgb_with_seq()
+                        if rgb_frame is None:
+                            last_sent_seq = -1
+                            if self._wait_for_frame is None:
+                                time.sleep(0.03)
+                            continue
+                        frame_dims = (int(rgb_frame.shape[1]) & ~1, int(rgb_frame.shape[0]) & ~1)
 
                 if frame_dims is not None and frame_dims != (cur_w, cur_h):
                     try:
@@ -926,12 +1110,24 @@ class ObsStreamServer:
                         pass
                     cur_w, cur_h = frame_dims
                     cur_fps = target_fps
+                    _configure_stream_socket(handler, sndbuf_bytes=_recommended_sndbuf_bytes(cur_w, cur_h))
                     enc_ctx, enc_name, enc_pix_fmt, extradata = _open_low_latency_h264_encoder(
                         av, cur_w, cur_h, cur_fps, force_software=force_sw
                     )
                     frame_idx = 0
                     last_sent_seq = -1
                     continue
+
+                if nv12_arr is not None and frame_dims == (cur_w, cur_h):
+                    vf = _make_nv12_av_frame(av, nv12_arr, cur_w, cur_h)
+                    if enc_pix_fmt != "nv12":
+                        vf = vf.reformat(format=enc_pix_fmt)
+                elif rgb_frame is not None and frame_dims == (cur_w, cur_h):
+                    if rgb_frame.shape[1] != cur_w or rgb_frame.shape[0] != cur_h:
+                        rgb_frame = rgb_frame[:cur_h, :cur_w]
+                    vf = av.VideoFrame.from_ndarray(np.ascontiguousarray(rgb_frame), format="rgb24")
+                    if enc_pix_fmt != "rgb24":
+                        vf = vf.reformat(format=enc_pix_fmt)
 
                 if vf is None:
                     continue
@@ -988,6 +1184,11 @@ class ObsStreamServer:
                 last_sent_seq = seq
                 last_encode_ts = frame_start_ts
         finally:
+            prefetch_stop.set()
+            with prefetch_cond:
+                prefetch_cond.notify_all()
+            if prefetch_thread is not None:
+                prefetch_thread.join(timeout=1.0)
             try:
                 enc_ctx.close()
             except Exception:
