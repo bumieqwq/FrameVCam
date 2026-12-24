@@ -95,11 +95,15 @@ jobs:
 
       - name: Install dependencies, build Rust core & PyInstaller
         working-directory: desktop
+        shell: pwsh
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements-win.txt pyinstaller "maturin>=1.7,<2.0"
           pip install -e .
-          maturin develop --release -m ..\crates\vcam-core-py\Cargo.toml
+          if (Test-Path ..\target\wheels) { Remove-Item -Recurse -Force ..\target\wheels }
+          maturin build --release --interpreter (Get-Command python).Source -m ..\crates\vcam-core-py\Cargo.toml --out ..\target\wheels
+          $wheel = (Get-Item ..\target\wheels\vcam_core-*.whl | Select-Object -First 1).FullName
+          pip install --force-reinstall --no-deps $wheel
 
       - name: Run Desktop unit tests
         working-directory: desktop
@@ -204,13 +208,17 @@ jobs:
 
       - name: Install dependencies, build Rust core & PyInstaller
         working-directory: desktop
+        shell: bash
         env:
           MACOSX_DEPLOYMENT_TARGET: "12.0"
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements-mac12.txt pyinstaller "maturin>=1.7,<2.0"
           pip install --no-deps -e .
-          maturin develop --release --target x86_64-apple-darwin -m ../crates/vcam-core-py/Cargo.toml
+          rm -rf ../target/wheels
+          PY_EXE="$(python -c 'import sys; print(sys.executable)')"
+          maturin build --release --target x86_64-apple-darwin --interpreter "$PY_EXE" -m ../crates/vcam-core-py/Cargo.toml --out ../target/wheels
+          pip install --force-reinstall --no-deps ../target/wheels/vcam_core-*.whl
           python -c "import numpy; v = tuple(int(x) for x in numpy.__version__.split('.')[:2]); print('macOS numpy:', numpy.__version__); assert v < (2, 0), f'Expected numpy<2.0 for macOS 12 compatibility, got {numpy.__version__}'"
 
       - name: Run Desktop unit tests
