@@ -369,6 +369,7 @@ pub struct NativeVideoDecoder {
     is_hwaccel: bool,
     prefer_hw: bool,
     hw_failed_in_session: bool,
+    hw_reopen_attempted: bool,
     hw_successes: u64,
     consecutive_hw_errors: u32,
     hw_crop_resize: Option<HwCropResizeSpec>,
@@ -402,6 +403,7 @@ impl NativeVideoDecoder {
             is_hwaccel: false,
             prefer_hw,
             hw_failed_in_session: false,
+            hw_reopen_attempted: false,
             hw_successes: 0,
             consecutive_hw_errors: 0,
             hw_crop_resize: None,
@@ -477,10 +479,19 @@ impl NativeVideoDecoder {
 
     pub fn configure(&mut self, sps_pps: &[u8]) {
         if !sps_pps.is_empty() && !is_clearly_mismatched_codec(&self.codec_name, sps_pps) {
+            let changed = !self.sps_pps.is_empty() && self.sps_pps.as_slice() != sps_pps;
             self.sps_pps.clear();
             self.sps_pps.extend_from_slice(sps_pps);
             self.sent_config = false;
             self.consecutive_hw_errors = 0;
+            self.hw_reopen_attempted = false;
+            // Proactively reopen CUVID when stream SPS/PPS changes (e.g. 1080p -> 2K/4K resolution upsize)
+            // because FFmpeg cuviddec cannot grow CUDA surfaces in-place without returning EINVAL (-22).
+            if changed && self.is_hwaccel && self.hw_successes > 0 && self.active_backend.contains("_cuvid") {
+                self.hw_crop_resize = None;
+                self.hw_scale_active = false;
+                let _ = self.open_codec(false);
+            }
         }
     }
 
@@ -489,6 +500,7 @@ impl NativeVideoDecoder {
         if norm != self.codec_name {
             self.codec_name = norm.to_string();
             self.hw_failed_in_session = false;
+            self.hw_reopen_attempted = false;
             self.hw_crop_resize = None;
             self.hw_scale_active = false;
             self.consecutive_hw_errors = 0;
@@ -502,7 +514,10 @@ impl NativeVideoDecoder {
     pub fn reset(&mut self) -> Result<(), NativeDecoderError> {
         self.sps_pps.clear();
         self.sent_config = false;
-        if self.hw_scale_active || self.hw_crop_resize.is_some() {
+        self.hw_reopen_attempted = false;
+        self.consecutive_hw_errors = 0;
+        if self.hw_scale_active || self.hw_crop_resize.is_some() || self.is_hwaccel || self.hw_failed_in_session {
+            self.hw_failed_in_session = false;
             self.hw_crop_resize = None;
             self.hw_scale_active = false;
             return self.open_codec(false);
@@ -778,6 +793,7 @@ impl NativeVideoDecoder {
                 if self.is_hwaccel {
                     self.hw_successes += 1;
                     self.consecutive_hw_errors = 0;
+                    self.hw_reopen_attempted = false;
                 }
                 Ok(Some(df))
             }
@@ -791,6 +807,18 @@ impl NativeVideoDecoder {
                     self.open_codec(false)?;
                     self.sent_config = false;
                     return self.decode(nalu_bytes);
+                }
+                // Defense-in-depth for CUVID resolution upsize (e.g. 1080p -> 2K/4K H.264):
+                // cuviddec returns AVERROR(EINVAL) (-22) / AVERROR_EXTERNAL (-542398533) when CUDA surfaces
+                // cannot grow in-place. Reopen a fresh HW context once before counting errors toward SW fallback.
+                if self.is_hwaccel && !self.hw_reopen_attempted {
+                    let msg = err.to_string();
+                    if msg.contains("rc=-22") || msg.contains("rc=-542398533") {
+                        self.hw_reopen_attempted = true;
+                        self.open_codec(false)?;
+                        self.sent_config = false;
+                        return self.decode(nalu_bytes);
+                    }
                 }
                 // Require 3 consecutive real decode errors before permanently falling back from HW -> SW
                 // so 1-2 stale transition packets during camera/codec switch never poison HW decode.
