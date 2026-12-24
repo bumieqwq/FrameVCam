@@ -4,4 +4,5 @@ pub mod adb;
 pub mod framing;
 pub mod mpegts;
 pub mod pixel;
+pub mod shm;
 pub mod udp;

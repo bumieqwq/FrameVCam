@@ -1,0 +1,13 @@
+[package]
+name = "vcam-vcam-dshow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Windows standalone DirectShow virtual camera COM filter (VCam Virtual Camera) powered by VCam lock-free SHM NV12 queue."
+
+[lib]
+name = "vcam_virtualcam64"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+vcam-proto = { path = "../vcam-proto" }

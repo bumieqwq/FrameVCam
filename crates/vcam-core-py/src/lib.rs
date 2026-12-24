@@ -21,6 +21,9 @@ use vcam_proto::pixel::{
     convert_rgb24_to_format, nv12_to_rgb24_simd, pixel_thread_count, transform_nv12_simd,
     transform_rgb24_simd, yuv420p_to_rgb24_simd, CropSpec, OutputPixelFormat,
 };
+use vcam_proto::shm::{
+    ShmPixelFormat, ShmReadOutcome, ShmVideoReader, ShmVideoWriter, DEFAULT_SHM_NAME,
+};
 use vcam_proto::udp::{fragment_udp_frame, RsFecBlock, UdpMediaAssembler};
 
 #[pyclass(name = "RustFrameParser")]
@@ -996,6 +999,146 @@ impl PyNativeMediaSession {
     }
 }
 
+#[pyclass(name = "RustShmVideoWriter")]
+struct PyShmVideoWriter {
+    inner: Mutex<ShmVideoWriter>,
+}
+
+#[pymethods]
+impl PyShmVideoWriter {
+    #[new]
+    #[pyo3(signature = (name = DEFAULT_SHM_NAME))]
+    fn new(name: &str) -> PyResult<Self> {
+        let writer = ShmVideoWriter::create_or_open(name)
+            .map_err(|e| PyRuntimeError::new_err(format!("SHM writer open failed: {e}")))?;
+        Ok(Self {
+            inner: Mutex::new(writer),
+        })
+    }
+
+    #[getter]
+    fn name(&self) -> String {
+        self.inner.lock().unwrap().name().to_string()
+    }
+
+    #[getter]
+    fn is_active(&self) -> bool {
+        self.inner.lock().unwrap().is_active()
+    }
+
+    fn set_inactive(&self) {
+        self.inner.lock().unwrap().set_inactive();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (payload, width, height, fps_num = 60, fps_den = 1, pixel_format = "nv12", rotation_deg = 0, mirror_h = false, timestamp_ns = 0))]
+    fn write_frame(
+        &self,
+        py: Python<'_>,
+        payload: &Bound<'_, PyAny>,
+        width: u32,
+        height: u32,
+        fps_num: u32,
+        fps_den: u32,
+        pixel_format: &str,
+        rotation_deg: u32,
+        mirror_h: bool,
+        timestamp_ns: u64,
+    ) -> PyResult<u64> {
+        let buf = PyBuffer::<u8>::get(payload)?;
+        if !buf.is_c_contiguous() {
+            return Err(PyValueError::new_err("SHM payload buffer must be C-contiguous uint8"));
+        }
+        let slice = unsafe { std::slice::from_raw_parts(buf.buf_ptr() as *const u8, buf.len_bytes()) };
+        let fmt = ShmPixelFormat::parse(pixel_format);
+        let ts = if timestamp_ns == 0 {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0)
+        } else {
+            timestamp_ns
+        };
+        py.allow_threads(|| {
+            let mut guard = self.inner.lock().unwrap();
+            guard.write_frame(slice, width, height, fps_num, fps_den, fmt, rotation_deg, mirror_h, ts)
+        })
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+}
+
+#[pyclass(name = "RustShmVideoReader")]
+struct PyShmVideoReader {
+    inner: ShmVideoReader,
+    scratch: Mutex<Vec<u8>>,
+}
+
+#[pymethods]
+impl PyShmVideoReader {
+    #[new]
+    #[pyo3(signature = (name = DEFAULT_SHM_NAME))]
+    fn new(name: &str) -> PyResult<Self> {
+        let reader = ShmVideoReader::open(name)
+            .map_err(|e| PyRuntimeError::new_err(format!("SHM reader open failed: {e}")))?;
+        Ok(Self {
+            inner: reader,
+            scratch: Mutex::new(Vec::new()),
+        })
+    }
+
+    #[getter]
+    fn is_active(&self) -> bool {
+        self.inner.is_active()
+    }
+
+    #[getter]
+    fn latest_seq(&self) -> u64 {
+        self.inner.latest_seq()
+    }
+
+    /// Wait up to `timeout_ms` for a frame newer than `last_seq`.
+    /// Returns `(status_str, Optional[meta_dict], Optional[np.ndarray])` where status is "frame"|"unchanged"|"inactive".
+    #[pyo3(signature = (last_seq = 0, timeout_ms = 50))]
+    fn wait_next_frame<'py>(
+        &self,
+        py: Python<'py>,
+        last_seq: u64,
+        timeout_ms: u64,
+    ) -> PyResult<(String, Option<Bound<'py, PyDict>>, Option<Bound<'py, PyArray1<u8>>>)> {
+        let (outcome, data_copy) = py.allow_threads(|| {
+            let mut buf = self.scratch.lock().unwrap();
+            let out = self.inner.wait_next_frame(
+                last_seq,
+                std::time::Duration::from_millis(timeout_ms),
+                &mut buf,
+            );
+            let bytes = match out {
+                ShmReadOutcome::Frame(_) => Some(buf.clone()),
+                _ => None,
+            };
+            (out, bytes)
+        });
+        match outcome {
+            ShmReadOutcome::Frame(meta) => {
+                let d = PyDict::new(py);
+                d.set_item("seq", meta.seq)?;
+                d.set_item("width", meta.width)?;
+                d.set_item("height", meta.height)?;
+                d.set_item("fps_num", meta.fps_num)?;
+                d.set_item("fps_den", meta.fps_den)?;
+                d.set_item("format", meta.format.as_str())?;
+                d.set_item("rotation_deg", meta.rotation_deg)?;
+                d.set_item("mirror_h", meta.mirror_h)?;
+                d.set_item("timestamp_ns", meta.timestamp_ns)?;
+                let arr = PyArray1::from_vec(py, data_copy.unwrap_or_default());
+                Ok(("frame".to_string(), Some(d), Some(arr)))
+            }
+            ShmReadOutcome::Unchanged => Ok(("unchanged".to_string(), None, None)),
+            ShmReadOutcome::Inactive => Ok(("inactive".to_string(), None, None)),
+        }
+    }
+}
+
 #[pyfunction]
 fn rust_core_info<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
@@ -1007,6 +1150,7 @@ fn rust_core_info<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("pixel_threads", pixel_thread_count())?;
     d.set_item("yuv_direct_pipeline", true)?;
     d.set_item("nvdec_hw_scale_supported", true)?;
+    d.set_item("shm_video_queue", true)?;
     d.set_item("gil_free", true)?;
     Ok(d)
 }
@@ -1020,6 +1164,8 @@ fn vcam_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDecodedFrame>()?;
     m.add_class::<PyNativeDecoder>()?;
     m.add_class::<PyNativeMediaSession>()?;
+    m.add_class::<PyShmVideoWriter>()?;
+    m.add_class::<PyShmVideoReader>()?;
     m.add_function(wrap_pyfunction!(rust_pack_frame, m)?)?;
     m.add_function(wrap_pyfunction!(rust_pack_heartbeat_echo, m)?)?;
     m.add_function(wrap_pyfunction!(rust_parse_heartbeat_echo, m)?)?;

@@ -1,0 +1,13 @@
+[package]
+name = "vcam-obs-plugin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform pure-Rust OBS Studio native async video source plugin (OBS 28-32+ ABI, zero Qt, lock-free SHM NV12)."
+
+[lib]
+name = "vcam_obs"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+vcam-proto = { path = "../vcam-proto" }

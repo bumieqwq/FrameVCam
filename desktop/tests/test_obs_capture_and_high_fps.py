@@ -384,3 +384,111 @@ def test_obs_cropped_mjpg_event_driven_shared_cache():
             assert b"--vcamframe" in data and b"\xff\xd8" in data
     finally:
         srv.stop()
+
+
+def test_gate_a_libx264_software_fallback_no_skip_frame_collapse():
+    """Gate A (P0 regression): libx264 must set framerate so P-frames encode real motion (not 56B skip frames)."""
+    from vcam_desktop.media.test_source import generate_high_motion_frame
+    import vcam_desktop.net.obs_stream_server as obs_mod
+
+    w, h, fps = 640, 360, 60
+    ctx, enc_name, pix_fmt, _extra = obs_mod._open_low_latency_h264_encoder(
+        av, w, h, fps, force_software=True
+    )
+    assert enc_name == "libx264"
+    assert ctx.framerate.numerator == fps and ctx.framerate.denominator == 1
+
+    p_sizes: list[int] = []
+    decoded_means: list[float] = []
+    dec = av.CodecContext.create("h264", "r")
+    rng = np.random.default_rng(7)
+    noise = rng.integers(0, 72, size=(120, 160, 3), dtype=np.uint8)
+
+    for idx in range(36):
+        rgb = generate_high_motion_frame(w, h, idx, noise_tile=noise)
+        # Stamp distinct TV-range brightness per frame so any frozen skip-frame is immediately caught
+        rgb[:64, :64, :] = 24 + ((idx * 19) % 200)
+        vf = av.VideoFrame.from_ndarray(rgb, format="rgb24").reformat(format=pix_fmt)
+        vf.pts = idx * 1500
+        vf.time_base = av.video.frame.Fraction(1, 90000) if hasattr(av.video.frame, "Fraction") else ctx.time_base
+        for pkt in ctx.encode(vf):
+            raw = bytes(pkt)
+            if not pkt.is_keyframe:
+                p_sizes.append(len(raw))
+            for df in dec.decode(av.Packet(raw)):
+                arr = df.to_ndarray(format="rgb24")
+                decoded_means.append(float(arr[:64, :64, 0].mean()))
+
+    assert len(p_sizes) >= 20
+    avg_p = sum(p_sizes) / len(p_sizes)
+    # Before fix, libx264 emitted 56-byte skip P-frames; with framerate fixed, high-motion P-frames are multi-KB
+    assert avg_p > 1000.0, f"libx264 P-frame collapsed! avg={avg_p:.1f} bytes"
+    # Verify decoded frames actually change every frame (not frozen on IDR)
+    diffs = [abs(decoded_means[i + 1] - decoded_means[i]) for i in range(len(decoded_means) - 1)]
+    moving = sum(1 for d in diffs if d > 2.0)
+    assert moving >= len(diffs) * 0.8, f"Expected continuous frame motion, only {moving}/{len(diffs)} frames updated"
+
+
+def test_gate_a_mjpg_singleflight_eliminates_concurrent_stampede():
+    """Gate A (P2 regression): 4 concurrent MJPEG clients waking on the same seq must trigger only 1 encode."""
+    frame = np.full((360, 640, 3), 130, dtype=np.uint8)
+    srv = ObsStreamServer(get_cropped_frame=lambda: frame, get_target_fps=lambda: 60)
+    srv._running = True
+
+    slow_calls = 0
+    orig_enc = _FastJpegEncoder(quality=82)
+
+    class _SlowSpyEncoder(_FastJpegEncoder):
+        def encode(self, frame_rgb: np.ndarray) -> bytes:
+            nonlocal slow_calls
+            slow_calls += 1
+            time.sleep(0.03)
+            return orig_enc.encode(frame_rgb)
+
+    barrier = threading.Barrier(4)
+    outputs: list[bytes] = []
+
+    def worker() -> None:
+        enc = _SlowSpyEncoder(quality=82)
+        barrier.wait(timeout=2.0)
+        jpg = srv._get_or_encode_jpeg(42, frame, enc)
+        outputs.append(jpg)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=3.0)
+
+    assert len(outputs) == 4
+    assert all(out == outputs[0] and out.startswith(b"\xff\xd8") for out in outputs)
+    assert slow_calls == 1, f"Cache stampede detected: {slow_calls} encodes instead of 1"
+    assert srv._mjpeg_encode_count == 1
+
+
+def test_gate_a_mjpg_direct_nv12_encode_and_4k_sndbuf():
+    """Gate A: Direct NV12 JPEG encoding matches RGB24 cleanly and >1080p uses 512KB SO_SNDBUF."""
+    from PIL import Image
+    import vcam_desktop.net.obs_stream_server as obs_mod
+
+    assert obs_mod._recommended_sndbuf_bytes(1920, 1080) == 131072
+    assert obs_mod._recommended_sndbuf_bytes(2560, 1440) == 524288
+    assert obs_mod._recommended_sndbuf_bytes(3840, 2160) == 524288
+
+    w, h = 320, 180
+    rgb = np.zeros((h, w, 3), dtype=np.uint8)
+    rgb[:, : w // 2] = (210, 40, 40)
+    rgb[:, w // 2 :] = (40, 200, 50)
+    vf = av.VideoFrame.from_ndarray(rgb, format="rgb24").reformat(format="nv12")
+    y_p = np.frombuffer(vf.planes[0], dtype=np.uint8).reshape((h, vf.planes[0].line_size))[:, :w]
+    uv_p = np.frombuffer(vf.planes[1], dtype=np.uint8).reshape((h // 2, vf.planes[1].line_size))[:, :w]
+    nv12_flat = np.ascontiguousarray(np.concatenate([y_p.reshape(-1), uv_p.reshape(-1)]))
+
+    enc = _FastJpegEncoder(quality=82)
+    jpg = enc.encode_nv12(nv12_flat, w, h)
+    assert jpg is not None and jpg.startswith(b"\xff\xd8")
+    dec_rgb = np.asarray(Image.open(io.BytesIO(jpg)), dtype=np.uint8)
+    assert dec_rgb.shape == (h, w, 3)
+    # Left half red, right half green
+    assert dec_rgb[:, : w // 2, 0].mean() > 160 and dec_rgb[:, : w // 2, 1].mean() < 80
+    assert dec_rgb[:, w // 2 :, 1].mean() > 150 and dec_rgb[:, w // 2 :, 0].mean() < 80
