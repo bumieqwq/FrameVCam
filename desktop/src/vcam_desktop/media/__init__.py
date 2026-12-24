@@ -24,9 +24,15 @@ from vcam_desktop.media.pipeline import (
     unrotate_pixel_box,
 )
 from vcam_desktop.media.vcam_output import (
+    VCAM_DEFAULT_SHM_CHANNEL,
+    VCAM_DSHOW_CLSID,
     VirtualCamOutput,
     backend_resolution_warning,
     detect_available_backends,
+    find_built_vcam_driver_dll,
+    is_vcam_native_driver_registered,
+    register_vcam_native_driver,
+    unregister_vcam_native_driver,
 )
 
 __all__ = [
@@ -42,6 +48,8 @@ __all__ = [
     "NativeRustDecoder",
     "PyAvH264Decoder",
     "TransformConfig",
+    "VCAM_DEFAULT_SHM_CHANNEL",
+    "VCAM_DSHOW_CLSID",
     "VirtualCamOutput",
     "apply_output_mirror_to_config",
     "apply_transform",
@@ -51,6 +59,10 @@ __all__ = [
     "convert_rgb_to_vcam_format",
     "create_decoder",
     "detect_available_backends",
+    "find_built_vcam_driver_dll",
+    "is_vcam_native_driver_registered",
     "normalize_decoder_engine",
+    "register_vcam_native_driver",
     "unrotate_pixel_box",
+    "unregister_vcam_native_driver",
 ]
