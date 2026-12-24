@@ -151,6 +151,7 @@ class SyntheticH264Streamer:
         self._state_lock = threading.Lock()
         self._reconfig_needed = False
         self._status_dirty = False
+        self._keyframe_requested = False
         self._running = False
         self._thread: threading.Thread | None = None
 
@@ -290,6 +291,8 @@ class SyntheticH264Streamer:
                 c = str(obj.get("codec", "h264")).strip().lower()
                 self._codec = "hevc" if c in ("hevc", "h265") else "h264"
                 self._reconfig_needed = True
+            elif cmd == "request_keyframe":
+                self._keyframe_requested = True
             elif cmd == "switch_camera":
                 self._facing = "front" if self._facing == "back" else "back"
                 if self._facing == "front":
@@ -329,6 +332,8 @@ class SyntheticH264Streamer:
                     self._reconfig_needed = False
                     status_dirty = self._status_dirty
                     self._status_dirty = False
+                    force_keyframe = self._keyframe_requested
+                    self._keyframe_requested = False
                     cur_w, cur_h, cur_fps, cur_codec = self._width, self._height, self._fps, self._codec
                     cur_rot = self._rotation
                     cur_rot_mode = self._rotation_mode
@@ -358,6 +363,8 @@ class SyntheticH264Streamer:
                     )
                 av_frame = av.VideoFrame.from_ndarray(rgb, format="rgb24").reformat(format="yuv420p")
                 av_frame.pts = frame_idx
+                if force_keyframe:
+                    av_frame.pict_type = getattr(av.video.frame.PictureType, "I", 1)
 
                 for pkt in codec.encode(av_frame):
                     data = bytes(pkt)

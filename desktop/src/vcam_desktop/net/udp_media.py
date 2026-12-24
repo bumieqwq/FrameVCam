@@ -270,6 +270,7 @@ class UdpMediaServer:
         self._lock = threading.Lock()
         self._assembler = UdpMediaAssembler()
         self._session_id = 0
+        self._session_active = False
         self._bound_port = 0
 
     @property
@@ -288,7 +289,15 @@ class UdpMediaServer:
     def set_session(self, session_id: int) -> None:
         with self._lock:
             self._session_id = session_id & 0xFFFF
+            self._session_active = self._session_id != 0
             self._assembler.reset(self._session_id)
+
+    def clear_session(self) -> None:
+        """Invalidate active UDP media session so trailing post-disconnect datagrams are dropped."""
+        with self._lock:
+            self._session_id = 0
+            self._session_active = False
+            self._assembler.reset(0)
 
     def start(self, host: str, port: int) -> int:
         self.stop()
@@ -309,6 +318,7 @@ class UdpMediaServer:
 
     def stop(self) -> None:
         self._running = False
+        self.clear_session()
         if self._sock is not None:
             try:
                 self._sock.close()
@@ -337,8 +347,9 @@ class UdpMediaServer:
                 dgram = parse_udp_datagram(data)
                 if dgram is not None and dgram.is_probe:
                     with self._lock:
+                        active = self._session_active
                         expected_sid = self._session_id
-                    if expected_sid == 0 or dgram.session_id == expected_sid:
+                    if active and dgram.session_id == expected_sid:
                         try:
                             self._sock.sendto(data[:UDP_HEADER_SIZE], addr)
                         except OSError:
@@ -346,6 +357,8 @@ class UdpMediaServer:
                 continue
 
             with self._lock:
+                if not self._session_active:
+                    continue
                 frame, need_pli = self._assembler.feed_raw(data)
 
             if frame is not None and self._on_video_frame is not None:
