@@ -339,14 +339,14 @@ def _make_nv12_av_frame(av_mod: Any, nv12_flat: np.ndarray, width: int, height: 
     uv_h = height // 2
 
     if y_stride == width:
-        y_plane.update(memoryview(flat)[:y_len])
+        y_plane.update(flat[:y_len])
     else:
         y_pad = np.zeros((height, y_stride), dtype=np.uint8)
         y_pad[:, :width] = flat[:y_len].reshape((height, width))
         y_plane.update(y_pad)
 
     if uv_stride == width:
-        uv_plane.update(memoryview(flat)[y_len : y_len + uv_h * width])
+        uv_plane.update(flat[y_len : y_len + uv_h * width])
     else:
         uv_pad = np.zeros((uv_h, uv_stride), dtype=np.uint8)
         uv_pad[:, :width] = flat[y_len : y_len + uv_h * width].reshape((uv_h, width))
@@ -487,15 +487,25 @@ class _FastJpegEncoder:
 
     def _ensure_av_ctx(self, w: int, h: int) -> Any:
         if self._ctx is None or self._dims != (w, h):
-            ctx = self._av.CodecContext.create("mjpeg", "w")
-            ctx.width = w
-            ctx.height = h
-            ctx.pix_fmt = "yuvj420p"
-            ctx.time_base = Fraction(1, 60)
-            ctx.qmin = 5
-            ctx.qmax = 8
-            ctx.options = {"strict": "unofficial"}
-            ctx.open()
+            def _open_ctx(with_strict: bool) -> Any:
+                c = self._av.CodecContext.create("mjpeg", "w")
+                c.width = w
+                c.height = h
+                c.pix_fmt = "yuvj420p"
+                c.time_base = Fraction(1, 60)
+                if hasattr(c, "qmin"):
+                    c.qmin = 5
+                if hasattr(c, "qmax"):
+                    c.qmax = 8
+                if with_strict:
+                    c.options = {"strict": "unofficial"}
+                c.open()
+                return c
+
+            try:
+                ctx = _open_ctx(True)
+            except Exception:
+                ctx = _open_ctx(False)
             self._ctx = ctx
             self._dims = (w, h)
         return self._ctx

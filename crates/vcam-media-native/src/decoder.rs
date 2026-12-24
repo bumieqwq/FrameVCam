@@ -820,11 +820,14 @@ impl NativeVideoDecoder {
                         return self.decode(nalu_bytes);
                     }
                 }
-                // Require 3 consecutive real decode errors before permanently falling back from HW -> SW
-                // so 1-2 stale transition packets during camera/codec switch never poison HW decode.
+                // If an unproven HW backend (hw_successes == 0, e.g. h264_qsv opening vacuously
+                // without real Intel QSV hardware) fails on the first valid stream packet, fall back
+                // to software immediately and replay this same packet so the initial IDR is never lost.
+                // Once HW decode has proven working (hw_successes > 0), require 3 consecutive real
+                // decode errors so 1-2 stale transition packets never poison HW decode.
                 if self.is_hwaccel {
                     self.consecutive_hw_errors += 1;
-                    if self.consecutive_hw_errors >= 3 {
+                    if self.hw_successes == 0 || self.consecutive_hw_errors >= 3 {
                         self.hw_failed_in_session = true;
                         self.open_codec(true)?;
                         self.sent_config = false;
