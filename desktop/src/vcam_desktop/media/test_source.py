@@ -25,6 +25,54 @@ from vcam_desktop.protocol import (
 logger = logging.getLogger(__name__)
 
 
+def generate_high_motion_frame(
+    width: int,
+    height: int,
+    frame_idx: int,
+    *,
+    noise_tile: np.ndarray | None = None,
+) -> np.ndarray:
+    """Fast NumPy vectorized high-entropy / high-motion RGB24 frame for stressing encoders & decoders.
+
+    Combines rapidly scrolling multi-frequency checkerboard stripes, dynamic grain noise,
+    counter-moving high-contrast blocks, and periodic scene-cut polarity flips every 30 frames.
+    """
+    if noise_tile is None:
+        rng = np.random.default_rng(2026)
+        noise_tile = rng.integers(0, 72, size=(120, 160, 3), dtype=np.uint8)
+    th, tw, _ = noise_tile.shape
+    shift_x = (frame_idx * 23) % tw
+    shift_y = (frame_idx * 17) % th
+    rolled = np.roll(np.roll(noise_tile, shift_y, axis=0), shift_x, axis=1)
+    reps_y = (height + th - 1) // th
+    reps_x = (width + tw - 1) // tw
+    frame = np.tile(rolled, (reps_y, reps_x, 1))[:height, :width, :].copy()
+
+    # Rapid diagonal motion wave (forces dense inter-frame motion vectors)
+    xs = ((np.arange(width, dtype=np.uint16) + frame_idx * 19) // 16) & 1
+    ys = ((np.arange(height, dtype=np.uint16) + frame_idx * 13) // 16) & 1
+    checker = (xs[None, :] ^ ys[:, None]).astype(np.uint8) * 110
+    if (frame_idx // 30) % 2 == 1:
+        # Scene-cut color palette inversion every 30 frames (creates realistic IDR/P bitrate spikes)
+        frame[:, :, 0] = np.clip(frame[:, :, 0].astype(np.uint16) + checker + 45, 0, 255).astype(np.uint8)
+        frame[:, :, 2] = np.clip(220 - frame[:, :, 2].astype(np.int16) + (checker >> 1), 0, 255).astype(np.uint8)
+    else:
+        frame[:, :, 1] = np.clip(frame[:, :, 1].astype(np.uint16) + checker + 30, 0, 255).astype(np.uint8)
+        frame[:, :, 0] = np.clip(frame[:, :, 0].astype(np.uint16) + (checker >> 1), 0, 255).astype(np.uint8)
+
+    # Fast counter-moving foreground sprites
+    bw = max(48, width // 6)
+    bh = max(48, height // 6)
+    x1 = (frame_idx * 47) % max(1, width - bw)
+    y1 = (frame_idx * 29) % max(1, height - bh)
+    frame[y1 : y1 + bh, x1 : x1 + bw] = ((frame_idx * 37) % 255, 40, (255 - (frame_idx * 29) % 255))
+
+    x2 = (width - bw - (frame_idx * 39) % max(1, width - bw))
+    y2 = (height - bh - (frame_idx * 31) % max(1, height - bh))
+    frame[y2 : y2 + bh, x2 : x2 + bw] = (240, (frame_idx * 53) % 255, 30)
+    return frame
+
+
 def _generate_test_frame(
     width: int,
     height: int,
@@ -83,6 +131,8 @@ class SyntheticH264Streamer:
         height: int = 720,
         fps: int = 30,
         bitrate_kbps: int = 6000,
+        codec: str = "h264",
+        high_motion: bool = True,
     ) -> None:
         self._host = host
         self._port = port
@@ -90,6 +140,8 @@ class SyntheticH264Streamer:
         self._height = height
         self._fps = fps
         self._bitrate_kbps = bitrate_kbps
+        self._codec = "hevc" if codec.lower() in ("hevc", "h265") else "h264"
+        self._high_motion = high_motion
         self._rotation = 0
         self._rotation_mode = "auto"
         self._facing = "back"
@@ -158,7 +210,7 @@ class SyntheticH264Streamer:
                 height=self._height,
                 fps=self._fps,
                 bitrate_kbps=self._bitrate_kbps,
-                codec="h264",
+                codec=self._codec,
                 rotation=self._rotation,
                 rotation_mode=self._rotation_mode,
                 facing=self._facing,
@@ -167,22 +219,30 @@ class SyntheticH264Streamer:
                 capabilities=self._capabilities(),
             )
 
-    def _open_encoder(self, av_mod, width: int, height: int, fps: int):
+    def _open_encoder(self, av_mod, width: int, height: int, fps: int, codec_name: str = "h264"):
         # Ensure even dimensions for yuv420p
         w = width - (width % 2)
         h = height - (height % 2)
-        codec = av_mod.CodecContext.create("libx264", "w")
+        use_hevc = codec_name == "hevc" and "libx265" in av_mod.codecs_available
+        codec = av_mod.CodecContext.create("libx265" if use_hevc else "libx264", "w")
         codec.width = w
         codec.height = h
         codec.pix_fmt = "yuv420p"
         codec.time_base = Fraction(1, max(1, fps))
         codec.gop_size = max(1, fps)
-        codec.options = {
-            "preset": "ultrafast",
-            "tune": "zerolatency",
-            "profile": "baseline",
-            "x264-params": "repeat-headers=1:annexb=1:bframes=0",
-        }
+        if use_hevc:
+            codec.options = {
+                "preset": "ultrafast",
+                "tune": "zerolatency",
+                "x265-params": "log-level=none:repeat-headers=1:bframes=0",
+            }
+        else:
+            codec.options = {
+                "preset": "ultrafast",
+                "tune": "zerolatency",
+                "profile": "baseline",
+                "x264-params": "repeat-headers=1:annexb=1:bframes=0",
+            }
         codec.open()
         return codec, w, h
 
@@ -226,6 +286,10 @@ class SyntheticH264Streamer:
             elif cmd == "set_torch":
                 self._torch = bool(obj.get("enabled", False))
                 self._status_dirty = True
+            elif cmd == "set_codec":
+                c = str(obj.get("codec", "h264")).strip().lower()
+                self._codec = "hevc" if c in ("hevc", "h265") else "h264"
+                self._reconfig_needed = True
             elif cmd == "switch_camera":
                 self._facing = "front" if self._facing == "back" else "back"
                 if self._facing == "front":
@@ -249,13 +313,15 @@ class SyntheticH264Streamer:
             sock.sendall(pack_frame(MsgType.HELLO, self._build_hello().to_bytes()))
 
             with self._state_lock:
-                cur_w, cur_h, cur_fps = self._width, self._height, self._fps
-            codec, enc_w, enc_h = self._open_encoder(av, cur_w, cur_h, cur_fps)
+                cur_w, cur_h, cur_fps, cur_codec = self._width, self._height, self._fps, self._codec
+            codec, enc_w, enc_h = self._open_encoder(av, cur_w, cur_h, cur_fps, cur_codec)
             if codec.extradata:
                 sock.sendall(pack_frame(MsgType.VIDEO_CONFIG, bytes(codec.extradata)))
 
             frame_idx = 0
             last_status = time.monotonic()
+            rng = np.random.default_rng(2026)
+            noise_tile = rng.integers(0, 72, size=(120, 160, 3), dtype=np.uint8)
 
             while self._running:
                 with self._state_lock:
@@ -263,7 +329,7 @@ class SyntheticH264Streamer:
                     self._reconfig_needed = False
                     status_dirty = self._status_dirty
                     self._status_dirty = False
-                    cur_w, cur_h, cur_fps = self._width, self._height, self._fps
+                    cur_w, cur_h, cur_fps, cur_codec = self._width, self._height, self._fps, self._codec
                     cur_rot = self._rotation
                     cur_rot_mode = self._rotation_mode
                     cur_zoom = self._zoom
@@ -272,21 +338,24 @@ class SyntheticH264Streamer:
                     cur_br = self._bitrate_kbps
 
                 if need_reconfig:
-                    codec, enc_w, enc_h = self._open_encoder(av, cur_w, cur_h, cur_fps)
+                    codec, enc_w, enc_h = self._open_encoder(av, cur_w, cur_h, cur_fps, cur_codec)
                     sock.sendall(pack_frame(MsgType.HELLO, self._build_hello().to_bytes()))
                     if codec.extradata:
                         sock.sendall(pack_frame(MsgType.VIDEO_CONFIG, bytes(codec.extradata)))
                     frame_idx = 0
 
                 t0 = time.monotonic()
-                rgb = _generate_test_frame(
-                    enc_w,
-                    enc_h,
-                    frame_idx,
-                    zoom=cur_zoom,
-                    facing=cur_facing,
-                    rot_mode=cur_rot_mode,
-                )
+                if self._high_motion:
+                    rgb = generate_high_motion_frame(enc_w, enc_h, frame_idx, noise_tile=noise_tile)
+                else:
+                    rgb = _generate_test_frame(
+                        enc_w,
+                        enc_h,
+                        frame_idx,
+                        zoom=cur_zoom,
+                        facing=cur_facing,
+                        rot_mode=cur_rot_mode,
+                    )
                 av_frame = av.VideoFrame.from_ndarray(rgb, format="rgb24").reformat(format="yuv420p")
                 av_frame.pts = frame_idx
 

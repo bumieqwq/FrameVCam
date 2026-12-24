@@ -19,6 +19,32 @@ logger = logging.getLogger(__name__)
 SUPPORTED_CODECS = ("h264", "hevc", "av1")
 
 
+def is_clearly_mismatched_codec(codec_name: str, data: bytes) -> bool:
+    """Detect unambiguous stale cross-codec Annex-B NAL packets during live H.264 <-> HEVC switch."""
+    n = len(data)
+    i = 0
+    while i + 4 < n:
+        if data[i] == 0 and data[i + 1] == 0 and data[i + 2] == 1:
+            hdr_off = i + 3
+        elif i + 5 <= n and data[i] == 0 and data[i + 1] == 0 and data[i + 2] == 0 and data[i + 3] == 1:
+            hdr_off = i + 4
+        else:
+            i += 1
+            continue
+        if hdr_off + 1 >= n:
+            return False
+        b0 = data[hdr_off]
+        b1 = data[hdr_off + 1]
+        if b0 & 0x80:
+            return False
+        if codec_name == "hevc":
+            return (b0 & 0x01) == 1 and (b0 & 0x1F) in (1, 5, 7)
+        if codec_name == "h264":
+            return b1 == 0x01 and b0 in (0x00, 0x02, 0x26, 0x2A, 0x40, 0x42, 0x44)
+        return False
+    return False
+
+
 def _normalize_codec_name(name: str | None) -> str:
     low = (name or "h264").strip().lower()
     if low in ("h265", "hevc", "video/hevc"):
@@ -172,9 +198,10 @@ class PyAvH264Decoder(BaseH264Decoder):
 
     def configure(self, sps_pps: bytes, width: int = 0, height: int = 0) -> None:
         with self._lock:
-            if sps_pps:
+            if sps_pps and not is_clearly_mismatched_codec(self.codec_name, sps_pps):
                 self._sps_pps = bytes(sps_pps)
                 self._sent_config = False
+                self._consecutive_hw_errors = 0
 
     def _decode_packet_locked(self, data: bytes):
         packets = self._codec.parse(data)
@@ -194,6 +221,8 @@ class PyAvH264Decoder(BaseH264Decoder):
     def decode_video_frame(self, nalu_bytes: bytes) -> Any | None:
         """Decode one access unit and return native `av.VideoFrame` (YUV420p/NV12) with zero RGB copy."""
         if not nalu_bytes:
+            return None
+        if is_clearly_mismatched_codec(self.codec_name, nalu_bytes):
             return None
 
         with self._lock:
@@ -215,12 +244,14 @@ class PyAvH264Decoder(BaseH264Decoder):
                 logger.debug("Video decode warning (%s, %s): %s", self.active_backend, self.codec_name, exc)
                 self._sent_config = False
                 if self.is_hwaccel:
+                    # Only count errors once valid parameter sets exist (or repeated post-init failures)
+                    # and require >= 3 consecutive decode errors before permanently downgrading HW -> SW.
                     self._consecutive_hw_errors += 1
-                    # If HW context fails immediately before decoding any frame (or 3x consecutively), fall back to SW
-                    if self._hw_decode_successes == 0 or self._consecutive_hw_errors >= 3:
+                    if self._consecutive_hw_errors >= 3:
                         logger.warning(
-                            "Hardware decoder %s failed (%s); falling back to software decoder",
+                            "Hardware decoder %s failed %d times consecutively (%s); falling back to software decoder",
                             self.active_backend,
+                            self._consecutive_hw_errors,
                             exc,
                         )
                         self._hw_disabled_for_session = True
@@ -470,6 +501,204 @@ class NativeRustDecoder(BaseH264Decoder):
         pass
 
 
+DECODER_ENGINES = ("rust_native", "rust_sw", "compat_pyav")
+
+_ENGINE_FALLBACK_ORDER: dict[str, tuple[str, ...]] = {
+    "rust_native": ("rust_native", "rust_sw", "compat_pyav"),
+    "rust_sw": ("rust_sw", "compat_pyav"),
+    "compat_pyav": ("compat_pyav",),
+}
+
+
+def normalize_decoder_engine(engine: str | None) -> str:
+    low = (engine or "rust_native").strip().lower()
+    if low in ("auto", "rust", "rust_native", "native", "rust_hw"):
+        return "rust_native"
+    if low in ("rust_sw", "native_sw"):
+        return "rust_sw"
+    if low in ("compat_pyav", "pyav", "compat", "legacy"):
+        return "compat_pyav"
+    return "rust_native"
+
+
+def _instantiate_engine(engine: str, codec_name: str, width: int = 1280, height: int = 720) -> BaseH264Decoder:
+    from vcam_desktop.rust_bridge import rust_enabled
+
+    norm = normalize_decoder_engine(engine)
+    if norm == "rust_native":
+        if not rust_enabled():
+            raise RuntimeError("Rust vcam_core is disabled or unavailable")
+        return NativeRustDecoder(prefer_hw=True, codec_name=codec_name)
+    if norm == "rust_sw":
+        if not rust_enabled():
+            raise RuntimeError("Rust vcam_core is disabled or unavailable")
+        return NativeRustDecoder(prefer_hw=False, codec_name=codec_name)
+    try:
+        return PyAvH264Decoder(prefer_hw=True, codec_name=codec_name)
+    except ImportError:
+        logger.warning("PyAV unavailable, falling back to ffmpeg subprocess decoder")
+        return FfmpegSubprocessDecoder(width=width, height=height, codec_name=codec_name)
+
+
+class ManagedDecoder(BaseH264Decoder):
+    """Scheme-A primary Rust decoder with manual hot-switching and automatic cascading fallback.
+
+    Fallback cascade:
+      rust_native (Rust HW -> Rust SW) -> rust_sw (Rust multi-threaded SW) -> compat_pyav (PyAV HW/SW)
+    """
+
+    def __init__(
+        self,
+        engine: str = "rust_native",
+        codec_name: str = "h264",
+        width: int = 1280,
+        height: int = 720,
+    ) -> None:
+        self._lock = threading.Lock()
+        self._width = width
+        self._height = height
+        self.codec_name = _normalize_codec_name(codec_name)
+        self.requested_engine = normalize_decoder_engine(engine)
+        self.active_engine = self.requested_engine
+        self.last_fallback_reason: str | None = None
+        self._sps_pps: bytes = b""
+        self._inner: BaseH264Decoder | None = None
+        self.active_backend = "initializing"
+        self.is_hwaccel = False
+        self._open_with_cascade(self.requested_engine)
+
+    def _sync_meta_locked(self) -> None:
+        if self._inner is not None:
+            self.active_backend = str(self._inner.active_backend)
+            self.is_hwaccel = bool(self._inner.is_hwaccel)
+            self.codec_name = str(self._inner.codec_name)
+
+    def _open_with_cascade(self, target_engine: str) -> tuple[str, str | None]:
+        chain = _ENGINE_FALLBACK_ORDER.get(normalize_decoder_engine(target_engine), ("compat_pyav",))
+        errors: list[str] = []
+        for idx, cand in enumerate(chain):
+            try:
+                dec = _instantiate_engine(cand, self.codec_name, self._width, self._height)
+                if self._sps_pps:
+                    dec.configure(self._sps_pps, self._width, self._height)
+                old = self._inner
+                self._inner = dec
+                self.active_engine = cand
+                self._sync_meta_locked()
+                if old is not None:
+                    try:
+                        old.close()
+                    except Exception:
+                        pass
+                reason = "; ".join(errors) if idx > 0 else None
+                self.last_fallback_reason = reason
+                if reason:
+                    logger.warning(
+                        "[FIELD] Decoder engine auto-fallback: %s -> %s (%s)",
+                        target_engine,
+                        cand,
+                        reason,
+                    )
+                else:
+                    logger.info(
+                        "[FIELD] Decoder engine active: engine=%s backend=%s hw=%s",
+                        self.active_engine,
+                        self.active_backend,
+                        self.is_hwaccel,
+                    )
+                return self.active_engine, reason
+            except Exception as exc:
+                errors.append(f"{cand}: {exc}")
+                logger.warning("Decoder engine %s init failed: %s", cand, exc)
+        raise RuntimeError("All decoder engines failed: " + "; ".join(errors))
+
+    def set_engine(self, engine: str) -> tuple[str, str | None]:
+        """Manually switch decoder engine with automatic cascade if target cannot initialize."""
+        norm = normalize_decoder_engine(engine)
+        with self._lock:
+            self.requested_engine = norm
+            return self._open_with_cascade(norm)
+
+    def fallback_to_next_engine(self, reason: str) -> tuple[str, str] | None:
+        """Cascade to the next lower compatibility tier after runtime decode failures.
+
+        Returns `(previous_engine, new_engine)` if downgraded, or `None` if already at lowest tier.
+        """
+        with self._lock:
+            chain = _ENGINE_FALLBACK_ORDER.get(self.active_engine, ("compat_pyav",))
+            if len(chain) <= 1:
+                return None
+            prev = self.active_engine
+            for nxt in chain[1:]:
+                # If rust_native already silently downgraded to native-sw internally, skip straight to compat_pyav
+                if prev == "rust_native" and nxt == "rust_sw" and not self.is_hwaccel:
+                    continue
+                actual, _ = self._open_with_cascade(nxt)
+                self.last_fallback_reason = reason
+                logger.warning(
+                    "[FIELD] Runtime decoder fallback: %s -> %s (%s)",
+                    prev,
+                    actual,
+                    reason,
+                )
+                return prev, actual
+            return None
+
+    def configure(self, sps_pps: bytes, width: int = 0, height: int = 0) -> None:
+        with self._lock:
+            if sps_pps and not is_clearly_mismatched_codec(self.codec_name, sps_pps):
+                self._sps_pps = bytes(sps_pps)
+            if width > 0 and height > 0:
+                self._width, self._height = width, height
+            if self._inner is not None:
+                self._inner.configure(sps_pps, width, height)
+                self._sync_meta_locked()
+
+    def set_codec(self, codec_name: str) -> None:
+        norm = _normalize_codec_name(codec_name)
+        with self._lock:
+            self.codec_name = norm
+            self._sps_pps = b""
+            if self._inner is not None:
+                try:
+                    self._inner.set_codec(norm)
+                    self._sync_meta_locked()
+                    return
+                except Exception as exc:
+                    logger.warning("Engine %s failed switching to codec %s: %s", self.active_engine, norm, exc)
+            # Re-open via fallback cascade if active engine could not open requested codec
+            self._open_with_cascade(self.active_engine)
+
+    def decode_video_frame(self, nalu_bytes: bytes) -> Any | None:
+        with self._lock:
+            if self._inner is None:
+                return None
+            out = self._inner.decode_video_frame(nalu_bytes)
+            self._sync_meta_locked()
+            return out
+
+    def decode(self, nalu_bytes: bytes) -> np.ndarray | None:
+        with self._lock:
+            if self._inner is None:
+                return None
+            out = self._inner.decode(nalu_bytes)
+            self._sync_meta_locked()
+            return out
+
+    def reset(self) -> None:
+        with self._lock:
+            self._sps_pps = b""
+            if self._inner is not None:
+                self._inner.reset()
+                self._sync_meta_locked()
+
+    def close(self) -> None:
+        with self._lock:
+            if self._inner is not None:
+                self._inner.close()
+                self._inner = None
+
+
 def create_decoder(
     backend: str | None = None,
     width: int = 1280,
@@ -477,17 +706,23 @@ def create_decoder(
     prefer_hw: bool = True,
     codec_name: str = "h264",
 ) -> BaseH264Decoder:
-    """Create configured video decoder (respects VCAM_DECODER=auto|rust_native|pyav|ffmpeg & VCAM_HWACCEL)."""
-    choice = (backend or os.environ.get("VCAM_DECODER", "auto")).strip().lower()
-    if choice in ("rust", "rust_native", "native"):
-        return NativeRustDecoder(prefer_hw=prefer_hw, codec_name=codec_name)
-    if choice == "ffmpeg":
-        return FfmpegSubprocessDecoder(width=width, height=height, codec_name=codec_name)
-    if choice == "pyav":
-        return PyAvH264Decoder(prefer_hw=prefer_hw, codec_name=codec_name)
+    """Create configured video decoder.
 
-    try:
-        return PyAvH264Decoder(prefer_hw=prefer_hw, codec_name=codec_name)
-    except ImportError:
-        logger.warning("PyAV unavailable, falling back to ffmpeg subprocess decoder")
+    - Explicit single-backend choices (`rust_native`, `rust_sw`, `pyav`, `ffmpeg`) return the requested backend
+      (when `backend="managed"` or env/default `auto`, returns `ManagedDecoder` defaulting to high-performance Rust
+      with automatic cascading fallback to `rust_sw` and `compat_pyav`).
+    """
+    raw = (backend if backend is not None else os.environ.get("VCAM_DECODER", "auto")).strip().lower()
+    if raw == "ffmpeg":
         return FfmpegSubprocessDecoder(width=width, height=height, codec_name=codec_name)
+    if raw == "pyav":
+        return PyAvH264Decoder(prefer_hw=prefer_hw, codec_name=codec_name)
+    if raw in ("rust", "rust_native", "native") and backend is not None:
+        return NativeRustDecoder(prefer_hw=prefer_hw, codec_name=codec_name)
+    if raw in ("rust_sw", "native_sw") and backend is not None:
+        return NativeRustDecoder(prefer_hw=False, codec_name=codec_name)
+
+    engine = normalize_decoder_engine(raw if raw != "managed" else "rust_native")
+    if not prefer_hw and engine == "rust_native":
+        engine = "rust_sw"
+    return ManagedDecoder(engine=engine, codec_name=codec_name, width=width, height=height)

@@ -1,10 +1,14 @@
 """Media decoding, decoupled FrameHub, ROI pipeline, virtual camera output, and synthetic source."""
 
 from vcam_desktop.media.decoder import (
+    DECODER_ENGINES,
     BaseH264Decoder,
     FfmpegSubprocessDecoder,
+    ManagedDecoder,
+    NativeRustDecoder,
     PyAvH264Decoder,
     create_decoder,
+    normalize_decoder_engine,
 )
 from vcam_desktop.media.frame_hub import DecodeWorker, FrameHub
 from vcam_desktop.media.pipeline import (
@@ -21,10 +25,13 @@ from vcam_desktop.media.vcam_output import VirtualCamOutput, detect_available_ba
 __all__ = [
     "BaseH264Decoder",
     "CropRect",
+    "DECODER_ENGINES",
     "DecodeWorker",
     "FfmpegSubprocessDecoder",
     "FrameHub",
     "LatestFrameBuffer",
+    "ManagedDecoder",
+    "NativeRustDecoder",
     "PyAvH264Decoder",
     "TransformConfig",
     "VirtualCamOutput",
@@ -33,5 +40,6 @@ __all__ = [
     "convert_rgb_to_vcam_format",
     "create_decoder",
     "detect_available_backends",
+    "normalize_decoder_engine",
     "unrotate_pixel_box",
 ]

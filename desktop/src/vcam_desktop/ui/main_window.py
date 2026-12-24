@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import threading
 import time
 
@@ -34,10 +35,12 @@ from vcam_desktop.media import (
     CropRect,
     DecodeWorker,
     FrameHub,
+    ManagedDecoder,
     TransformConfig,
     VirtualCamOutput,
     create_decoder,
     detect_available_backends,
+    normalize_decoder_engine,
 )
 from vcam_desktop.media.codec_probe import (
     build_codec_intersection,
@@ -133,6 +136,7 @@ class MainWindow(QMainWindow):
     sig_usb_devices_for_picker = Signal(object, int)
     sig_usb_reverse_restored = Signal(object, int)
     sig_codec_fallback = Signal(str)
+    sig_engine_fallback = Signal(str, str, str)
 
     def __init__(
         self,
@@ -175,12 +179,15 @@ class MainWindow(QMainWindow):
         self._active_codec = "h264"
         self._auto_codec_negotiated_for_session = False
 
-        self._decoder = create_decoder()
+        env_decoder = os.environ.get("VCAM_DECODER", "").strip()
+        initial_engine = normalize_decoder_engine(env_decoder if env_decoder else self._cfg.decoder_engine)
+        self._decoder = ManagedDecoder(engine=initial_engine, codec_name="h264")
         self._decode_worker = DecodeWorker(
             decoder=self._decoder,
             frame_hub=self._frame_hub,
             on_frame_decoded=self._on_frame_decoded,
             on_decode_error_streak=self._on_decode_error_streak,
+            on_engine_fallback=self._on_engine_fallback_from_worker,
         )
         self._decode_worker.start()
 
@@ -737,7 +744,19 @@ class MainWindow(QMainWindow):
         c_row.addWidget(self._codec_combo, 1)
         v.addLayout(c_row)
 
-        self._decoder_backend_lbl = QLabel(f"解码后端: {self._decoder.active_backend}")
+        e_row = QHBoxLayout()
+        e_row.addWidget(QLabel("解码引擎"))
+        self._engine_combo = QComboBox()
+        self._engine_combo.addItem("高性能 · Rust 内核 (默认)", "rust_native")
+        self._engine_combo.addItem("Rust 软解模式 (防驱动异常)", "rust_sw")
+        self._engine_combo.addItem("兼容模式 (PyAV)", "compat_pyav")
+        self._engine_combo.setToolTip(
+            "默认采用高性能 Rust 内核（优先硬解），遇驱动异常或解码失败时自动降级至 Rust 软解或 PyAV 兼容模式"
+        )
+        e_row.addWidget(self._engine_combo, 1)
+        v.addLayout(e_row)
+
+        self._decoder_backend_lbl = QLabel(self._format_decoder_backend_text())
         self._decoder_backend_lbl.setObjectName("MutedLabel")
         v.addWidget(self._decoder_backend_lbl)
 
@@ -797,6 +816,7 @@ class MainWindow(QMainWindow):
         self._remote_rot_step_btn.clicked.connect(self._on_remote_rot_step_clicked)
         self._transport_combo.currentIndexChanged.connect(self._on_transport_mode_changed)
         self._codec_combo.currentIndexChanged.connect(self._on_codec_combo_changed)
+        self._engine_combo.currentIndexChanged.connect(self._on_engine_combo_changed)
         self._abr_check.toggled.connect(self._on_abr_toggled)
         self._reacquire_cam_btn.clicked.connect(
             lambda: self._server.send_control(ControlCommand.reacquire_camera())
@@ -824,6 +844,7 @@ class MainWindow(QMainWindow):
         self.sig_usb_devices_for_picker.connect(self._on_usb_devices_for_picker)
         self.sig_usb_reverse_restored.connect(self._on_usb_reverse_restored)
         self.sig_codec_fallback.connect(self._on_codec_fallback_triggered)
+        self.sig_engine_fallback.connect(self._on_engine_fallback_triggered)
 
     def _apply_config_to_controls(self) -> None:
         self._select_aspect_mode(self._cfg.aspect_mode, adjust_now=False)
@@ -843,6 +864,7 @@ class MainWindow(QMainWindow):
         idx = self._transport_combo.findData(self._cfg.transport_mode)
         if idx >= 0:
             self._transport_combo.setCurrentIndex(idx)
+        self._sync_engine_combo_ui(self._decoder.active_engine)
         idx = self._obs_mode_combo.findData(self._cfg.obs_stream_mode)
         if idx >= 0:
             self._obs_mode_combo.setCurrentIndex(idx)
@@ -1612,6 +1634,43 @@ class MainWindow(QMainWindow):
         self._server.send_control(ControlCommand.set_codec(mode, codec))
         self._status_left.setText(f"已下发编码格式切换: {mode.upper()} -> {codec.upper()}")
 
+    def _format_decoder_backend_text(self) -> str:
+        eng_labels = {
+            "rust_native": "Rust 高性能",
+            "rust_sw": "Rust 软解",
+            "compat_pyav": "PyAV 兼容",
+        }
+        eng = getattr(self._decoder, "active_engine", "rust_native")
+        return f"解码后端: {eng_labels.get(eng, eng)} [{self._decoder.active_backend}]"
+
+    def _sync_engine_combo_ui(self, engine: str) -> None:
+        self._engine_combo.blockSignals(True)
+        try:
+            idx = self._engine_combo.findData(normalize_decoder_engine(engine))
+            if idx >= 0:
+                self._engine_combo.setCurrentIndex(idx)
+        finally:
+            self._engine_combo.blockSignals(False)
+
+    def _on_engine_combo_changed(self) -> None:
+        engine = str(self._engine_combo.currentData() or "rust_native")
+        self._cfg.decoder_engine = engine
+        logger.info("[FIELD] User switched decoder engine -> %s", engine)
+        self._decode_worker.submit_engine(engine)
+        if self._connected_device:
+            self._server.send_control(ControlCommand.request_keyframe())
+        self._status_left.setText(f"正在切换解码引擎: {self._engine_combo.currentText()}...")
+
+    def _on_engine_fallback_from_worker(self, prev_engine: str, next_engine: str, reason: str) -> None:
+        self.sig_engine_fallback.emit(prev_engine, next_engine, reason)
+
+    def _on_engine_fallback_triggered(self, prev_engine: str, next_engine: str, reason: str) -> None:
+        self._sync_engine_combo_ui(next_engine)
+        self._decoder_backend_lbl.setText(self._format_decoder_backend_text())
+        if self._connected_device:
+            self._server.send_control(ControlCommand.request_keyframe())
+        self._status_left.setText(f"解码引擎 {prev_engine} 异常，已自动降级为 {next_engine} ({reason})")
+
     def _on_transport_mode_changed(self) -> None:
         if self._syncing_remote_ui:
             return
@@ -1962,6 +2021,7 @@ class MainWindow(QMainWindow):
             self._last_fps_ts = now
             self._latest_rx_mbps = self._server.pop_rx_bitrate_mbps(elapsed)
             proto = self._active_transport.upper() if self._connected_device else "-"
+            self._decoder_backend_lbl.setText(self._format_decoder_backend_text())
             self._status_right.setText(
                 f"来源: {self._source_res_text} | {proto} {self._active_codec.upper()} | "
                 f"{self._latest_rx_mbps:.1f}Mbps | FPS: {self._rx_fps:.1f}"
@@ -1976,6 +2036,7 @@ class MainWindow(QMainWindow):
                         "device": self._connected_device,
                         "transport": self._active_transport,
                         "codec": self._active_codec,
+                        "decoder_engine": getattr(self._decoder, "active_engine", "rust_native"),
                         "decoder_backend": self._decoder.active_backend,
                         "rust_enabled": rust_enabled(),
                         "source_res": self._source_res_text,
