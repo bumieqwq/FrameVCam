@@ -63,6 +63,8 @@ class VcamTcpServer:
         self._client_addr: str = ""
         self._client_gen = 0
         self._rx_fps_provider: Callable[[], float] | None = None
+        self._rx_bytes_lock = threading.Lock()
+        self._rx_video_bytes = 0
         self._udp_server = UdpMediaServer(
             on_video_frame=self._on_udp_video_frame,
             on_request_keyframe=self._on_udp_pli_request,
@@ -70,6 +72,14 @@ class VcamTcpServer:
 
     def set_rx_fps_provider(self, provider: Callable[[], float] | None) -> None:
         self._rx_fps_provider = provider
+
+    def pop_rx_bitrate_mbps(self, elapsed_sec: float) -> float:
+        with self._rx_bytes_lock:
+            n = self._rx_video_bytes
+            self._rx_video_bytes = 0
+        if elapsed_sec <= 0.0:
+            return 0.0
+        return round((n * 8.0) / (elapsed_sec * 1_000_000.0), 2)
 
     @property
     def is_running(self) -> bool:
@@ -143,6 +153,8 @@ class VcamTcpServer:
         return self._send_raw(frame)
 
     def _on_udp_video_frame(self, payload: bytes, rotation_deg: int, is_keyframe: bool) -> None:
+        with self._rx_bytes_lock:
+            self._rx_video_bytes += len(payload)
         if self._callbacks.on_video_frame:
             self._callbacks.on_video_frame(payload, rotation_deg, is_keyframe)
 
@@ -280,6 +292,8 @@ class VcamTcpServer:
             if self._callbacks.on_video_config:
                 self._callbacks.on_video_config(pkt.payload)
         elif pkt.msg_type == MsgType.VIDEO_FRAME:
+            with self._rx_bytes_lock:
+                self._rx_video_bytes += len(pkt.payload)
             if self._callbacks.on_video_frame:
                 self._callbacks.on_video_frame(pkt.payload, pkt.rotation_deg, pkt.is_keyframe)
         elif pkt.msg_type == MsgType.HEARTBEAT:
