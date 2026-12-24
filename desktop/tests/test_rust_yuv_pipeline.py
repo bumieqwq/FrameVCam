@@ -314,3 +314,65 @@ def test_mainwindow_nvdec_debounce_and_edit_view_revert() -> None:
     finally:
         win.close()
         app.processEvents()
+
+
+@pytest.mark.skipif(not rust_enabled(), reason="Rust vcam_core extension disabled or unavailable")
+def test_native_rust_h264_cuvid_resolution_upsize_1080p_to_2k_to_4k_preserves_hw() -> None:
+    """Issue #5 regression: H.264 CUVID upward resolution transitions (1080p -> 2K -> 4K) must stay 100% HW."""
+    dec = NativeRustDecoder(prefer_hw=True, codec_name="h264")
+    if not dec.supports_hw_crop_resize:
+        pytest.skip(f"NVIDIA CUVID not active on this host ({dec.active_backend})")
+
+    _cfg_1080, pkts_1080 = _encode_quadrant_annexb("h264", 1920, 1080, num_frames=6)
+    _cfg_2k, pkts_2k = _encode_quadrant_annexb("h264", 2560, 1440, num_frames=6)
+    cfg_4k, pkts_4k = _encode_quadrant_annexb("h264", 3840, 2160, num_frames=6)
+
+    # 1. Start at 1080p H.264 on CUVID
+    f1080 = None
+    for p in pkts_1080:
+        f1080 = dec.decode_video_frame(p)
+        if f1080 is not None:
+            break
+    assert f1080 is not None and (f1080.width, f1080.height) == (1920, 1080)
+    assert dec.is_hwaccel is True and "h264_cuvid" in dec.active_backend
+
+    # 2. Mid-stream upsize 1080p -> 2K WITHOUT reset() (exercises CUVID rc=-22/-542398533 self-heal!)
+    f2k = None
+    for p in pkts_2k:
+        f2k = dec.decode_video_frame(p)
+        if f2k is not None and (f2k.width, f2k.height) == (2560, 1440):
+            break
+    assert f2k is not None and (f2k.width, f2k.height) == (2560, 1440)
+    assert dec.is_hwaccel is True and "h264_cuvid" in dec.active_backend
+
+    # 3. Upsize 2K -> 4K via configure() + packets -> MUST stay h264_cuvid!
+    dec.configure(cfg_4k, 3840, 2160)
+    f4k = None
+    for p in pkts_4k:
+        f4k = dec.decode_video_frame(p)
+        if f4k is not None and (f4k.width, f4k.height) == (3840, 2160):
+            break
+    assert f4k is not None and (f4k.width, f4k.height) == (3840, 2160)
+    assert dec.is_hwaccel is True and "h264_cuvid" in dec.active_backend
+
+    # 4. Activate Phase 2 NVDEC silicon crop+resize at 4K -> must output 720x404!
+    assert dec.set_hw_crop_resize(216, 324, 384, 576, 720, 404) is True
+    assert dec.is_hw_scale_active is True
+    f4k_p2 = None
+    for p in pkts_4k:
+        f4k_p2 = dec.decode_video_frame(p)
+        if f4k_p2 is not None:
+            break
+    assert f4k_p2 is not None and (f4k_p2.width, f4k_p2.height) == (720, 404)
+    assert f4k_p2.hw_pre_cropped is True and f4k_p2.hw_pre_resized is True
+
+    # 5. reset() cleanly restores full-frame 4K HW CUVID
+    dec.reset()
+    assert dec.is_hwaccel is True and dec.is_hw_scale_active is False
+    f4k_reset = None
+    for p in pkts_4k:
+        f4k_reset = dec.decode_video_frame(p)
+        if f4k_reset is not None:
+            break
+    assert f4k_reset is not None and (f4k_reset.width, f4k_reset.height) == (3840, 2160)
+
