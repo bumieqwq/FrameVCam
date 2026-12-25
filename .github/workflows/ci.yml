@@ -56,6 +56,11 @@ jobs:
             cargo build --release -p vcam-obs-plugin -p vcam-vcam-dshow
             cargo build --release --target i686-pc-windows-msvc -p vcam-vcam-dshow --lib --example dshow_cross_arch_probe
             cp target/i686-pc-windows-msvc/release/vcam_virtualcam64.dll target/release/vcam_virtualcam32.dll
+            cmake -S native/vcam-mf-source -B target/mf-build -A x64
+            cmake --build target/mf-build --config Release
+            cp target/mf-build/Release/vcam_mf_source64.dll target/release/vcam_mf_source64.dll
+            cp target/mf-build/Release/vcam_mf_ctl.exe target/release/vcam_mf_ctl.exe
+            ./target/mf-build/Release/vcam_mf_inproc_probe.exe
           else
             cargo test -p vcam-proto -p vcam-media-native -p vcam-obs-plugin
             cargo build --release --target x86_64-apple-darwin -p vcam-obs-plugin
