@@ -6,7 +6,7 @@
     android:layout_height="match_parent"
     android:background="@color/vcam_black">
 
-    <!-- 1. Fullscreen Edge-to-Edge WYSIWYG Viewfinder Stage -->
+    <!-- 1. Fullscreen Edge-to-Edge Viewfinder Container (stage rect positioned cleanly via ScreenLayoutMath) -->
     <FrameLayout
         android:id="@+id/viewfinderHost"
         android:layout_width="match_parent"
@@ -14,26 +14,31 @@
         android:background="@color/vcam_black"
         android:clipChildren="true">
 
-        <com.vcam.android.ui.AutoFitTextureView
-            android:id="@+id/previewSurface"
+        <FrameLayout
+            android:id="@+id/viewfinderStage"
             android:layout_width="match_parent"
             android:layout_height="match_parent"
-            android:layout_gravity="center" />
+            android:layout_gravity="top|start">
 
-        <com.vcam.android.ui.ViewfinderOverlayView
-            android:id="@+id/viewfinderOverlay"
-            android:layout_width="match_parent"
-            android:layout_height="match_parent"
-            android:layout_gravity="center" />
+            <com.vcam.android.ui.AutoFitTextureView
+                android:id="@+id/previewSurface"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:layout_gravity="center" />
 
-        <!-- Draggable High-Zoom Minimap (auto-appears at >= 4.0x, freely draggable, double-tap resets) -->
+            <com.vcam.android.ui.ViewfinderOverlayView
+                android:id="@+id/viewfinderOverlay"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:layout_gravity="center" />
+        </FrameLayout>
+
+        <!-- Draggable High-Zoom Minimap (clamped inside ScreenLayoutMath safe bounds, zero HUD/cutout overlap) -->
         <com.vcam.android.ui.ZoomMinimapView
             android:id="@+id/zoomMinimap"
             android:layout_width="96dp"
             android:layout_height="170dp"
-            android:layout_gravity="top|end"
-            android:layout_marginTop="96dp"
-            android:layout_marginEnd="12dp"
+            android:layout_gravity="top|start"
             android:elevation="6dp"
             android:visibility="gone" />
     </FrameLayout>
@@ -56,10 +61,9 @@
         <FrameLayout
             android:id="@+id/topBarRow"
             android:layout_width="match_parent"
-            android:layout_height="wrap_content"
+            android:layout_height="44dp"
             android:clipChildren="false"
-            android:clipToPadding="false"
-            android:minHeight="44dp">
+            android:clipToPadding="false">
 
             <!-- Left Symmetric Cluster (74dp): Flash + Collapse App HUD -->
             <LinearLayout
@@ -133,8 +137,13 @@
                             android:layout_height="wrap_content"
                             android:layout_marginEnd="6dp"
                             android:fontFamily="monospace"
+                            android:includeFontPadding="false"
+                            android:shadowColor="#E0000000"
+                            android:shadowDx="0"
+                            android:shadowDy="1"
+                            android:shadowRadius="4"
                             android:text="AUTO"
-                            android:textColor="@color/vcam_text_muted"
+                            android:textColor="@color/vcam_text_secondary"
                             android:textSize="10sp"
                             android:textStyle="bold" />
 
@@ -143,8 +152,11 @@
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content"
                             android:gravity="center"
-                            android:maxLines="1"
-                            android:singleLine="true"
+                            android:lineSpacingMultiplier="0.95"
+                            android:shadowColor="#E0000000"
+                            android:shadowDx="0"
+                            android:shadowDy="1"
+                            android:shadowRadius="4"
                             android:text="1080p · 30f"
                             android:textColor="@color/vcam_white"
                             android:textSize="12sp"
