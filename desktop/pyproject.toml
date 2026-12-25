@@ -34,7 +34,13 @@ vcam_desktop = ["assets/icons/*.svg"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra"
+addopts = "-ra -m 'not perf and not stress and not e2e'"
+markers = [
+    "unit: fast deterministic functional unit tests (CI + local)",
+    "perf: latency/FPS/throughput benchmarks (local only)",
+    "stress: multi-thread soak, memory/handle leak, and storm tests (local only)",
+    "e2e: real-device/emulator/browser end-to-end tests (local only)",
+]
 
 [tool.ruff]
 line-length = 100

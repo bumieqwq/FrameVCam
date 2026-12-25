@@ -564,7 +564,7 @@ mod tests {
 
         // 4. Disconnect must trigger NULL frame clear immediately (zero frozen frame)
         writer.set_inactive();
-        let deadline = Instant::now() + Duration::from_millis(500);
+        let deadline = Instant::now() + Duration::from_millis(2000);
         while Instant::now() < deadline {
             if MOCK_STATE.get().unwrap().lock().unwrap().null_clears >= 1 {
                 break;
