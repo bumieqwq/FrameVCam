@@ -65,7 +65,7 @@ class QrConnectDialog(QDialog):
         nic_row.addWidget(QLabel(tr("qr.nic", self._lang)))
         self._nic_combo = QComboBox()
         for iface in self._interfaces:
-            self._nic_combo.addItem(iface.display_label, iface.ip)
+            self._nic_combo.addItem(iface.format_label(self._lang), iface.ip)
 
         matched = False
         for i in range(self._nic_combo.count()):
