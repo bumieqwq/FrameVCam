@@ -2986,22 +2986,36 @@ mod win_impl {
                     3840,
                     2160,
                     60,
-                    800,
+                    1200,
                     Some(on_sample),
                     log_ptr as *mut c_void,
                 )
             });
 
-            // Push 5 distinct 4K NV12 frames then disconnect -> verify active frame + SMPTE standby
+            // Push distinct 4K NV12 frames until the DirectShow sink actually receives at least
+            // one active frame (avoids calling set_inactive() before COM/allocator setup finishes
+            // on slow 32-bit CI runners), then disconnect and verify SMPTE standby takeover.
             let y_len = 3840 * 2160;
             let mut nv12 = vec![0u8; y_len + y_len / 2];
-            for i in 0u8..5 {
-                nv12[..y_len].fill(100 + i * 20);
-                nv12[y_len..].fill(140 + i * 5);
+            let active_deadline = std::time::Instant::now() + Duration::from_millis(900);
+            let mut i = 0u64;
+            loop {
+                let y_val = 100u8 + ((i % 5) as u8) * 20;
+                let uv_val = 140u8 + ((i % 5) as u8) * 5;
+                nv12[..y_len].fill(y_val);
+                nv12[y_len..].fill(uv_val);
                 writer
-                    .write_frame(&nv12, 3840, 2160, 60, 1, ShmPixelFormat::Nv12, 0, false, (i as u64 + 1) * 16_666_666)
+                    .write_frame(&nv12, 3840, 2160, 60, 1, ShmPixelFormat::Nv12, 0, false, (i + 1) * 16_666_666)
                     .expect("write 4k");
-                thread::sleep(Duration::from_millis(40));
+                i += 1;
+                let saw_active = {
+                    let s = log.samples.lock().unwrap();
+                    s.iter().any(|&(len, y, uv)| len as usize == y_len * 3 / 2 && y >= 100 && uv >= 140)
+                };
+                if saw_active || std::time::Instant::now() >= active_deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
             }
             writer.set_inactive();
             let total_received = runner.join().expect("runner thread");
