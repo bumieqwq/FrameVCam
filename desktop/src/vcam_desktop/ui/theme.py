@@ -245,7 +245,7 @@ QPushButton#SegBtn {{
     color: {p['text_secondary']};
     border: 1px solid transparent;
     border-radius: 4px;
-    padding: 4px 10px;
+    padding: 5px 10px;
     font-size: 12px;
     font-weight: 500;
     min-height: 20px;
@@ -289,36 +289,33 @@ QLabel#MetricValue[level="danger"] {{
 }}
 
 QLabel#ProtoBadgeUdp {{
-    background-color: {p['live_bg']};
+    background: transparent;
     color: {p['live_text']};
-    border: 1px solid {p['live_border']};
-    border-radius: 4px;
-    padding: 1px 6px;
+    border: none;
+    padding: 0px;
     font-weight: 700;
     font-family: {FONT_MONO};
-    font-size: 10.5px;
+    font-size: 11px;
 }}
 
 QLabel#ProtoBadgeTcp {{
-    background-color: {p['accent_subtle_bg']};
+    background: transparent;
     color: {p['accent_subtle_text']};
-    border: 1px solid {p['accent_subtle_border']};
-    border-radius: 4px;
-    padding: 1px 6px;
+    border: none;
+    padding: 0px;
     font-weight: 700;
     font-family: {FONT_MONO};
-    font-size: 10.5px;
+    font-size: 11px;
 }}
 
 QLabel#ProtoBadgeIdle {{
-    background-color: {p['bg_hover']};
+    background: transparent;
     color: {p['text_muted']};
-    border: 1px solid {p['border_control']};
-    border-radius: 4px;
-    padding: 1px 6px;
+    border: none;
+    padding: 0px;
     font-weight: 700;
     font-family: {FONT_MONO};
-    font-size: 10.5px;
+    font-size: 11px;
 }}
 
 /* ---------------- Buttons ---------------- */
@@ -426,12 +423,30 @@ QPushButton#IconBtn:hover {{
     border-color: {p['border_hover']};
 }}
 
+QPushButton#LangBtn {{
+    background-color: {p['bg_elevated']};
+    color: {p['text_secondary']};
+    border: 1px solid {p['border_control']};
+    border-radius: 5px;
+    padding: 4px 8px;
+    font-family: {FONT_MONO};
+    font-size: 11.5px;
+    font-weight: 600;
+    min-height: 20px;
+}}
+
+QPushButton#LangBtn:hover {{
+    background-color: {p['bg_hover']};
+    border-color: {p['border_hover']};
+    color: {p['text_primary']};
+}}
+
 QPushButton#ChipBtn {{
     background-color: {p['bg_elevated']};
     color: {p['text_secondary']};
     border: 1px solid {p['border_subtle']};
     border-radius: 4px;
-    padding: 3px 8px;
+    padding: 3px 7px;
     font-size: 11.5px;
     font-weight: 500;
     min-height: 18px;
@@ -539,48 +554,7 @@ QComboBox QAbstractItemView::item:selected {{
 
 QSpinBox {{
     font-family: {FONT_MONO};
-    padding-right: 22px;
-}}
-
-QSpinBox::up-button, QSpinBox::down-button {{
-    subcontrol-origin: border;
-    width: 18px;
-    background-color: transparent;
-    border-left: 1px solid {p['border_subtle']};
-}}
-
-QSpinBox::up-button {{
-    subcontrol-position: top right;
-    border-top-right-radius: 4px;
-}}
-
-QSpinBox::down-button {{
-    subcontrol-position: bottom right;
-    border-bottom-right-radius: 4px;
-}}
-
-QSpinBox::up-button:hover, QSpinBox::down-button:hover {{
-    background-color: {p['bg_hover']};
-}}
-
-QSpinBox::up-arrow {{
-    image: url("{icons['chevron_up.svg']}");
-    width: 10px;
-    height: 10px;
-}}
-
-QSpinBox::up-arrow:disabled {{
-    image: url("{icons['chevron_up_disabled.svg']}");
-}}
-
-QSpinBox::down-arrow {{
-    image: url("{icons['chevron_down.svg']}");
-    width: 10px;
-    height: 10px;
-}}
-
-QSpinBox::down-arrow:disabled {{
-    image: url("{icons['chevron_down_disabled.svg']}");
+    padding: 4px 8px;
 }}
 
 /* ---------------- CheckBoxes ---------------- */

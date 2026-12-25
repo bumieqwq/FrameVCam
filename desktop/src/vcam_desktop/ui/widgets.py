@@ -73,6 +73,10 @@ class ElidedLabel(QLabel):
     def text(self) -> str:
         return self._full_text
 
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt API override
+        fm = QFontMetrics(self.font())
+        return QSize(fm.horizontalAdvance(self._full_text) + 4, fm.height() + 4)
+
     def minimumSizeHint(self) -> QSize:  # noqa: N802 - Qt API override
         fm = QFontMetrics(self.font())
         return QSize(24, fm.height() + 4)
@@ -138,6 +142,13 @@ class SegmentedBar(QFrame):
 
     def button(self, key: str) -> QPushButton:
         return self._buttons[key]
+
+    def set_segment_text(self, key: str, label: str, *, tooltip: str | None = None) -> None:
+        btn = self._buttons.get(key)
+        if btn is not None:
+            btn.setText(label)
+            if tooltip is not None:
+                btn.setToolTip(tooltip)
 
     def current_index(self) -> int:
         return self._group.checkedId()
@@ -218,6 +229,9 @@ class InspectorSection(QWidget):
 
         outer.addWidget(content)
 
+    def set_title(self, title: str) -> None:
+        self.title_label.setText(title)
+
 
 class CollapsibleSection(QWidget):
     """Hairline-divided collapsible section for low-frequency maintenance actions."""
@@ -270,6 +284,11 @@ class CollapsibleSection(QWidget):
     def is_expanded(self) -> bool:
         return self._expanded
 
+    def set_title(self, title: str, *, tooltip: str | None = None) -> None:
+        self._toggle_btn.setText(title)
+        if tooltip is not None:
+            self._toggle_btn.setToolTip(tooltip)
+
     def set_expanded(self, expanded: bool) -> None:
         target = bool(expanded)
         if target == self._expanded:
@@ -289,24 +308,24 @@ class CollapsibleSection(QWidget):
 
 
 class LinkMetricsPill(QFrame):
-    """Unified monospace telemetry capsule showing active protocol, RTT, and loss."""
+    """Unified single-level monospace telemetry pill: protocol, RTT, and loss inline (no nested boxes)."""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("MetricsPill")
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(4, 2, 7, 2)
-        layout.setSpacing(6)
+        layout.setContentsMargins(9, 4, 9, 4)
+        layout.setSpacing(8)
 
         self.proto_badge = QLabel("TCP", self)
         self.proto_badge.setObjectName("ProtoBadgeIdle")
-        self.proto_badge.setToolTip("当前视频流传输协议 (支持自动 / UDP / TCP)")
+        self.proto_badge.setToolTip("当前视频流传输协议 (自动 / UDP / TCP)")
         layout.addWidget(self.proto_badge)
 
         self.rtt_label = QLabel("--ms", self)
         self.rtt_label.setObjectName("MetricValue")
         self.rtt_label.setProperty("level", "idle")
-        self.rtt_label.setToolTip("无线链路往返延迟 (RTT)")
+        self.rtt_label.setToolTip("链路往返延迟 (RTT)")
         layout.addWidget(self.rtt_label)
 
         self.loss_label = QLabel("--%", self)
@@ -314,6 +333,11 @@ class LinkMetricsPill(QFrame):
         self.loss_label.setProperty("level", "idle")
         self.loss_label.setToolTip("推流丢包与丢帧率")
         layout.addWidget(self.loss_label)
+
+    def set_tooltips(self, proto_tip: str, rtt_tip: str, loss_tip: str) -> None:
+        self.proto_badge.setToolTip(proto_tip)
+        self.rtt_label.setToolTip(rtt_tip)
+        self.loss_label.setToolTip(loss_tip)
 
     def reset(self) -> None:
         self.set_protocol("tcp", connected=False)

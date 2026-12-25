@@ -92,6 +92,9 @@ class InspectorPanel(QFrame):
             return self._scroll_areas[index]
         return None
 
+    def set_panel_title(self, key: str, title: str) -> None:
+        self.seg_bar.set_segment_text(key, title)
+
     def _on_segment_selected(self, index: int) -> None:
         if 0 <= index < len(self._inner_widgets):
             self._stack.setCurrentIndex(index)

@@ -34,6 +34,7 @@ class AppConfig:
     obs_stream_port: int = 19100
     obs_stream_mode: str = "cropped_mjpg"  # "cropped_mjpg" | "cropped_ts" | "raw_ts"
     last_host: str = ""
+    language: str = "zh"  # "zh" | "en"
     extra: dict[str, object] = field(default_factory=dict)
 
 

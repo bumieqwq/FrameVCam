@@ -59,14 +59,18 @@ def test_dark_stylesheet_covers_all_required_widgets_and_small_radii() -> None:
         "QSlider::groove:horizontal",
         "QCheckBox::indicator:checked",
         "QComboBox::down-arrow",
-        "QSpinBox::up-arrow",
-        "QSpinBox::down-arrow",
+        "QSpinBox",
         "QScrollBar:vertical",
         "QScrollBar:horizontal",
         "QToolTip",
     )
     for selector in required_selectors:
         assert selector in DARK_STYLESHEET, f"Missing QSS selector: {selector}"
+
+    # Verify spinbox stepper buttons and nested protocol badge boxes are gone
+    assert "QSpinBox::up-button" not in DARK_STYLESHEET
+    assert "QSpinBox::down-button" not in DARK_STYLESHEET
+    assert "QLabel#ProtoBadgeUdp {\n    background: transparent;" in DARK_STYLESHEET
 
     assert RADIUS["badge"] <= 4
     assert RADIUS["control"] <= 5
@@ -214,10 +218,29 @@ def test_qr_dialog_copy_feedback(qapp: QApplication) -> None:
     dlg._copy_btn.click()
     qapp.processEvents()
     assert QGuiApplication.clipboard().text() == "192.168.50.10:9000"
-    assert dlg._copy_btn.text() == "已复制地址"
+    assert dlg._copy_btn.text() == "已复制"
     dlg._restore_copy_button()
     assert dlg._copy_btn.text() == "复制地址"
     dlg.close()
+
+
+def test_i18n_dictionary_completeness_and_zero_emoji() -> None:
+    import re
+
+    from vcam_desktop.ui.i18n import STRINGS, tr
+
+    zh_keys = set(STRINGS["zh"].keys())
+    en_keys = set(STRINGS["en"].keys())
+    assert zh_keys == en_keys, f"i18n key mismatch: zh-en={zh_keys - en_keys}, en-zh={en_keys - zh_keys}"
+    emoji_re = re.compile(
+        "[\U0001F300-\U0001FAFF\u2600-\u27BF]"
+    )
+    for lang in ("zh", "en"):
+        for k, val in STRINGS[lang].items():
+            assert val.strip(), f"Empty i18n value for {lang}.{k}"
+            assert not emoji_re.search(val), f"Forbidden emoji/dingbat in {lang}.{k}: {val!r}"
+    assert tr("top.start", "zh") == "启动监听"
+    assert tr("top.start", "en") == "Start"
 
 
 def test_obs_plugin_dialog_custom_dir_elevation_detection(qapp: QApplication, monkeypatch, tmp_path) -> None:
