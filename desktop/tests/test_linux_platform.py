@@ -16,10 +16,14 @@ import pytest
 
 from vcam_desktop.debug_telemetry import default_log_dir
 from vcam_desktop.media.vcam_output import (
+    VirtualCamOutput,
     build_missing_driver_help,
     detect_available_backends,
     diagnose_linux_v4l2loopback,
+    is_linux_pipewire_vcam_supported,
+    preferred_native_format_for_backend,
 )
+from vcam_desktop.ui.i18n import backend_label
 from vcam_desktop.net.discovery import (
     _iface_sort_key,
     parse_linux_ip_addr,
@@ -220,9 +224,15 @@ def test_gate_l2_linux_vcam_diagnostics_missing_module_perm_and_exclusive_caps(
     )
     assert code == "ready"
 
-    # Verify Linux backend list and ADB udev diagnostic under monkeypatched platform
+    # Verify Linux backend list (PipeWire priority + v4l2loopback fallback) and ADB udev diagnostics
     monkeypatch.setattr("vcam_desktop.media.vcam_output.sys.platform", "linux")
-    assert detect_available_backends() == ["v4l2loopback"]
+    monkeypatch.setattr("vcam_desktop.media.vcam_output.is_linux_pipewire_vcam_supported", lambda: True)
+    assert detect_available_backends() == ["pipewire", "v4l2loopback"]
+    monkeypatch.setattr("vcam_desktop.media.vcam_output.is_linux_pipewire_vcam_supported", lambda: False)
+    assert detect_available_backends() == ["v4l2loopback", "pipewire"]
+    assert preferred_native_format_for_backend("pipewire") == ["nv12"]
+    assert backend_label("pipewire", "zh") == "PipeWire 原生"
+    assert backend_label("pipewire", "en") == "PipeWire Native"
     assert isinstance(build_missing_driver_help(), str)
 
     monkeypatch.setattr("vcam_desktop.net.usb_adb.sys.platform", "linux")
@@ -287,3 +297,82 @@ def test_gate_l2_compiled_vcam_obs_so_exports_and_abi() -> None:
     name_fn = lib.obs_module_name
     name_fn.restype = ctypes.c_char_p
     assert b"FrameVCam" in name_fn()
+
+
+def test_gate_l4_pipewire_virtual_cam_mock_lifecycle_and_live_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gate L4: Verify VirtualCamOutput PipeWire NV12 direct path, clean close, and live Linux daemon node."""
+    import numpy as np
+
+    sent_sizes: list[int] = []
+    closed_flag = [False]
+    inactive_flag = [False]
+
+    class _FakePwCam:
+        def __init__(self, w: int, h: int, fps: int, fmt: str, name: str) -> None:
+            self.pixel_format = fmt
+            self.width, self.height, self.fps, self.name = w, h, fps, name
+
+        def send_frame(self, flat) -> None:
+            sent_sizes.append(int(flat.size))
+
+        def set_inactive(self) -> None:
+            inactive_flag[0] = True
+
+        def close(self) -> None:
+            closed_flag[0] = True
+
+    class _FakeRc:
+        RustPipeWireVirtualCam = _FakePwCam
+
+        @staticmethod
+        def pipewire_vcam_supported() -> bool:
+            return True
+
+    monkeypatch.setattr("vcam_desktop.media.vcam_output.sys.platform", "linux")
+    monkeypatch.setattr("vcam_desktop.media.vcam_output.get_rust_core", lambda: _FakeRc)
+
+    out = VirtualCamOutput()
+    info = out.open(640, 480, 30, preferred_backend="auto", prefer_native_format=True)
+    assert out.is_open is True
+    assert "pipewire" in info.lower()
+    assert out.pixel_format == "nv12"
+    rgb = np.zeros((480, 640, 3), dtype=np.uint8)
+    out.send(rgb)
+    assert sent_sizes == [640 * 480 * 3 // 2]
+    out.set_inactive()
+    out.close()
+    assert inactive_flag[0] is True
+    assert closed_flag[0] is True
+    assert out.is_open is False
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux live PipeWire daemon node test")
+def test_gate_l4_live_pipewire_video_source_node_registration() -> None:
+    import time
+    import numpy as np
+    from vcam_desktop.rust_bridge import get_rust_core
+
+    rc = get_rust_core()
+    if rc is None or not hasattr(rc, "pipewire_vcam_supported"):
+        pytest.skip("Rust vcam_core without PipeWire support")
+    if not rc.pipewire_vcam_supported():
+        pytest.skip("No active PipeWire daemon socket in this Linux environment")
+
+    pw = rc.RustPipeWireVirtualCam(640, 480, 30, "nv12", "FrameVCam-PyTest")
+    try:
+        deadline = time.monotonic() + 2.0
+        nid = None
+        while time.monotonic() < deadline:
+            nid = pw.node_id
+            if nid is not None:
+                break
+            time.sleep(0.02)
+        assert nid is not None, "Live PipeWire daemon must assign a node_id to FrameVCam Video/Source"
+        nv12 = np.full(640 * 480 * 3 // 2, 128, dtype=np.uint8)
+        pw.send_frame(nv12)
+        pw.set_inactive()
+    finally:
+        pw.close()
+

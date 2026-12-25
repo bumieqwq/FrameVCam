@@ -25,6 +25,7 @@ use vcam_proto::shm::{
     ShmPixelFormat, ShmReadOutcome, ShmVideoReader, ShmVideoWriter, DEFAULT_SHM_NAME,
 };
 use vcam_proto::udp::{fragment_udp_frame, RsFecBlock, UdpMediaAssembler};
+use vcam_vcam_pipewire::{is_pipewire_runtime_available, PipeWireVideoFormat, PipeWireVirtualCam};
 
 #[pyclass(name = "RustFrameParser")]
 struct PyFrameParser {
@@ -1159,6 +1160,88 @@ impl PyShmVideoReader {
     }
 }
 
+#[pyclass(name = "RustPipeWireVirtualCam")]
+struct PyPipeWireVirtualCam {
+    inner: Mutex<PipeWireVirtualCam>,
+}
+
+#[pymethods]
+impl PyPipeWireVirtualCam {
+    #[new]
+    #[pyo3(signature = (width = 1280, height = 720, fps = 30, pixel_format = "nv12", device_name = "FrameVCam"))]
+    fn new(
+        width: u32,
+        height: u32,
+        fps: u32,
+        pixel_format: &str,
+        device_name: &str,
+    ) -> PyResult<Self> {
+        let fmt = PipeWireVideoFormat::parse(pixel_format);
+        let cam = PipeWireVirtualCam::open(device_name, width, height, fps, fmt)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(Self {
+            inner: Mutex::new(cam),
+        })
+    }
+
+    #[getter]
+    fn device_name(&self) -> String {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).device_name().to_string()
+    }
+
+    #[getter]
+    fn pixel_format(&self) -> &'static str {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).format().as_str()
+    }
+
+    #[getter]
+    fn node_id(&self) -> Option<u32> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).node_id()
+    }
+
+    #[getter]
+    fn state(&self) -> &'static str {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).state_name()
+    }
+
+    #[getter]
+    fn is_streaming(&self) -> bool {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).is_streaming()
+    }
+
+    #[getter]
+    fn frames_pushed(&self) -> u64 {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).frames_pushed()
+    }
+
+    fn send_frame(&self, py: Python<'_>, payload: &Bound<'_, PyAny>) -> PyResult<()> {
+        let buf = PyBuffer::<u8>::get(payload)?;
+        if !buf.is_c_contiguous() {
+            return Err(PyValueError::new_err("PipeWire frame payload must be C-contiguous uint8"));
+        }
+        let slice = unsafe { std::slice::from_raw_parts(buf.buf_ptr() as *const u8, buf.len_bytes()) };
+        py.detach(|| {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.send_frame(slice)
+        })
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    fn set_inactive(&self) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).set_inactive();
+    }
+
+    fn close(&self) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).close();
+    }
+}
+
+/// Probe whether Linux PipeWire user-space virtual camera (`libpipewire-0.3` + `pipewire-0`) is active.
+#[pyfunction]
+fn pipewire_vcam_supported() -> bool {
+    is_pipewire_runtime_available()
+}
+
 /// Dynamically probe whether Windows 11 `mfsensorgroup.dll!MFCreateVirtualCamera` is available.
 /// Never statically links `mfsensorgroup.lib`, keeping Windows 10 imports 100% safe.
 #[pyfunction]
@@ -1203,6 +1286,7 @@ fn rust_core_info<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("nvdec_hw_scale_supported", true)?;
     d.set_item("shm_video_queue", true)?;
     d.set_item("win11_mf_vcam_supported", win11_mf_vcam_supported())?;
+    d.set_item("pipewire_vcam_supported", pipewire_vcam_supported())?;
     d.set_item("gil_free", true)?;
     Ok(d)
 }
@@ -1218,6 +1302,7 @@ fn vcam_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyNativeMediaSession>()?;
     m.add_class::<PyShmVideoWriter>()?;
     m.add_class::<PyShmVideoReader>()?;
+    m.add_class::<PyPipeWireVirtualCam>()?;
     m.add_function(wrap_pyfunction!(rust_pack_frame, m)?)?;
     m.add_function(wrap_pyfunction!(rust_pack_heartbeat_echo, m)?)?;
     m.add_function(wrap_pyfunction!(rust_parse_heartbeat_echo, m)?)?;
@@ -1232,6 +1317,7 @@ fn vcam_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rust_transform_nv12_to_rgb24, m)?)?;
     m.add_function(wrap_pyfunction!(rust_transform_nv12_to_vcam, m)?)?;
     m.add_function(wrap_pyfunction!(win11_mf_vcam_supported, m)?)?;
+    m.add_function(wrap_pyfunction!(pipewire_vcam_supported, m)?)?;
     m.add_function(wrap_pyfunction!(rust_core_info, m)?)?;
     Ok(())
 }

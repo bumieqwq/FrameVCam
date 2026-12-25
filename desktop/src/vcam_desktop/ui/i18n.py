@@ -98,6 +98,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "out.driver_auto": "自动",
         "out.driver_classic": "FrameVCam 经典",
         "out.driver_mf": "Win11 MF",
+        "out.driver_pipewire": "PipeWire 原生",
         "out.vcam_mirror": "虚拟摄像头镜像",
         "out.vcam_mirror_tip": "仅对虚拟摄像头输出水平镜像，不影响预览与 OBS",
         "out.vcam_start": "开启虚拟摄像头",
@@ -338,6 +339,7 @@ STRINGS: dict[str, dict[str, str]] = {
         "out.driver_auto": "Auto",
         "out.driver_classic": "FrameVCam Classic",
         "out.driver_mf": "Win11 MF",
+        "out.driver_pipewire": "PipeWire Native",
         "out.vcam_mirror": "Mirror virtual camera",
         "out.vcam_mirror_tip": "Horizontally mirror virtual camera output only (preview & OBS unaffected)",
         "out.vcam_start": "Start Virtual Camera",
@@ -543,6 +545,8 @@ def backend_label(code: str, lang: str = "zh") -> str:
         return tr("out.driver_classic", lang)
     if code == "vcam_mf":
         return tr("out.driver_mf", lang)
+    if code == "pipewire":
+        return tr("out.driver_pipewire", lang)
     return code
 
 

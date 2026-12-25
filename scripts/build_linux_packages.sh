@@ -30,7 +30,7 @@ mkdir -p "$OUT_DIR"
 
 echo "=== [1/6] Gate L1: Rust unit tests & libvcam_obs.so ==="
 if [ "${VCAM_SKIP_TESTS:-0}" != "1" ]; then
-  cargo test -p vcam-proto -p vcam-media-native -p vcam-obs-plugin
+  cargo test -p vcam-proto -p vcam-media-native -p vcam-obs-plugin -p vcam-vcam-pipewire
 fi
 cargo build --release -p vcam-obs-plugin
 
