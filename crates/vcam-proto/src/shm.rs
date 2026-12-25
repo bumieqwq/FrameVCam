@@ -1347,13 +1347,16 @@ mod tests {
 
         let stages: &[(u32, u32)] = &[(1280, 720), (1920, 1080), (3840, 2160), (1080, 1920)];
         let done = Arc::new(AtomicU32::new(0));
+        let ready = Arc::new(std::sync::Barrier::new(3));
 
         let mut handles = Vec::new();
         for _ in 0..2 {
             let n = name.clone();
             let d = Arc::clone(&done);
+            let r = Arc::clone(&ready);
             handles.push(thread::spawn(move || {
                 let reader = ShmVideoReader::open(&n).expect("open reader");
+                r.wait();
                 let mut buf = Vec::new();
                 let mut last_seq = 0u64;
                 let mut frames_ok = 0usize;
@@ -1377,6 +1380,7 @@ mod tests {
             }));
         }
 
+        ready.wait();
         for i in 0u64..40 {
             let (w, h) = stages[(i as usize / 10) % stages.len()];
             let len = ShmPixelFormat::Nv12.expected_bytes(w, h);
@@ -1385,7 +1389,7 @@ mod tests {
             writer
                 .write_frame(&frame, w, h, 60, 1, ShmPixelFormat::Nv12, 0, false, i * 16_666_666)
                 .expect("write frame");
-            thread::sleep(Duration::from_millis(4));
+            thread::sleep(Duration::from_millis(6));
         }
 
         writer.set_inactive();
@@ -1540,12 +1544,15 @@ mod tests {
             (1280, 720),
         ];
         let done = Arc::new(AtomicU32::new(0));
+        let ready = Arc::new(std::sync::Barrier::new(9));
         let mut handles = Vec::new();
         for _ in 0..8 {
             let n = name.clone();
             let d = Arc::clone(&done);
+            let r = Arc::clone(&ready);
             handles.push(thread::spawn(move || {
                 let reader = ShmVideoReader::open(&n).expect("open storm reader");
+                r.wait();
                 let mut buf = Vec::new();
                 let mut last_seq = 0u64;
                 let mut last_expected_len = 0usize;
@@ -1594,13 +1601,14 @@ mod tests {
             })
             .collect();
 
+        ready.wait();
         for i in 0u64..180 {
             let (w, h, ref frame) = payloads[(i as usize) % payloads.len()];
             writer
                 .write_frame(frame, w, h, 120, 1, ShmPixelFormat::Nv12, 0, false, (i + 2) * 8_333_333)
                 .expect("write storm frame");
-            if i % 15 == 0 {
-                thread::sleep(Duration::from_millis(1));
+            if i % 10 == 0 {
+                thread::sleep(Duration::from_millis(2));
             }
         }
 
