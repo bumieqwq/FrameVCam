@@ -45,11 +45,11 @@ class ZoomArcDialView @JvmOverloads constructor(
     private val readoutTextPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 18f, resources.displayMetrics)
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(196, 17, 18, 22)
+        color = Color.argb(214, 17, 18, 22)
         style = Paint.Style.FILL
     }
     private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(75, 255, 255, 255)
+        color = Color.parseColor("#FF2E323D")
         strokeWidth = 1.2f * dp
         style = Paint.Style.STROKE
     }
@@ -64,8 +64,8 @@ class ZoomArcDialView @JvmOverloads constructor(
         strokeCap = Paint.Cap.ROUND
     }
     private val needlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#EF4444")
-        strokeWidth = 2.6f * dp
+        color = Color.parseColor("#FF3B82F6")
+        strokeWidth = 2.4f * dp
         strokeCap = Paint.Cap.ROUND
     }
     private val tickLabelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {

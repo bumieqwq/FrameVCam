@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Force pure darkroom camera theme so system light mode never breaks contrast -->
-    <style name="Theme.VCam" parent="Theme.MaterialComponents.NoActionBar">
+    <!-- Pure darkroom edge-to-edge base theme matching PC Obsidian Minimal -->
+    <style name="Base.Theme.VCam" parent="Theme.MaterialComponents.NoActionBar">
         <item name="colorPrimary">@color/vcam_primary</item>
         <item name="colorPrimaryVariant">@color/vcam_primary</item>
         <item name="colorOnPrimary">@color/vcam_white</item>
@@ -10,7 +10,19 @@
         <item name="android:textColorPrimary">@color/vcam_text</item>
         <item name="android:textColorSecondary">@color/vcam_text_secondary</item>
         <item name="android:windowBackground">@color/vcam_black</item>
-        <item name="android:statusBarColor">@color/vcam_black</item>
-        <item name="android:navigationBarColor">@color/vcam_black</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>
+
+    <style name="Theme.VCam" parent="Base.Theme.VCam" />
+
+    <style name="Base.Theme.VCam.QrScan" parent="zxing_CaptureTheme">
+        <item name="android:windowBackground">@color/vcam_black</item>
+        <item name="android:windowDrawsSystemBarBackgrounds">true</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+
+    <style name="Theme.VCam.QrScan" parent="Base.Theme.VCam.QrScan" />
 </resources>

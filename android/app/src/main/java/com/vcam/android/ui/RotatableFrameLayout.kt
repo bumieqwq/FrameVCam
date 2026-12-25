@@ -8,8 +8,10 @@ import android.view.View
 import android.widget.FrameLayout
 
 /**
- * Container that swaps width/height MeasureSpecs with MeasureSpec.EXACTLY when rotated 90/270 deg
- * so ScrollView-based panels render cleanly in widescreen landscape without collapsing or clipping.
+ * Container that supports both:
+ * 1) Virtual 90/270 deg rotation with MeasureSpec.EXACTLY (while portrait-locked during live preview), AND
+ * 2) Native upright layout (angleDeg = 0) with cutout top margin & IME bottom inset avoidance
+ *    so the 2-tab settings panel always sits cleanly above the soft keyboard in portrait & landscape.
  */
 class RotatableFrameLayout @JvmOverloads constructor(
     context: Context,
@@ -18,12 +20,23 @@ class RotatableFrameLayout @JvmOverloads constructor(
 ) : FrameLayout(context, attrs, defStyleAttr) {
 
     private var angleDeg: Int = 0
+    private var topSafeMarginPx: Int = 0
+    private var imeBottomInsetPx: Int = 0
     var onOutsideTap: (() -> Unit)? = null
 
     fun setRotationAngle(deg: Int) {
         val norm = ((deg % 360) + 360) % 360
         if (norm == angleDeg) return
         angleDeg = norm
+        requestLayout()
+    }
+
+    fun setInsets(topMarginPx: Int, imeBottomPx: Int) {
+        val safeTop = topMarginPx.coerceAtLeast(0)
+        val safeIme = imeBottomPx.coerceAtLeast(0)
+        if (safeTop == topSafeMarginPx && safeIme == imeBottomInsetPx) return
+        topSafeMarginPx = safeTop
+        imeBottomInsetPx = safeIme
         requestLayout()
     }
 
@@ -46,19 +59,26 @@ class RotatableFrameLayout @JvmOverloads constructor(
             super.onMeasure(widthMeasureSpec, heightMeasureSpec)
             return
         }
+        val dp = resources.displayMetrics.density
         val availW = MeasureSpec.getSize(widthMeasureSpec)
         val availH = MeasureSpec.getSize(heightMeasureSpec)
 
         if (angleDeg == 90 || angleDeg == 270) {
-            // CRITICAL: Use EXACTLY for landscape width so ScrollView & HorizontalScrollView never collapse!
-            val targetW = (availH * 0.88f).toInt().coerceAtLeast(240)
-            val maxH = (availW * 0.86f).toInt().coerceAtLeast(200)
+            // CRITICAL: Use EXACTLY for landscape width so ScrollView & HorizontalScrollView never collapse
+            val targetW = minOf((availH * 0.72f).toInt(), (460 * dp).toInt()).coerceAtLeast((240 * dp).toInt())
+            val maxH = (availW * 0.86f).toInt().coerceAtLeast((180 * dp).toInt())
             val childWSpec = MeasureSpec.makeMeasureSpec(targetW, MeasureSpec.EXACTLY)
             val childHSpec = MeasureSpec.makeMeasureSpec(maxH, MeasureSpec.AT_MOST)
             child.measure(childWSpec, childHSpec)
         } else {
-            val targetW = (availW * 0.95f).toInt().coerceAtLeast(240)
-            val maxH = (availH * 0.90f).toInt().coerceAtLeast(200)
+            val isNativeLandscape = availW > availH
+            val maxCardW = if (isNativeLandscape) (520 * dp).toInt() else (420 * dp).toInt()
+            val widthFrac = if (isNativeLandscape) 0.76f else 0.94f
+            val targetW = minOf((availW * widthFrac).toInt(), maxCardW).coerceAtLeast((240 * dp).toInt())
+
+            val bottomPad = if (imeBottomInsetPx > 0) imeBottomInsetPx + (8 * dp).toInt() else (96 * dp).toInt()
+            val topPad = if (imeBottomInsetPx > 0 && isNativeLandscape) (12 * dp).toInt() else topSafeMarginPx
+            val maxH = (availH - topPad - bottomPad).coerceAtLeast((140 * dp).toInt())
             val childWSpec = MeasureSpec.makeMeasureSpec(targetW, MeasureSpec.EXACTLY)
             val childHSpec = MeasureSpec.makeMeasureSpec(maxH, MeasureSpec.AT_MOST)
             child.measure(childWSpec, childHSpec)
@@ -69,6 +89,7 @@ class RotatableFrameLayout @JvmOverloads constructor(
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         if (childCount == 0) return
         val child = getChildAt(0)
+        val dp = resources.displayMetrics.density
         val pw = right - left
         val ph = bottom - top
         val cw = child.measuredWidth
@@ -76,7 +97,15 @@ class RotatableFrameLayout @JvmOverloads constructor(
 
         if (angleDeg == 0) {
             val cl = (pw - cw) / 2
-            val ct = (6 * resources.displayMetrics.density).toInt()
+            val isNativeLandscape = pw > ph
+            val ct = if (imeBottomInsetPx > 0) {
+                val usableBottom = (ph - imeBottomInsetPx - (8 * dp).toInt()).coerceAtLeast(ch)
+                val minTop = if (isNativeLandscape) (10 * dp).toInt() else topSafeMarginPx
+                val centered = minTop + ((usableBottom - minTop - ch) / 2).coerceAtLeast(0)
+                centered.coerceIn((8 * dp).toInt(), (usableBottom - ch).coerceAtLeast((8 * dp).toInt()))
+            } else {
+                topSafeMarginPx.coerceAtLeast((8 * dp).toInt())
+            }
             child.layout(cl, ct, cl + cw, ct + ch)
             child.pivotX = cw * 0.5f
             child.pivotY = ch * 0.5f

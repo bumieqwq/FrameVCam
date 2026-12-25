@@ -1,15 +1,23 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">FrameVCam</string>
-    <string name="hint_ip">PC IP (e.g. 192.168.1.10)</string>
+    <string name="hint_ip">PC IP, e.g. 192.168.1.10</string>
     <string name="hint_port">Port</string>
     <string name="status_idle">Idle</string>
-    <string name="status_connecting">Connecting...</string>
+    <string name="status_connecting">Connecting</string>
     <string name="status_streaming">Live</string>
     <string name="status_preempted">Camera Busy</string>
+    <string name="status_standby">Standby</string>
+    <string name="status_disconnected_manual">Disconnected</string>
+    <string name="status_switched_qr">Scanning QR</string>
+    <string name="status_surface_closed">Paused</string>
+    <string name="status_encoder_reconfig_failed">Encoder error</string>
+    <string name="status_encoder_start_failed">Encoder failed: %1$s</string>
     <string name="scan_prompt">Point at FrameVCam desktop QR code</string>
     <string name="blackout_hint">OLED Blackout · Double-tap to exit</string>
     <string name="perm_camera_required">Camera permission is required for capture and QR scan</string>
+    <string name="tab_link">Link</string>
+    <string name="tab_video">Video</string>
     <string name="label_resolution">Resolution</string>
     <string name="label_fps">Frame Rate</string>
     <string name="label_bitrate">Bitrate</string>
@@ -28,5 +36,28 @@
     <string name="bitrate_auto">Auto</string>
     <string name="preempted_title">Camera in use by another app</string>
     <string name="preempted_subtitle">Connection stays alive with standby card</string>
-    <string name="preempted_action">Tap preview to reacquire camera</string>
+    <string name="preempted_action">Tap preview to reacquire</string>
+    <string name="preempted_reacquiring">Reacquiring camera...</string>
+    <string name="toast_qr_invalid">Unrecognized QR: %1$s</string>
+    <string name="toast_qr_filled">Target set: %1$s:%2$d</string>
+    <string name="toast_high_speed_fallback">Lens rejected high-speed, switched to %1$d FPS</string>
+    <string name="toast_no_flash">No flash on this lens</string>
+    <string name="toast_rot_manual">Orientation: Manual %1$d°</string>
+    <string name="toast_rot_auto">Orientation: Auto</string>
+    <string name="toast_codec_fallback">%1$s init failed, fell back to H.264</string>
+    <string name="toast_spec_switch_failed">Spec switch failed: %1$s</string>
+    <string name="toast_invalid_target">Enter a valid PC IP and port</string>
+    <string name="minimap_peeking">1x Aiming</string>
+    <string name="minimap_refreshed">Refreshed</string>
+    <string name="minimap_live">Live %1$s</string>
+    <string name="minimap_oob">2x tap 1x</string>
+    <string name="minimap_hint">%1$s · 2x tap</string>
+    <string name="cd_toggle_flash">Toggle flash</string>
+    <string name="cd_hide_hud">Hide HUD</string>
+    <string name="cd_show_hud">Show HUD</string>
+    <string name="cd_toggle_rotation">Toggle orientation mode</string>
+    <string name="cd_blackout">OLED blackout mode</string>
+    <string name="cd_scan_qr">Scan QR code</string>
+    <string name="cd_stream_toggle">Start or stop streaming</string>
+    <string name="cd_switch_camera">Switch camera</string>
 </resources>

@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.SurfaceTexture
@@ -17,7 +18,9 @@ import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.TextureView
 import android.view.View
+import android.view.ViewOutlineProvider
 import android.widget.FrameLayout
+import com.vcam.android.R
 import kotlin.math.abs
 import kotlin.math.hypot
 
@@ -93,7 +96,7 @@ class ZoomMinimapView @JvmOverloads constructor(
     }
 
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(235, 255, 255, 255)
+        color = Color.parseColor("#FF2E323D")
         strokeWidth = 1.5f * dp
         style = Paint.Style.STROKE
     }
@@ -121,6 +124,12 @@ class ZoomMinimapView @JvmOverloads constructor(
     init {
         setWillNotDraw(false)
         setBackgroundColor(Color.parseColor("#FF111216"))
+        outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                outline.setRoundRect(0, 0, view.width, view.height, 4f * dp)
+            }
+        }
+        clipToOutline = true
         addView(liveTextureView)
 
         liveTextureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -298,15 +307,24 @@ class ZoomMinimapView @JvmOverloads constructor(
         canvas.drawRect(rl, rt, rl + rw, rt + rh, if (outOfBounds) outOfBoundsPaint else reticlePaint)
 
         val halfStroke = borderPaint.strokeWidth * 0.5f
-        canvas.drawRect(halfStroke, halfStroke, w - halfStroke, h - halfStroke, borderPaint)
+        canvas.drawRoundRect(
+            halfStroke,
+            halfStroke,
+            w - halfStroke,
+            h - halfStroke,
+            4f * dp,
+            4f * dp,
+            borderPaint,
+        )
 
         val stripH = 18f * dp
+        val zoomText = ZoomArcDialView.formatZoomText(currentZoom)
         val caption = when {
-            isPeeking -> "1x 定位中"
-            System.currentTimeMillis() < refreshHintUntilMs -> "已刷新重置"
-            isLiveMode -> "实时 ${ZoomArcDialView.formatZoomText(currentZoom)}"
-            outOfBounds -> "双击刷新1x"
-            else -> "${ZoomArcDialView.formatZoomText(currentZoom)} · 双击刷新"
+            isPeeking -> context.getString(R.string.minimap_peeking)
+            System.currentTimeMillis() < refreshHintUntilMs -> context.getString(R.string.minimap_refreshed)
+            isLiveMode -> context.getString(R.string.minimap_live, zoomText)
+            outOfBounds -> context.getString(R.string.minimap_oob)
+            else -> context.getString(R.string.minimap_hint, zoomText)
         }
         val rotNorm = (((badgeRotationDeg.toInt() % 360) + 360) % 360)
         val textCenterOffset = (labelPaint.descent() + labelPaint.ascent()) * 0.5f
