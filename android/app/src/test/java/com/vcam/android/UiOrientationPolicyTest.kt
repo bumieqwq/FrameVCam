@@ -142,4 +142,38 @@ class UiOrientationPolicyTest {
         // Scrolled all the way right -> left hint only
         assertEquals(true to false, ScrollablePillRow.computeHintVisibility(300, 700, 400, 4))
     }
+
+    @Test
+    fun keyboardChromeHidingAndFloatingKeyboardExitPolicy() {
+        // Native landscape keyboard hides surrounding chrome; portrait keeps it
+        assertTrue(UiOrientationPolicy.shouldHideChromeForKeyboard(keyboardEditingActive = true, displayRotationDeg = 90))
+        assertTrue(UiOrientationPolicy.shouldHideChromeForKeyboard(keyboardEditingActive = true, displayRotationDeg = 270))
+        assertFalse(UiOrientationPolicy.shouldHideChromeForKeyboard(keyboardEditingActive = true, displayRotationDeg = 0))
+        assertFalse(UiOrientationPolicy.shouldHideChromeForKeyboard(keyboardEditingActive = false, displayRotationDeg = 90))
+
+        // Floating keyboard keeps imeVisible == true even when imeBottom == 0 -> must NOT exit edit mode
+        assertFalse(
+            UiOrientationPolicy.shouldExitKeyboardOnImeHidden(
+                keyboardEditingActive = true,
+                imeWasShownDuringEdit = true,
+                isImeCurrentlyVisible = true,
+            ),
+        )
+        // Once IME actually hides after having been shown -> cleanly exit edit mode
+        assertTrue(
+            UiOrientationPolicy.shouldExitKeyboardOnImeHidden(
+                keyboardEditingActive = true,
+                imeWasShownDuringEdit = true,
+                isImeCurrentlyVisible = false,
+            ),
+        )
+        // Before IME has appeared (during initial rotation transition) -> must NOT prematurely exit
+        assertFalse(
+            UiOrientationPolicy.shouldExitKeyboardOnImeHidden(
+                keyboardEditingActive = true,
+                imeWasShownDuringEdit = false,
+                isImeCurrentlyVisible = false,
+            ),
+        )
+    }
 }
