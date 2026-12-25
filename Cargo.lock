@@ -772,7 +772,7 @@ checksum = "2734a9ebeb5b6c72e53d2d1ef57ad41d1a4a9940fc87439f194d6f007da1bc34"
 
 [[package]]
 name = "vcam-core-py"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "numpy",
  "pyo3",
@@ -782,7 +782,7 @@ dependencies = [
 
 [[package]]
 name = "vcam-media-native"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "crossbeam-channel",
  "libloading",
@@ -792,14 +792,14 @@ dependencies = [
 
 [[package]]
 name = "vcam-obs-plugin"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "vcam-proto",
 ]
 
 [[package]]
 name = "vcam-proto"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "criterion",
  "fast_image_resize",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "vcam-vcam-dshow"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "vcam-proto",
 ]

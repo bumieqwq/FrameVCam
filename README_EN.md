@@ -4,7 +4,7 @@ English | [简体中文](README.md)
 
 An open-source, no-watermark Android virtual webcam for Windows & macOS — a free DroidCam / Iriun alternative with live cropping, 4K60 / 1080p120, a standalone DirectShow driver and a low-latency Rust OBS Studio plugin. Over USB or Wi-Fi.
 
-> `FrameVCam` is the project display brand and virtual camera device name. For maximum upgrade and tooling compatibility, underlying binaries and identifiers remain `VCamDesktop.exe` / `VCamDesktop.app` / `vcam_obs.dll` / `vcam_virtualcam64.dll` / `com.vcam.android`.
+> `FrameVCam` is the project display brand and virtual camera device name. For maximum upgrade and tooling compatibility, underlying binaries and identifiers remain `VCamDesktop.exe` / `VCamDesktop.app` / `vcam_obs.dll` / `vcam_virtualcam64.dll` / `vcam_virtualcam32.dll` / `com.vcam.android`.
 
 [![CI](https://github.com/bumieqwq/FrameVCam/actions/workflows/ci.yml/badge.svg)](https://github.com/bumieqwq/FrameVCam/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/bumieqwq/FrameVCam)](https://github.com/bumieqwq/FrameVCam/releases)
@@ -27,7 +27,7 @@ An open-source, no-watermark Android virtual webcam for Windows & macOS — a fr
 
 - **Open Source & Free**: Licensed under GPL-3.0 with no watermarks or subscriptions. Releases are built from source by GitHub Actions with SHA256 checksums and SLSA provenance attestations.
 - **Native OBS Studio Plugin**: Lightweight pure-Rust plugin reading lock-free shared-memory NV12 frames directly (~1–3 ms latency, zero extra GPU encoding overhead, instant clear on disconnect) with an interactive OBS path verification & UAC installer dialog.
-- **Standalone Windows Virtual Camera Driver (`FrameVCam`)**: Built-in `FrameVCam` DirectShow filter supporting `NV12 / YUY2 / I420 / RGB24 / RGB32`, up to 4K60 and portrait output, compatible with Chrome / Edge / Firefox, Zoom, Discord, WeChat, QQ, and OBS without requiring OBS Virtual Camera.
+- **Standalone Windows Virtual Camera Driver (`FrameVCam`)**: Built-in **64-bit + 32-bit (WOW64) dual-architecture** `FrameVCam` DirectShow filter supporting `NV12 / YUY2 / I420 / RGB24 / RGB32`, up to 4K60 and portrait output, compatible with Chrome / Edge / Firefox, Zoom, Discord, WeChat, QQ, legacy 32-bit apps, and OBS without requiring OBS Virtual Camera.
 - **Wireless & USB Plug-and-Play**: One-tap QR pairing over LAN or USB wired mode with bundled official `adb`, adaptive fallback, and packet-loss recovery.
 - **Live Cropping & Multi-Codec Acceleration**: Draggable ROI crop canvas, output horizontal mirror toggle, H.264 / HEVC / AV1 hardware decoding, and a high-performance Rust core.
 
@@ -67,7 +67,7 @@ An open-source, no-watermark Android virtual webcam for Windows & macOS — a fr
 ## Verify Release Artifacts
 
 ```bash
-gh attestation verify vcam-desktop-windows-x64-v0.10.1.zip --repo bumieqwq/FrameVCam
+gh attestation verify vcam-desktop-windows-x64-v0.10.2.zip --repo bumieqwq/FrameVCam
 ```
 
 ## Build from Source
