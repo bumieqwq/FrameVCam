@@ -256,6 +256,8 @@ def test_obs_plugin_dialog_custom_dir_elevation_detection(qapp: QApplication, mo
 
     protected_root = tmp_path / "protected_obs"
     protected_root.mkdir()
+    monkeypatch.setattr("vcam_desktop.net.obs_plugin_installer.sys.platform", "win32")
+    monkeypatch.setattr("vcam_desktop.ui.obs_plugin_dialog.sys.platform", "win32")
     monkeypatch.setattr(
         "vcam_desktop.ui.obs_plugin_dialog._path_needs_elevation",
         lambda p: "protected_obs" in str(p),
