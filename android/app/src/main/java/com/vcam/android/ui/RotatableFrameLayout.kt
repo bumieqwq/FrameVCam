@@ -8,10 +8,9 @@ import android.view.View
 import android.widget.FrameLayout
 
 /**
- * Container that supports both:
- * 1) Virtual 90/270 deg rotation with MeasureSpec.EXACTLY (while portrait-locked during live preview), AND
- * 2) Native upright layout (angleDeg = 0) with cutout top margin & IME bottom inset avoidance
- *    so the 2-tab settings panel always sits cleanly above the soft keyboard in portrait & landscape.
+ * Cutout-aware & IME-aware rotatable drawer container backed by ScreenLayoutMath.
+ * Supports portrait, virtual 90/270 deg rotation, native landscape docked keyboard,
+ * and native landscape floating keyboard without clipping or overlapping system cutouts.
  */
 class RotatableFrameLayout @JvmOverloads constructor(
     context: Context,
@@ -20,8 +19,13 @@ class RotatableFrameLayout @JvmOverloads constructor(
 ) : FrameLayout(context, attrs, defStyleAttr) {
 
     private var angleDeg: Int = 0
-    private var topSafeMarginPx: Int = 0
+    private var cutoutInsets: ScreenLayoutMath.InsetsI = ScreenLayoutMath.InsetsI()
+    private var topBarBottomPx: Int = 0
+    private var bottomClearPx: Int = 0
     private var imeBottomInsetPx: Int = 0
+    private var imeVisible: Boolean = false
+    private var lastBounds: ScreenLayoutMath.DrawerBounds? = null
+
     var onOutsideTap: (() -> Unit)? = null
 
     fun setRotationAngle(deg: Int) {
@@ -31,12 +35,29 @@ class RotatableFrameLayout @JvmOverloads constructor(
         requestLayout()
     }
 
-    fun setInsets(topMarginPx: Int, imeBottomPx: Int) {
-        val safeTop = topMarginPx.coerceAtLeast(0)
-        val safeIme = imeBottomPx.coerceAtLeast(0)
-        if (safeTop == topSafeMarginPx && safeIme == imeBottomInsetPx) return
-        topSafeMarginPx = safeTop
+    fun setLayoutMetrics(
+        cutout: ScreenLayoutMath.InsetsI,
+        topBarBottom: Int,
+        bottomClear: Int,
+        imeBottom: Int,
+        isImeVisible: Boolean,
+    ) {
+        val safeTop = topBarBottom.coerceAtLeast(0)
+        val safeBot = bottomClear.coerceAtLeast(0)
+        val safeIme = imeBottom.coerceAtLeast(0)
+        if (cutout == cutoutInsets &&
+            safeTop == topBarBottomPx &&
+            safeBot == bottomClearPx &&
+            safeIme == imeBottomInsetPx &&
+            isImeVisible == imeVisible
+        ) {
+            return
+        }
+        cutoutInsets = cutout
+        topBarBottomPx = safeTop
+        bottomClearPx = safeBot
         imeBottomInsetPx = safeIme
+        imeVisible = isImeVisible
         requestLayout()
     }
 
@@ -59,60 +80,62 @@ class RotatableFrameLayout @JvmOverloads constructor(
             super.onMeasure(widthMeasureSpec, heightMeasureSpec)
             return
         }
-        val dp = resources.displayMetrics.density
         val availW = MeasureSpec.getSize(widthMeasureSpec)
         val availH = MeasureSpec.getSize(heightMeasureSpec)
-
-        if (angleDeg == 90 || angleDeg == 270) {
-            // CRITICAL: Use EXACTLY for landscape width so ScrollView & HorizontalScrollView never collapse
-            val targetW = minOf((availH * 0.72f).toInt(), (460 * dp).toInt()).coerceAtLeast((240 * dp).toInt())
-            val maxH = (availW * 0.86f).toInt().coerceAtLeast((180 * dp).toInt())
-            val childWSpec = MeasureSpec.makeMeasureSpec(targetW, MeasureSpec.EXACTLY)
-            val childHSpec = MeasureSpec.makeMeasureSpec(maxH, MeasureSpec.AT_MOST)
-            child.measure(childWSpec, childHSpec)
-        } else {
-            val isNativeLandscape = availW > availH
-            val maxCardW = if (isNativeLandscape) (520 * dp).toInt() else (420 * dp).toInt()
-            val widthFrac = if (isNativeLandscape) 0.76f else 0.94f
-            val targetW = minOf((availW * widthFrac).toInt(), maxCardW).coerceAtLeast((240 * dp).toInt())
-
-            val bottomPad = if (imeBottomInsetPx > 0) imeBottomInsetPx + (8 * dp).toInt() else (96 * dp).toInt()
-            val topPad = if (imeBottomInsetPx > 0 && isNativeLandscape) (12 * dp).toInt() else topSafeMarginPx
-            val maxH = (availH - topPad - bottomPad).coerceAtLeast((140 * dp).toInt())
-            val childWSpec = MeasureSpec.makeMeasureSpec(targetW, MeasureSpec.EXACTLY)
-            val childHSpec = MeasureSpec.makeMeasureSpec(maxH, MeasureSpec.AT_MOST)
-            child.measure(childWSpec, childHSpec)
-        }
+        val bounds = ScreenLayoutMath.computeDrawerBounds(
+            screenW = availW,
+            screenH = availH,
+            cutout = cutoutInsets,
+            topBarBottom = topBarBottomPx,
+            bottomClearPx = bottomClearPx,
+            imeBottomPx = imeBottomInsetPx,
+            imeVisible = imeVisible,
+            angleDeg = angleDeg,
+            density = resources.displayMetrics.density,
+        )
+        lastBounds = bounds
+        val childWSpec = MeasureSpec.makeMeasureSpec(bounds.targetWidth, MeasureSpec.EXACTLY)
+        val childHSpec = MeasureSpec.makeMeasureSpec(bounds.maxHeight, MeasureSpec.AT_MOST)
+        child.measure(childWSpec, childHSpec)
         setMeasuredDimension(availW, availH)
     }
 
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         if (childCount == 0) return
         val child = getChildAt(0)
-        val dp = resources.displayMetrics.density
         val pw = right - left
         val ph = bottom - top
         val cw = child.measuredWidth
         val ch = child.measuredHeight
+        val bounds = lastBounds ?: ScreenLayoutMath.computeDrawerBounds(
+            screenW = pw,
+            screenH = ph,
+            cutout = cutoutInsets,
+            topBarBottom = topBarBottomPx,
+            bottomClearPx = bottomClearPx,
+            imeBottomPx = imeBottomInsetPx,
+            imeVisible = imeVisible,
+            angleDeg = angleDeg,
+            density = resources.displayMetrics.density,
+        )
+
+        val safeCenterX = (bounds.safeLeft + bounds.safeRight) / 2
+        val safeCenterY = (bounds.safeTop + bounds.safeBottom) / 2
 
         if (angleDeg == 0) {
-            val cl = (pw - cw) / 2
-            val isNativeLandscape = pw > ph
-            val ct = if (imeBottomInsetPx > 0) {
-                val usableBottom = (ph - imeBottomInsetPx - (8 * dp).toInt()).coerceAtLeast(ch)
-                val minTop = if (isNativeLandscape) (10 * dp).toInt() else topSafeMarginPx
-                val centered = minTop + ((usableBottom - minTop - ch) / 2).coerceAtLeast(0)
-                centered.coerceIn((8 * dp).toInt(), (usableBottom - ch).coerceAtLeast((8 * dp).toInt()))
+            val cl = (safeCenterX - cw / 2).coerceIn(bounds.safeLeft, (bounds.safeRight - cw).coerceAtLeast(bounds.safeLeft))
+            val ct = if (bounds.centerVertically) {
+                (safeCenterY - ch / 2).coerceIn(bounds.safeTop, (bounds.safeBottom - ch).coerceAtLeast(bounds.safeTop))
             } else {
-                topSafeMarginPx.coerceAtLeast((8 * dp).toInt())
+                bounds.safeTop.coerceAtMost((bounds.safeBottom - ch).coerceAtLeast(bounds.safeTop))
             }
             child.layout(cl, ct, cl + cw, ct + ch)
             child.pivotX = cw * 0.5f
             child.pivotY = ch * 0.5f
             child.rotation = 0f
         } else {
-            val cl = (pw - cw) / 2
-            val ct = (ph - ch) / 2
+            val cl = safeCenterX - cw / 2
+            val ct = safeCenterY - ch / 2
             child.layout(cl, ct, cl + cw, ct + ch)
             child.pivotX = cw * 0.5f
             child.pivotY = ch * 0.5f

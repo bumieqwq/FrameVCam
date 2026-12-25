@@ -100,4 +100,27 @@ object UiOrientationPolicy {
     fun computeDrawerArrowScreenRotation(drawerExpanded: Boolean): Float {
         return if (drawerExpanded) 180f else 0f
     }
+
+    /**
+     * In native landscape during IP/Port keyboard editing (only ~360dp tall), hide surrounding HUD chrome
+     * (topBar, bottomBar, zoom bar, minimap) so the drawer and floating/docked keyboard never collide.
+     */
+    fun shouldHideChromeForKeyboard(
+        keyboardEditingActive: Boolean,
+        displayRotationDeg: Int,
+    ): Boolean {
+        return keyboardEditingActive && isLandscapeDisplayRotation(displayRotationDeg)
+    }
+
+    /**
+     * Prevents floating soft keyboards (where imeVisible == true but imeBottom == 0) from prematurely
+     * exiting keyboard edit mode.
+     */
+    fun shouldExitKeyboardOnImeHidden(
+        keyboardEditingActive: Boolean,
+        imeWasShownDuringEdit: Boolean,
+        isImeCurrentlyVisible: Boolean,
+    ): Boolean {
+        return keyboardEditingActive && imeWasShownDuringEdit && !isImeCurrentlyVisible
+    }
 }

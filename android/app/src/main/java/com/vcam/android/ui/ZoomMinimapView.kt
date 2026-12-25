@@ -71,6 +71,32 @@ class ZoomMinimapView @JvmOverloads constructor(
     private var downRawY = 0f
     private var startViewX = 0f
     private var startViewY = 0f
+    private var safeDragBounds: ScreenLayoutMath.RectI? = null
+    var hasCustomUserPosition: Boolean = false
+        private set
+
+    fun setSafeDragBounds(bounds: ScreenLayoutMath.RectI) {
+        safeDragBounds = bounds
+        clampCurrentPositionToSafeBounds()
+    }
+
+    fun clampCurrentPositionToSafeBounds() {
+        val b = safeDragBounds ?: return
+        if (width <= 0 || height <= 0) return
+        val maxX = (b.right - width).coerceAtLeast(b.left).toFloat()
+        val maxY = (b.bottom - height).coerceAtLeast(b.top).toFloat()
+        x = x.coerceIn(b.left.toFloat(), maxX)
+        y = y.coerceIn(b.top.toFloat(), maxY)
+    }
+
+    fun applySafePosition(px: Float, py: Float, markCustom: Boolean) {
+        x = px
+        y = py
+        if (markCustom) {
+            hasCustomUserPosition = true
+        }
+        clampCurrentPositionToSafeBounds()
+    }
 
     private val gestureDetector = GestureDetector(
         context,
@@ -251,11 +277,19 @@ class ZoomMinimapView @JvmOverloads constructor(
                     }
                 }
                 if (isDragging) {
-                    val margin = 8f * dp
-                    val maxX = (parentView.width - width - margin).coerceAtLeast(margin)
-                    val maxY = (parentView.height - height - margin).coerceAtLeast(margin)
-                    x = (startViewX + dx).coerceIn(margin, maxX)
-                    y = (startViewY + dy).coerceIn(margin, maxY)
+                    val b = safeDragBounds
+                    if (b != null) {
+                        val maxX = (b.right - width).coerceAtLeast(b.left).toFloat()
+                        val maxY = (b.bottom - height).coerceAtLeast(b.top).toFloat()
+                        x = (startViewX + dx).coerceIn(b.left.toFloat(), maxX)
+                        y = (startViewY + dy).coerceIn(b.top.toFloat(), maxY)
+                    } else {
+                        val margin = 8f * dp
+                        val maxX = (parentView.width - width - margin).coerceAtLeast(margin)
+                        val maxY = (parentView.height - height - margin).coerceAtLeast(margin)
+                        x = (startViewX + dx).coerceIn(margin, maxX)
+                        y = (startViewY + dy).coerceIn(margin, maxY)
+                    }
                 }
                 return true
             }
@@ -268,9 +302,20 @@ class ZoomMinimapView @JvmOverloads constructor(
                     invalidate()
                 }
                 if (isDragging) {
-                    val availW = (parentView.width - width).coerceAtLeast(1)
-                    val availH = (parentView.height - height).coerceAtLeast(1)
-                    onPositionChanged?.invoke((x / availW).coerceIn(0f, 1f), (y / availH).coerceIn(0f, 1f))
+                    hasCustomUserPosition = true
+                    val b = safeDragBounds
+                    if (b != null) {
+                        val availW = (b.width - width).coerceAtLeast(1)
+                        val availH = (b.height - height).coerceAtLeast(1)
+                        onPositionChanged?.invoke(
+                            ((x - b.left) / availW).coerceIn(0f, 1f),
+                            ((y - b.top) / availH).coerceIn(0f, 1f),
+                        )
+                    } else {
+                        val availW = (parentView.width - width).coerceAtLeast(1)
+                        val availH = (parentView.height - height).coerceAtLeast(1)
+                        onPositionChanged?.invoke((x / availW).coerceIn(0f, 1f), (y / availH).coerceIn(0f, 1f))
+                    }
                 }
                 isDragging = false
                 return true

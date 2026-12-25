@@ -12,6 +12,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -29,6 +30,7 @@ import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -52,6 +54,7 @@ import com.vcam.android.databinding.ActivityMainBinding
 import com.vcam.android.net.AdaptiveBitrateController
 import com.vcam.android.net.StreamClient
 import com.vcam.android.protocol.VcamProtocol
+import com.vcam.android.ui.ScreenLayoutMath
 import com.vcam.android.ui.UiOrientationPolicy
 import com.vcam.android.ui.ZoomArcDialView
 import org.json.JSONObject
@@ -66,6 +69,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var streamClient: StreamClient
     private lateinit var orientationTracker: DeviceOrientationTracker
     private lateinit var sensorManager: SensorManager
+    private lateinit var displayManager: DisplayManager
     private val abrController = AdaptiveBitrateController()
 
     private var gyroSensor: Sensor? = null
@@ -107,9 +111,14 @@ class MainActivity : AppCompatActivity() {
 
     // Keyboard orientation follow & cutout-safe inset state
     private var keyboardEditingActive = false
+    private var keyboardChromeHidden = false
     private var imeWasShownDuringEdit = false
+    private var isImeCurrentlyVisible = false
     private var pendingShowImeTarget: EditText? = null
     private var currentImeBottomPx = 0
+    private var currentCutout = ScreenLayoutMath.InsetsI()
+    private var currentStageRect = ScreenLayoutMath.RectI(0, 0, 0, 0)
+    private var lastStatusVisualRect: ScreenLayoutMath.RectI? = null
     private var safeTopInsetPx = 0
     private var safeBottomInsetPx = 0
     private var safeLeftInsetPx = 0
@@ -131,8 +140,29 @@ class MainActivity : AppCompatActivity() {
     }
 
     private val imeDismissRestoreRunnable = Runnable {
-        if (keyboardEditingActive && currentImeBottomPx == 0) {
+        if (UiOrientationPolicy.shouldExitKeyboardOnImeHidden(
+                keyboardEditingActive = keyboardEditingActive,
+                imeWasShownDuringEdit = imeWasShownDuringEdit,
+                isImeCurrentlyVisible = isImeCurrentlyVisible,
+            )
+        ) {
             exitKeyboardEditingMode(hideIme = false)
+        }
+    }
+
+    private val displayListener = object : DisplayManager.DisplayListener {
+        override fun onDisplayAdded(displayId: Int) {}
+        override fun onDisplayRemoved(displayId: Int) {}
+        override fun onDisplayChanged(displayId: Int) {
+            val nextRot = readCurrentDisplayRotationDeg()
+            if (nextRot != currentDisplayRotationDeg) {
+                currentDisplayRotationDeg = nextRot
+                syncPreviewAspectForDisplayRotation()
+                syncKeyboardEditChromeVisibility()
+                applyCurrentUiRotation(immediate = true)
+                updateAdaptiveLayoutGeometry()
+                applyImmersiveSystemBars()
+            }
         }
     }
 
@@ -242,6 +272,7 @@ class MainActivity : AppCompatActivity() {
 
         prefs = PrefsRepository(this)
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
+        displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
         gyroSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
         currentDisplayRotationDeg = readCurrentDisplayRotationDeg()
 
@@ -376,6 +407,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         applyImmersiveSystemBars()
+        displayManager.registerDisplayListener(displayListener, mainHandler)
         orientationTracker.enable()
         updateGyroTrackingState()
         if (cameraPreempted && hasCameraPermission()) {
@@ -385,6 +417,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
+        displayManager.unregisterDisplayListener(displayListener)
         orientationTracker.disable()
         stopGyroTracking()
     }
@@ -400,7 +433,9 @@ class MainActivity : AppCompatActivity() {
         super.onConfigurationChanged(newConfig)
         currentDisplayRotationDeg = readCurrentDisplayRotationDeg()
         syncPreviewAspectForDisplayRotation()
-        applyCurrentUiRotation()
+        syncKeyboardEditChromeVisibility()
+        applyCurrentUiRotation(immediate = true)
+        updateAdaptiveLayoutGeometry()
         applyImmersiveSystemBars()
 
         if (keyboardEditingActive) {
@@ -444,9 +479,41 @@ class MainActivity : AppCompatActivity() {
         } else {
             binding.previewSurface.setAspectRatio(selectedHeight, selectedWidth)
         }
+        updateAdaptiveLayoutGeometry()
     }
 
     // ------------------------------------------------------------------ Keyboard Orientation Follow
+    private fun syncKeyboardEditChromeVisibility() {
+        val hideForKb = UiOrientationPolicy.shouldHideChromeForKeyboard(
+            keyboardEditingActive = keyboardEditingActive,
+            displayRotationDeg = currentDisplayRotationDeg,
+        )
+        if (hideForKb) {
+            keyboardChromeHidden = true
+            binding.topBar.visibility = View.GONE
+            binding.statusPill.visibility = View.GONE
+            binding.bottomHudContainer.visibility = View.GONE
+            binding.btnRestoreHud.visibility = View.GONE
+            binding.zoomMinimap.visibility = View.GONE
+        } else if (keyboardChromeHidden) {
+            keyboardChromeHidden = false
+            if (!hudHidden) {
+                binding.topBar.visibility = View.VISIBLE
+                binding.topBar.alpha = 1f
+                binding.bottomHudContainer.visibility = View.VISIBLE
+                binding.bottomHudContainer.alpha = 1f
+                binding.statusPill.visibility = if (drawerExpanded) View.GONE else View.VISIBLE
+                binding.statusPill.alpha = 1f
+                binding.btnRestoreHud.visibility = View.GONE
+            } else {
+                binding.btnRestoreHud.visibility = View.VISIBLE
+                binding.btnRestoreHud.alpha = 0.65f
+            }
+            updateMinimapVisibility(cameraEngine.currentZoom)
+            binding.rootContainer.post { updateAdaptiveLayoutGeometry() }
+        }
+    }
+
     private fun enterKeyboardEditingMode(target: EditText) {
         if (isStreaming) return
         mainHandler.removeCallbacks(imeDismissRestoreRunnable)
@@ -462,6 +529,9 @@ class MainActivity : AppCompatActivity() {
             pendingShowImeTarget = target
             hideSoftKeyboard()
             requestedOrientation = desired
+        } else {
+            syncKeyboardEditChromeVisibility()
+            updateAdaptiveLayoutGeometry()
         }
     }
 
@@ -492,10 +562,12 @@ class MainActivity : AppCompatActivity() {
         if (hideIme) {
             hideSoftKeyboard()
         }
+        syncKeyboardEditChromeVisibility()
         if (requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_PORTRAIT) {
             requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         } else if (wasActive) {
-            applyCurrentUiRotation()
+            applyCurrentUiRotation(immediate = true)
+            updateAdaptiveLayoutGeometry()
         }
         mainHandler.post { applyImmersiveSystemBars() }
     }
@@ -528,11 +600,12 @@ class MainActivity : AppCompatActivity() {
             animateFadeOut(binding.btnRestoreHud)
             animateFadeIn(binding.topBar)
             animateFadeIn(binding.bottomHudContainer)
-            if (!drawerExpanded) {
+            if (!drawerExpanded && !keyboardChromeHidden) {
                 animateFadeIn(binding.statusPill)
                 binding.statusPill.post { positionStatusPillForOrientation(currentUiIconAngle) }
             }
         }
+        updateMinimapVisibility(cameraEngine.currentZoom)
     }
 
     private fun animateFadeOut(view: View) {
@@ -551,7 +624,7 @@ class MainActivity : AppCompatActivity() {
         view.animate().alpha(1f).setDuration(180L).start()
     }
 
-    private fun positionRestoreHudChip(targetUiAngle: Float) {
+    private fun positionRestoreHudChip(targetUiAngle: Float, immediate: Boolean = false) {
         val dp = resources.displayMetrics.density
         val pw = binding.btnRestoreHud.width.toFloat()
         val ph = binding.btnRestoreHud.height.toFloat()
@@ -585,7 +658,7 @@ class MainActivity : AppCompatActivity() {
         binding.btnRestoreHud.pivotY = ph * 0.5f
         binding.btnRestoreHud.translationX = tx
         binding.btnRestoreHud.translationY = ty
-        animateShortestRotation(binding.btnRestoreHud, deg.toFloat())
+        animateShortestRotation(binding.btnRestoreHud, deg.toFloat(), immediate)
     }
 
     // ------------------------------------------------------------------ Camera Preemption Recovery
@@ -1014,27 +1087,60 @@ class MainActivity : AppCompatActivity() {
         }, 380L)
     }
 
-    private fun restoreMinimapPositionIfSaved() {
-        if (minimapPositionApplied) return
-        val xf = prefs.minimapXFrac
-        val yf = prefs.minimapYFrac
-        if (xf in 0f..1f && yf in 0f..1f && binding.viewfinderHost.width > 0 && binding.zoomMinimap.width > 0) {
-            val availW = (binding.viewfinderHost.width - binding.zoomMinimap.width).coerceAtLeast(1)
-            val availH = (binding.viewfinderHost.height - binding.zoomMinimap.height).coerceAtLeast(1)
-            binding.zoomMinimap.x = xf * availW
-            binding.zoomMinimap.y = yf * availH
+    private fun restoreMinimapPositionIfSaved(safeBounds: ScreenLayoutMath.RectI) {
+        val mw = binding.zoomMinimap.width
+        val mh = binding.zoomMinimap.height
+        if (mw <= 0 || mh <= 0) return
+
+        val dp = resources.displayMetrics.density
+        if (!minimapPositionApplied) {
+            val xf = prefs.minimapXFrac
+            val yf = prefs.minimapYFrac
+            if (xf in 0f..1f && yf in 0f..1f) {
+                val availW = (safeBounds.width - mw).coerceAtLeast(1)
+                val availH = (safeBounds.height - mh).coerceAtLeast(1)
+                binding.zoomMinimap.applySafePosition(
+                    safeBounds.left + xf * availW,
+                    safeBounds.top + yf * availH,
+                    markCustom = true,
+                )
+            } else {
+                val (dx, dy) = ScreenLayoutMath.computeDefaultMinimapOrigin(
+                    safeBounds = safeBounds,
+                    statusPillVisualRect = lastStatusVisualRect,
+                    minimapW = mw,
+                    minimapH = mh,
+                    uiAngleDeg = currentUiIconAngle,
+                    gapPx = (8 * dp).toInt(),
+                )
+                binding.zoomMinimap.applySafePosition(dx.toFloat(), dy.toFloat(), markCustom = false)
+            }
             minimapPositionApplied = true
+        } else if (!binding.zoomMinimap.hasCustomUserPosition) {
+            val (dx, dy) = ScreenLayoutMath.computeDefaultMinimapOrigin(
+                safeBounds = safeBounds,
+                statusPillVisualRect = lastStatusVisualRect,
+                minimapW = mw,
+                minimapH = mh,
+                uiAngleDeg = currentUiIconAngle,
+                gapPx = (8 * dp).toInt(),
+            )
+            binding.zoomMinimap.applySafePosition(dx.toFloat(), dy.toFloat(), markCustom = false)
+        } else {
+            binding.zoomMinimap.clampCurrentPositionToSafeBounds()
         }
     }
 
     private fun updateMinimapVisibility(zoom: Float) {
-        val shouldShow = zoom >= 4.0f && cameraEngine.zoomMax >= 4.0f
-        val shouldHide = zoom < 3.5f
+        val hideForKb = UiOrientationPolicy.shouldHideChromeForKeyboard(keyboardEditingActive, currentDisplayRotationDeg)
+        val suppressMinimap = hideForKb || drawerExpanded || hudHidden
+        val shouldShow = !suppressMinimap && zoom >= 4.0f && cameraEngine.zoomMax >= 4.0f
+        val shouldHide = suppressMinimap || zoom < 3.5f
 
         if (shouldShow) {
             if (binding.zoomMinimap.visibility != View.VISIBLE) {
                 binding.zoomMinimap.visibility = View.VISIBLE
-                binding.zoomMinimap.post { restoreMinimapPositionIfSaved() }
+                binding.zoomMinimap.post { updateAdaptiveLayoutGeometry() }
                 binding.zoomMinimap.getLiveSurfaceTexture()?.let { cameraEngine.setMinimapTexture(it) }
                 updateGyroTrackingState()
             }
@@ -1091,32 +1197,32 @@ class MainActivity : AppCompatActivity() {
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
             val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
 
-            // Honor display cutout always; also clear transient side nav bar when landscape IME is active
-            val leftBar = if (imeVisible) bars.left else 0
-            val rightBar = if (imeVisible) bars.right else 0
-            val topEdge = UiOrientationPolicy.computeCutoutSafeInset(0, cutout.top, (6 * dp).toInt())
-            val bottomEdge = UiOrientationPolicy.computeCutoutSafeInset(0, cutout.bottom, (14 * dp).toInt())
-            val leftEdge = UiOrientationPolicy.computeCutoutSafeInset(leftBar, cutout.left, (10 * dp).toInt())
-            val rightEdge = UiOrientationPolicy.computeCutoutSafeInset(rightBar, cutout.right, (10 * dp).toInt())
-
-            safeTopInsetPx = topEdge
-            safeBottomInsetPx = bottomEdge
-            safeLeftInsetPx = leftEdge
-            safeRightInsetPx = rightEdge
+            currentCutout = ScreenLayoutMath.InsetsI(cutout.left, cutout.top, cutout.right, cutout.bottom)
+            isImeCurrentlyVisible = imeVisible
             currentImeBottomPx = if (imeVisible) ime.bottom else 0
 
-            binding.topBar.setPadding(leftEdge, topEdge, rightEdge, (10 * dp).toInt())
+            val transientBars = if (imeVisible) {
+                ScreenLayoutMath.InsetsI(bars.left, 0, bars.right, 0)
+            } else {
+                ScreenLayoutMath.InsetsI()
+            }
+            val topPad = ScreenLayoutMath.computeTopBarSafePadding(currentCutout, transientBars, dp)
+            val bottomEdge = UiOrientationPolicy.computeCutoutSafeInset(0, cutout.bottom, (14 * dp).toInt())
+
+            safeTopInsetPx = topPad.top
+            safeBottomInsetPx = bottomEdge
+            safeLeftInsetPx = topPad.left
+            safeRightInsetPx = topPad.right
+
+            binding.topBar.setPadding(topPad.left, topPad.top, topPad.right, topPad.bottom)
             binding.bottomBar.setPadding(
-                maxOf((32 * dp).toInt(), leftEdge + (12 * dp).toInt()),
-                (2 * dp).toInt(),
-                maxOf((32 * dp).toInt(), rightEdge + (12 * dp).toInt()),
+                maxOf((32 * dp).toInt(), topPad.left + (12 * dp).toInt()),
+                (4 * dp).toInt(),
+                maxOf((32 * dp).toInt(), topPad.right + (12 * dp).toInt()),
                 bottomEdge,
             )
 
-            val drawerTop = topEdge + (54 * dp).toInt()
-            binding.drawerRotator.setInsets(drawerTop, currentImeBottomPx)
-
-            positionStatusPillForOrientation(currentUiIconAngle)
+            updateAdaptiveLayoutGeometry()
             positionRestoreHudChip(currentUiIconAngle)
 
             if (imeVisible) {
@@ -1134,6 +1240,90 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             insets
+        }
+    }
+
+    /**
+     * Recomputes all cutout-safe & anti-straddle geometry via ScreenLayoutMath:
+     * viewfinderStage, drawerRotator, statusPill, and zoomMinimap safe drag/default bounds.
+     */
+    private fun updateAdaptiveLayoutGeometry(immediateRotation: Boolean = false) {
+        val rootW = binding.rootContainer.width
+        val rootH = binding.rootContainer.height
+        if (rootW <= 0 || rootH <= 0) return
+
+        val dp = resources.displayMetrics.density
+        val topBarBottom = if (binding.topBar.height > 0) {
+            binding.topBar.bottom
+        } else {
+            safeTopInsetPx + (48 * dp).toInt()
+        }
+        val bottomBarHeight = if (binding.bottomBar.height > 0) {
+            binding.bottomBar.height
+        } else {
+            safeBottomInsetPx + (74 * dp).toInt()
+        }
+        val bottomBarTop = (rootH - bottomBarHeight).coerceAtLeast(topBarBottom + 1)
+
+        val isNativeLand = UiOrientationPolicy.isLandscapeDisplayRotation(currentDisplayRotationDeg)
+        val ratioW = if (isNativeLand) selectedWidth else selectedHeight
+        val ratioH = if (isNativeLand) selectedHeight else selectedWidth
+
+        val stage = ScreenLayoutMath.computeViewfinderStage(
+            screenW = rootW,
+            screenH = rootH,
+            topBarBottom = topBarBottom,
+            bottomBarTop = bottomBarTop,
+            ratioW = ratioW,
+            ratioH = ratioH,
+        )
+        currentStageRect = stage.rect
+
+        val stageLp = binding.viewfinderStage.layoutParams as FrameLayout.LayoutParams
+        if (stageLp.width != stage.rect.width ||
+            stageLp.height != stage.rect.height ||
+            stageLp.leftMargin != stage.rect.left ||
+            stageLp.topMargin != stage.rect.top
+        ) {
+            stageLp.width = stage.rect.width
+            stageLp.height = stage.rect.height
+            stageLp.leftMargin = stage.rect.left
+            stageLp.topMargin = stage.rect.top
+            binding.viewfinderStage.layoutParams = stageLp
+        }
+
+        val bottomAvoidTop = if (!hudHidden && binding.bottomHudContainer.height > 0) {
+            binding.bottomHudContainer.top
+        } else {
+            bottomBarTop
+        }
+
+        binding.drawerRotator.setLayoutMetrics(
+            cutout = currentCutout,
+            topBarBottom = topBarBottom,
+            bottomClear = (rootH - bottomBarTop).coerceAtLeast(0),
+            imeBottom = currentImeBottomPx,
+            isImeVisible = isImeCurrentlyVisible || keyboardEditingActive,
+        )
+
+        positionStatusPillForOrientation(currentUiIconAngle, immediateRotation)
+
+        val mw = binding.zoomMinimap.width.takeIf { it > 0 } ?: (96 * dp).toInt()
+        val mh = binding.zoomMinimap.height.takeIf { it > 0 } ?: (170 * dp).toInt()
+        val minimapBounds = ScreenLayoutMath.computeMinimapSafeBounds(
+            screenW = rootW,
+            screenH = rootH,
+            stageRect = currentStageRect,
+            topBarBottom = topBarBottom,
+            bottomAvoidTop = bottomAvoidTop,
+            cutout = currentCutout,
+            minimapW = mw,
+            minimapH = mh,
+            marginPx = (8 * dp).toInt(),
+        )
+        binding.zoomMinimap.setSafeDragBounds(minimapBounds)
+        if (binding.zoomMinimap.visibility == View.VISIBLE) {
+            restoreMinimapPositionIfSaved(minimapBounds)
         }
     }
 
@@ -1353,11 +1543,14 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupTextureView() {
         binding.rootContainer.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-            positionStatusPillForOrientation(currentUiIconAngle)
+            updateAdaptiveLayoutGeometry()
             positionRestoreHudChip(currentUiIconAngle)
         }
         binding.topBar.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-            positionStatusPillForOrientation(currentUiIconAngle)
+            updateAdaptiveLayoutGeometry()
+        }
+        binding.bottomHudContainer.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            updateAdaptiveLayoutGeometry()
         }
         binding.statusPill.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             positionStatusPillForOrientation(currentUiIconAngle)
@@ -1400,7 +1593,7 @@ class MainActivity : AppCompatActivity() {
         return rotationMode == "auto" || manualUiRotate
     }
 
-    private fun applyCurrentUiRotation() {
+    private fun applyCurrentUiRotation(immediate: Boolean = false) {
         syncActivityOrientationForKeyboard()
 
         val targetUiAngle = UiOrientationPolicy.computeResidualUiAngle(
@@ -1427,11 +1620,11 @@ class MainActivity : AppCompatActivity() {
             addAll(zoomChipViews)
         }
         for (view in rotatableViews) {
-            animateShortestRotation(view, targetUiAngle)
+            animateShortestRotation(view, targetUiAngle, immediate)
         }
-        updateDrawerArrowDirection()
-        positionStatusPillForOrientation(targetUiAngle)
-        positionRestoreHudChip(targetUiAngle)
+        updateDrawerArrowDirection(immediate)
+        updateAdaptiveLayoutGeometry(immediateRotation = immediate)
+        positionRestoreHudChip(targetUiAngle, immediate)
         binding.zoomArcDial.labelRotationDeg = targetUiAngle
         binding.zoomMinimap.setBadgeRotation(targetUiAngle)
 
@@ -1441,52 +1634,59 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Positions the unified flat obsidian telemetry strip cleanly beneath topBar in portrait
-     * and anchors it to the physical top-left of landscape orientations with cutout-safe margins.
+     * Positions the unified flat obsidian telemetry strip strictly inside the HUD-clear,
+     * cutout-safe viewfinder region via ScreenLayoutMath.
      */
-    private fun positionStatusPillForOrientation(targetUiAngle: Float) {
-        val hostW = binding.rootContainer.width.toFloat()
-        val hostH = binding.rootContainer.height.toFloat()
-        val pw = binding.statusPill.width.toFloat()
-        val ph = binding.statusPill.height.toFloat()
-        if (hostW <= 0f || hostH <= 0f || pw <= 0f || ph <= 0f) return
+    private fun positionStatusPillForOrientation(targetUiAngle: Float, immediate: Boolean = false) {
+        val hostW = binding.rootContainer.width
+        val hostH = binding.rootContainer.height
+        val pw = binding.statusPill.width
+        val ph = binding.statusPill.height
+        if (hostW <= 0 || hostH <= 0 || pw <= 0 || ph <= 0) return
 
         val dp = resources.displayMetrics.density
-        val m = 12f * dp
-        val topClear = maxOf(binding.topBar.bottom + 6f * dp, safeTopInsetPx + 58f * dp)
-        val bottomClear = (safeBottomInsetPx + 126f * dp).coerceAtLeast(130f * dp)
-        val deg = ((targetUiAngle.toInt() % 360) + 360) % 360
-        val tx: Float
-        val ty: Float
-        when (deg) {
-            90 -> {
-                tx = hostW - maxOf(m, safeRightInsetPx.toFloat()) - (pw + ph) * 0.5f
-                ty = topClear + (pw - ph) * 0.5f
-            }
-            270 -> {
-                tx = maxOf(m, safeLeftInsetPx.toFloat()) + (ph - pw) * 0.5f
-                ty = hostH - bottomClear - (pw + ph) * 0.5f
-            }
-            180 -> {
-                tx = (hostW - pw) * 0.5f
-                ty = hostH - bottomClear - ph
-            }
-            else -> {
-                tx = (hostW - pw) * 0.5f
-                ty = topClear
-            }
+        val topBarBottom = if (binding.topBar.height > 0) binding.topBar.bottom else safeTopInsetPx + (48 * dp).toInt()
+        val bottomAvoidTop = if (!hudHidden && binding.bottomHudContainer.height > 0) {
+            binding.bottomHudContainer.top
+        } else {
+            hostH - safeBottomInsetPx - (72 * dp).toInt()
         }
+        val stage = if (currentStageRect.width > 0) currentStageRect else ScreenLayoutMath.RectI(0, 0, hostW, hostH)
+
+        val placement = ScreenLayoutMath.computeStatusPillAnchor(
+            screenW = hostW,
+            screenH = hostH,
+            stageRect = stage,
+            topBarBottom = topBarBottom,
+            bottomAvoidTop = bottomAvoidTop,
+            cutout = currentCutout,
+            pillW = pw,
+            pillH = ph,
+            uiAngleDeg = targetUiAngle,
+            marginPx = (10 * dp).toInt(),
+        )
+        lastStatusVisualRect = placement.visualRect
+
+        val deg = ((targetUiAngle.toInt() % 360) + 360) % 360
         binding.statusPill.pivotX = pw * 0.5f
         binding.statusPill.pivotY = ph * 0.5f
-        binding.statusPill.translationX = tx
-        binding.statusPill.translationY = ty
-        animateShortestRotation(binding.statusPill, deg.toFloat())
+        binding.statusPill.translationX = placement.translationX
+        binding.statusPill.translationY = placement.translationY
+        animateShortestRotation(binding.statusPill, deg.toFloat(), immediate)
     }
 
-    private fun animateShortestRotation(view: View, targetDeg: Float) {
+    private fun animateShortestRotation(view: View, targetDeg: Float, immediate: Boolean = false) {
+        view.animate().cancel()
+        if (immediate) {
+            view.rotation = targetDeg
+            return
+        }
         val current = view.rotation
         val delta = ((targetDeg - current) % 360f + 540f) % 360f - 180f
-        if (abs(delta) < 0.5f) return
+        if (abs(delta) < 0.5f) {
+            view.rotation = targetDeg
+            return
+        }
         view.animate().rotation(current + delta).setDuration(220L).start()
     }
 
@@ -1978,8 +2178,9 @@ class MainActivity : AppCompatActivity() {
             exitKeyboardEditingMode(hideIme = true)
         }
         binding.drawerRotator.visibility = if (expanded) View.VISIBLE else View.GONE
-        binding.statusPill.visibility = if (expanded || hudHidden) View.GONE else View.VISIBLE
+        binding.statusPill.visibility = if (expanded || hudHidden || keyboardChromeHidden) View.GONE else View.VISIBLE
         updateDrawerArrowDirection()
+        updateMinimapVisibility(cameraEngine.currentZoom)
         if (expanded) {
             binding.drawerScroll.post {
                 binding.llTransportPills.updateScrollHints()
@@ -1990,7 +2191,7 @@ class MainActivity : AppCompatActivity() {
                 binding.llCodecPills.updateScrollHints()
             }
         }
-        if (!expanded && !hudHidden) {
+        if (!expanded && !hudHidden && !keyboardChromeHidden) {
             binding.statusPill.post { positionStatusPillForOrientation(currentUiIconAngle) }
         }
         if (expanded && zoomDialOpen) {
@@ -1998,9 +2199,9 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun updateDrawerArrowDirection() {
+    private fun updateDrawerArrowDirection(immediate: Boolean = false) {
         val targetRot = UiOrientationPolicy.computeDrawerArrowScreenRotation(drawerExpanded)
-        animateShortestRotation(binding.ivDrawerArrow, targetRot)
+        animateShortestRotation(binding.ivDrawerArrow, targetRot, immediate)
     }
 
     private fun updateSpecPillText() {
@@ -2016,7 +2217,7 @@ class MainActivity : AppCompatActivity() {
         val protoColor = when {
             isStreaming && streamClient.activeTransport == "udp" -> R.color.vcam_success
             isStreaming -> R.color.vcam_accent
-            else -> R.color.vcam_text_muted
+            else -> R.color.vcam_text_secondary
         }
         binding.tvTransportTag.setTextColor(ContextCompat.getColor(this, protoColor))
 
@@ -2026,31 +2227,33 @@ class MainActivity : AppCompatActivity() {
         val tagLp = binding.tvTransportTag.layoutParams as LinearLayout.LayoutParams
         val arrowLp = binding.ivDrawerArrow.layoutParams as LinearLayout.LayoutParams
         if (isLandscapeUi) {
-            // Borderless landscape: compact rotated 2-line spec + inward-facing arrow inside topBar black band
+            // Ultra-compact 3-line block (<= 30dp rotated height) + 13dp inward arrow -> stays strictly within 44dp topBarRow!
             binding.btnDrawerToggle.orientation = LinearLayout.VERTICAL
-            binding.btnDrawerToggle.setPadding((8 * dp).toInt(), (0 * dp).toInt(), (8 * dp).toInt(), (0 * dp).toInt())
+            binding.btnDrawerToggle.setPadding((6 * dp).toInt(), 0, (6 * dp).toInt(), 0)
             binding.llSpecText.orientation = LinearLayout.VERTICAL
-            slotLp.width = (88 * dp).toInt()
-            slotLp.height = (54 * dp).toInt()
-            binding.tvTransportTag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
+            slotLp.width = (42 * dp).toInt()
+            slotLp.height = (30 * dp).toInt()
+            binding.tvTransportTag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 7.5f)
             tagLp.marginEnd = 0
             tagLp.bottomMargin = 0
-            binding.tvSpecPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-            binding.tvSpecPill.text = "$label·${selectedFps}f"
+            binding.tvSpecPill.maxLines = 2
+            binding.tvSpecPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
+            binding.tvSpecPill.text = "$label\n${selectedFps}f"
             arrowLp.marginStart = 0
-            arrowLp.topMargin = (1 * dp).toInt()
-            arrowLp.width = (15 * dp).toInt()
-            arrowLp.height = (15 * dp).toInt()
+            arrowLp.topMargin = 0
+            arrowLp.width = (13 * dp).toInt()
+            arrowLp.height = (13 * dp).toInt()
         } else {
             // Borderless portrait: crisp horizontal typography + trailing chevron
             binding.btnDrawerToggle.orientation = LinearLayout.HORIZONTAL
-            binding.btnDrawerToggle.setPadding((12 * dp).toInt(), (6 * dp).toInt(), (12 * dp).toInt(), (6 * dp).toInt())
+            binding.btnDrawerToggle.setPadding((12 * dp).toInt(), (4 * dp).toInt(), (12 * dp).toInt(), (4 * dp).toInt())
             binding.llSpecText.orientation = LinearLayout.HORIZONTAL
             slotLp.width = LinearLayout.LayoutParams.WRAP_CONTENT
             slotLp.height = LinearLayout.LayoutParams.WRAP_CONTENT
             binding.tvTransportTag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             tagLp.marginEnd = (6 * dp).toInt()
             tagLp.bottomMargin = 0
+            binding.tvSpecPill.maxLines = 1
             binding.tvSpecPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             binding.tvSpecPill.text = "$label · ${selectedFps}f"
             arrowLp.marginStart = (4 * dp).toInt()
