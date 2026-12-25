@@ -153,3 +153,45 @@ def test_gate_l3_linux_packaging_metadata_and_lf_invariants() -> None:
     for lf in lf_files:
         assert lf.is_file(), f"Missing LF script: {lf}"
         assert b"\r\n" not in lf.read_bytes(), f"CRLF detected in {lf}"
+
+
+def test_gate_l5_flatpak_manifests_minimal_sandbox_and_obs_addon() -> None:
+    fp_dir = REPO_ROOT / "packaging" / "flatpak"
+    app_yml = fp_dir / "io.github.bumieqwq.FrameVCam.yml"
+    obs_yml = fp_dir / "com.obsproject.Studio.Plugin.FrameVCam.yml"
+    obs_meta = fp_dir / "com.obsproject.Studio.Plugin.FrameVCam.metainfo.xml"
+    gen_sh = fp_dir / "generate_offline_sources.sh"
+
+    for p in (app_yml, obs_yml, obs_meta, gen_sh):
+        assert p.is_file(), f"Missing Flatpak file: {p}"
+
+    app_lines = [
+        ln.strip()
+        for ln in app_yml.read_text(encoding="utf-8").splitlines()
+        if ln.strip() and not ln.strip().startswith("#")
+    ]
+    app_text = "\n".join(app_lines)
+    assert "id: io.github.bumieqwq.FrameVCam" in app_text
+    assert "base: io.qt.PySide.BaseApp" in app_text
+    assert "BASEAPP_REMOVE_WEBENGINE" in app_text
+    # Enforce minimal sandbox permissions (PipeWire + host ADB TCP 5037, zero --device=all / --filesystem=host)
+    assert "--socket=wayland" in app_text
+    assert "--socket=fallback-x11" in app_text
+    assert "--share=ipc" in app_text
+    assert "--share=network" in app_text
+    assert "--filesystem=xdg-run/pipewire-0" in app_text
+    assert "--device=all" not in app_text
+    assert "--filesystem=host" not in app_text
+    assert "THIRD_PARTY_NOTICES.md" in app_text
+
+    obs_text = obs_yml.read_text(encoding="utf-8")
+    assert "id: com.obsproject.Studio.Plugin.FrameVCam" in obs_text
+    assert "build-extension: true" in obs_text
+    assert "vcam-obs-plugin" in obs_text
+
+    obs_root = ET.parse(obs_meta).getroot()
+    assert obs_root.attrib.get("type") == "addon"
+    assert obs_root.findtext("extends") == "com.obsproject.Studio"
+    assert obs_root.findtext("project_license") == "GPL-3.0-or-later"
+
+    assert b"\r\n" not in gen_sh.read_bytes(), "CRLF detected in generate_offline_sources.sh"

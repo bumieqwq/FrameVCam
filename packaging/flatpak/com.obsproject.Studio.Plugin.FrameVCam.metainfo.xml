@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="addon">
+  <id>com.obsproject.Studio.Plugin.FrameVCam</id>
+  <extends>com.obsproject.Studio</extends>
+  <name>FrameVCam Direct (Shared Memory)</name>
+  <summary>Low-latency Rust shared-memory video source plugin for FrameVCam</summary>
+  <summary xml:lang="zh-CN">FrameVCam 毫秒级低延迟共享内存 OBS 原生视频源插件</summary>
+  <metadata_license>FSFAP</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <url type="homepage">https://github.com/bumieqwq/FrameVCam</url>
+  <url type="bugtracker">https://github.com/bumieqwq/FrameVCam/issues</url>
+</component>

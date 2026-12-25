@@ -1,0 +1,57 @@
+id: io.github.bumieqwq.FrameVCam
+runtime: org.kde.Platform
+runtime-version: '6.8'
+sdk: org.kde.Sdk
+base: io.qt.PySide.BaseApp
+base-version: '6.8'
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+command: framevcam
+rename-desktop-file: io.github.bumieqwq.FrameVCam.desktop
+rename-appdata-file: io.github.bumieqwq.FrameVCam.metainfo.xml
+rename-icon: io.github.bumieqwq.FrameVCam
+
+finish-args:
+  # Display: native Wayland with X11 fallback + shared MIT-SHM / OBS /dev/shm IPC
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --share=ipc
+  - --device=dri
+  # Network: Wi-Fi QR streaming + host ADB reverse tunnel via 127.0.0.1:5037 (no --device=all needed!)
+  - --share=network
+  # Rootless native PipeWire Video/Source virtual camera (works under Secure Boot & immutable distros)
+  - --filesystem=xdg-run/pipewire-0
+
+build-options:
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    BASEAPP_REMOVE_WEBENGINE: '1'
+    CARGO_HOME: /run/build/framevcam/cargo
+
+cleanup-commands:
+  - /app/cleanup-BaseApp.sh
+
+modules:
+  # Offline Python wheels (numpy, Pillow, av, qrcode, pyvirtualcam, maturin)
+  # Generate with: ./packaging/flatpak/generate_offline_sources.sh
+  - python3-deps.json
+
+  - name: framevcam
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --offline -p vcam-obs-plugin
+      - maturin build --release --offline --interpreter /usr/bin/python3 -m crates/vcam-core-py/Cargo.toml --out target/wheels
+      - pip3 install --verbose --exists-action=i --no-index --find-links=target/wheels --prefix=${FLATPAK_DEST} --no-build-isolation --no-deps target/wheels/vcam_core-*.whl
+      - pip3 install --verbose --exists-action=i --no-index --prefix=${FLATPAK_DEST} --no-build-isolation --no-deps ./desktop
+      - install -Dm755 target/release/libvcam_obs.so ${FLATPAK_DEST}/lib/framevcam/plugins/libvcam_obs.so
+      - ln -sf vcam-desktop ${FLATPAK_DEST}/bin/framevcam
+      - install -Dm644 packaging/linux/io.github.bumieqwq.FrameVCam.desktop ${FLATPAK_DEST}/share/applications/io.github.bumieqwq.FrameVCam.desktop
+      - install -Dm644 packaging/linux/io.github.bumieqwq.FrameVCam.metainfo.xml ${FLATPAK_DEST}/share/metainfo/io.github.bumieqwq.FrameVCam.metainfo.xml
+      - install -Dm644 packaging/linux/icons/io.github.bumieqwq.FrameVCam.svg ${FLATPAK_DEST}/share/icons/hicolor/scalable/apps/io.github.bumieqwq.FrameVCam.svg
+      - install -Dm644 packaging/linux/icons/io.github.bumieqwq.FrameVCam.png ${FLATPAK_DEST}/share/icons/hicolor/256x256/apps/io.github.bumieqwq.FrameVCam.png
+      - install -Dm644 LICENSE ${FLATPAK_DEST}/share/licenses/framevcam/LICENSE
+      - install -Dm644 THIRD_PARTY_NOTICES.md ${FLATPAK_DEST}/share/licenses/framevcam/THIRD_PARTY_NOTICES.md
+    sources:
+      - type: dir
+        path: ../..
+      - cargo-sources.json

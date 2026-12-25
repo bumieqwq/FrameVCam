@@ -1,0 +1,30 @@
+id: com.obsproject.Studio.Plugin.FrameVCam
+branch: stable
+runtime: com.obsproject.Studio
+runtime-version: stable
+sdk: org.kde.Sdk//6.8
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+build-extension: true
+separate-locales: false
+appstream-compose: false
+
+build-options:
+  prefix: /app/plugins/FrameVCam
+  append-path: /usr/lib/sdk/rust-stable/bin
+  env:
+    CARGO_HOME: /run/build/vcam-obs-plugin/cargo
+
+modules:
+  - name: vcam-obs-plugin
+    buildsystem: simple
+    build-commands:
+      - cargo build --release --offline -p vcam-obs-plugin
+      - install -Dm755 target/release/libvcam_obs.so ${FLATPAK_DEST}/lib/obs-plugins/vcam_obs.so
+      - install -Dm644 packaging/flatpak/com.obsproject.Studio.Plugin.FrameVCam.metainfo.xml ${FLATPAK_DEST}/share/metainfo/com.obsproject.Studio.Plugin.FrameVCam.metainfo.xml
+      - install -Dm644 LICENSE ${FLATPAK_DEST}/share/licenses/vcam-obs-plugin/LICENSE
+      - install -Dm644 THIRD_PARTY_NOTICES.md ${FLATPAK_DEST}/share/licenses/vcam-obs-plugin/THIRD_PARTY_NOTICES.md
+    sources:
+      - type: dir
+        path: ../..
+      - cargo-sources.json
