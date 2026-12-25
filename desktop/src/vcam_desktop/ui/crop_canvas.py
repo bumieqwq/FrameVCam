@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QWidget
 
 from vcam_desktop.media.pipeline import MIN_CROP_FRACTION, CropRect
 from vcam_desktop.ui.icons import load_pixmap
+from vcam_desktop.ui.theme import PALETTE, RADIUS
 
 ASPECT_RATIOS: dict[str, float | None] = {
     "match_input": None,   # dynamically resolved from source frame size (100% full input)
@@ -43,6 +44,12 @@ class CropCanvas(QWidget):
         self._out_target_size: tuple[int, int] = (1280, 720)
         self._last_edit_frame_size: tuple[int, int] | None = None
         self._pending_maximize_crop: bool = False
+
+        # Optional minimal Theater Mode HUD overlay (top-right inside canvas)
+        self._hud_visible: bool = False
+        self._hud_text: str = ""
+        self._hud_level: str = "idle"
+        self._last_badge_rect = QRectF()
 
         # Drag interaction state
         self._drag_mode: str | None = None  # "move" or handle id ("tl","t","tr","r","br","b","bl","l")
@@ -108,6 +115,13 @@ class CropCanvas(QWidget):
         self._preview_output_only = enabled
         self._drag_mode = None
         self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.update()
+
+    def set_hud_overlay(self, visible: bool, text: str = "", level: str = "idle") -> None:
+        """Toggle minimal floating HUD badge (used when Inspector is collapsed in Theater Mode)."""
+        self._hud_visible = bool(visible)
+        self._hud_text = text
+        self._hud_level = level
         self.update()
 
     def set_aspect_mode(self, mode: str, adjust_now: bool = True) -> None:
@@ -373,36 +387,70 @@ class CropCanvas(QWidget):
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.fillRect(self.rect(), QColor("#060B16"))
+        painter.fillRect(self.rect(), QColor(PALETTE["bg_canvas"]))
 
         if self._qimage is None or self._qimage.isNull():
             self._image_rect = QRectF()
+            self._last_badge_rect = QRectF()
             self._paint_empty_state(painter)
-            painter.end()
-            return
-
-        self._image_rect = self._compute_image_rect()
-        painter.drawImage(self._image_rect, self._qimage)
-
-        if not self._preview_output_only:
-            self._paint_crop_overlay(painter, self._image_rect)
         else:
-            self._paint_badge(
-                painter,
-                QPointF(self._image_rect.left() + 10, self._image_rect.top() + 10),
-                f"虚拟摄像头输出预览 {self._out_target_size[0]}x{self._out_target_size[1]}",
-                QColor("#16A34A"),
-            )
+            self._image_rect = self._compute_image_rect()
+            painter.drawImage(self._image_rect, self._qimage)
+
+            if not self._preview_output_only:
+                self._paint_crop_overlay(painter, self._image_rect)
+            else:
+                self._last_badge_rect = self._paint_badge(
+                    painter,
+                    QPointF(self._image_rect.left() + 8, self._image_rect.top() + 8),
+                    f"输出预览 {self._out_target_size[0]}x{self._out_target_size[1]}",
+                    bg=QColor(PALETTE["live_bg"]),
+                    border=QColor(PALETTE["live_border"]),
+                    fg=QColor(PALETTE["live_text"]),
+                    bounds=self._image_rect,
+                )
+
+        if self._hud_visible and self._hud_text:
+            self._paint_hud_overlay(painter)
 
         painter.end()
+
+    def _paint_hud_overlay(self, painter: QPainter) -> None:
+        color_map = {
+            "ok": (PALETTE["live_bg"], PALETTE["live_border"], PALETTE["live_text"]),
+            "warn": (PALETTE["warn_bg"], PALETTE["warn_border"], PALETTE["warn_text"]),
+            "idle": (PALETTE["bg_elevated"], PALETTE["border_control"], PALETTE["text_secondary"]),
+        }
+        bg_hex, border_hex, fg_hex = color_map.get(self._hud_level, color_map["idle"])
+        font = QFont(self.font())
+        font.setPointSize(9)
+        font.setBold(True)
+        painter.setFont(font)
+        fm = painter.fontMetrics()
+        tw = fm.horizontalAdvance(self._hud_text) + 16
+        if not self._image_rect.isEmpty():
+            pos = QPointF(max(self._image_rect.left() + 14.0, self._image_rect.right() - tw - 14.0), self._image_rect.top() + 8.0)
+            bounds = self._image_rect
+        else:
+            pos = QPointF(max(12.0, self.width() - tw - 12.0), 12.0)
+            bounds = QRectF(self.rect())
+        self._paint_badge(
+            painter,
+            pos,
+            self._hud_text,
+            bg=QColor(bg_hex),
+            border=QColor(border_hex),
+            fg=QColor(fg_hex),
+            bounds=bounds,
+        )
 
     def _paint_empty_state(self, painter: QPainter) -> None:
         cx = self.width() * 0.5
         cy = self.height() * 0.5
-        pm = load_pixmap("videocam-off-outline", "#475569", 48)
-        painter.drawPixmap(int(cx - 24), int(cy - 54), pm)
+        pm = load_pixmap("videocam-off-outline", PALETTE["border_hover"], 44)
+        painter.drawPixmap(int(cx - 22), int(cy - 52), pm)
 
-        painter.setPen(QColor("#94A3B8"))
+        painter.setPen(QColor(PALETTE["text_secondary"]))
         title_font = QFont(self.font())
         title_font.setPointSize(11)
         title_font.setBold(True)
@@ -410,17 +458,17 @@ class CropCanvas(QWidget):
         painter.drawText(
             QRectF(20, cy + 4, self.width() - 40, 26),
             Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
-            "等待手机无线画面接入",
+            "等待手机画面接入",
         )
 
-        painter.setPen(QColor("#64748B"))
+        painter.setPen(QColor(PALETTE["text_muted"]))
         sub_font = QFont(self.font())
         sub_font.setPointSize(9)
         painter.setFont(sub_font)
         painter.drawText(
             QRectF(20, cy + 32, self.width() - 40, 44),
             Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
-            "点击顶部“启动监听”，在手机端输入 IP:端口 或扫码连接\n也可点击右侧“启动本地模拟推流”直接测试裁剪框",
+            "点击顶部「启动监听」，在手机端输入地址或扫码连接\n也可在右侧「高级」页点击「本地模拟推流」测试裁剪框",
         )
 
     def _paint_crop_overlay(self, painter: QPainter, img_rect: QRectF) -> None:
@@ -432,11 +480,11 @@ class CropCanvas(QWidget):
         mask_region = outer.subtracted(inner)
         painter.save()
         painter.setClipRegion(mask_region)
-        painter.fillRect(img_rect, QColor(0, 0, 0, 155))
+        painter.fillRect(img_rect, QColor(0, 0, 0, 160))
         painter.restore()
 
         # Subtle rule-of-thirds grid inside crop box
-        grid_pen = QPen(QColor(255, 255, 255, 55), 1.0, Qt.PenStyle.DashLine)
+        grid_pen = QPen(QColor(255, 255, 255, 48), 1.0, Qt.PenStyle.DashLine)
         painter.setPen(grid_pen)
         for frac in (1.0 / 3.0, 2.0 / 3.0):
             gx = crop_r.left() + crop_r.width() * frac
@@ -444,44 +492,88 @@ class CropCanvas(QWidget):
             painter.drawLine(QPointF(gx, crop_r.top()), QPointF(gx, crop_r.bottom()))
             painter.drawLine(QPointF(crop_r.left(), gy), QPointF(crop_r.right(), gy))
 
-        # Highlight border
-        border_pen = QPen(QColor("#38BDF8"), 2.0)
+        # Crisp highlight border
+        border_pen = QPen(QColor(PALETTE["accent"]), 1.8)
         painter.setPen(border_pen)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRect(crop_r)
 
         # 8 resize handles
-        painter.setPen(QPen(QColor("#0F172A"), 1.5))
-        painter.setBrush(QBrush(QColor("#F8FAFC")))
+        painter.setPen(QPen(QColor(PALETTE["bg_surface"]), 1.5))
+        painter.setBrush(QBrush(QColor(PALETTE["text_primary"])))
         for pt in self._handle_points(crop_r).values():
-            painter.drawEllipse(pt, HANDLE_RADIUS, HANDLE_RADIUS)
+            painter.drawEllipse(pt, HANDLE_RADIUS - 0.5, HANDLE_RADIUS - 0.5)
 
-        # Crop pixel size indicator badge (uses true logical source dimensions even when 4K Edit preview is capped)
+        # Crop pixel size indicator badge (clamped cleanly inside img_rect so it never clips)
         src = self._active_source_size()
         if src is not None:
             src_w, src_h = src
             x0, y0, x1, y1 = self._crop.to_pixel_box(src_w, src_h)
             cw, ch = x1 - x0, y1 - y0
             low_res = cw < self._out_target_size[0] * 0.5 or ch < self._out_target_size[1] * 0.5
-            label = f"选框 {cw}x{ch}px" + (" (偏小可能模糊)" if low_res else "")
-            bg = QColor("#D97706") if low_res else QColor("#0284C7")
+            label = f"选框 {cw}x{ch}px" + (" · 偏小" if low_res else "")
+            if low_res:
+                bg = QColor(PALETTE["warn_bg"])
+                bd = QColor(PALETTE["warn_border"])
+                fg = QColor(PALETTE["warn_text"])
+            else:
+                bg = QColor(PALETTE["accent_subtle_bg"])
+                bd = QColor(PALETTE["accent_subtle_border"])
+                fg = QColor(PALETTE["text_primary"])
             badge_pos = QPointF(
                 max(img_rect.left() + 6, crop_r.left() + 6),
                 max(img_rect.top() + 6, crop_r.top() + 6),
             )
-            self._paint_badge(painter, badge_pos, label, bg)
+            self._last_badge_rect = self._paint_badge(
+                painter,
+                badge_pos,
+                label,
+                bg=bg,
+                border=bd,
+                fg=fg,
+                bounds=img_rect,
+            )
 
-    def _paint_badge(self, painter: QPainter, pos: QPointF, text: str, bg: QColor) -> None:
+    def _compute_badge_rect(
+        self,
+        pos: QPointF,
+        text_width: float,
+        text_height: float,
+        bounds: QRectF | None = None,
+    ) -> QRectF:
+        tw = text_width + 14.0
+        th = text_height + 8.0
+        x = pos.x()
+        y = pos.y()
+        if bounds is not None and not bounds.isEmpty():
+            pad = 6.0
+            max_x = max(bounds.left() + pad, bounds.right() - tw - pad)
+            max_y = max(bounds.top() + pad, bounds.bottom() - th - pad)
+            x = max(bounds.left() + pad, min(x, max_x))
+            y = max(bounds.top() + pad, min(y, max_y))
+        return QRectF(x, y, tw, th)
+
+    def _paint_badge(
+        self,
+        painter: QPainter,
+        pos: QPointF,
+        text: str,
+        *,
+        bg: QColor,
+        border: QColor | None = None,
+        fg: QColor | None = None,
+        bounds: QRectF | None = None,
+    ) -> QRectF:
         font = QFont(self.font())
         font.setPointSize(9)
         font.setBold(True)
         painter.setFont(font)
         fm = painter.fontMetrics()
-        tw = fm.horizontalAdvance(text) + 14
-        th = fm.height() + 8
-        rect = QRectF(pos.x(), pos.y(), tw, th)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(bg.red(), bg.green(), bg.blue(), 220))
-        painter.drawRoundedRect(rect, 5, 5)
-        painter.setPen(QColor("#FFFFFF"))
+        rect = self._compute_badge_rect(pos, float(fm.horizontalAdvance(text)), float(fm.height()), bounds=bounds)
+        radius = float(RADIUS["badge"])
+        painter.setPen(QPen(border, 1.0) if border is not None else Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(bg.red(), bg.green(), bg.blue(), 228))
+        painter.drawRoundedRect(rect, radius, radius)
+        painter.setPen(fg if fg is not None else QColor("#FFFFFF"))
         painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
+        return rect

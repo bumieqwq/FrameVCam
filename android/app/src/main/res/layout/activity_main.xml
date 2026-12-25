@@ -121,7 +121,7 @@
                         android:gravity="center"
                         android:includeFontPadding="false"
                         android:lineSpacingMultiplier="1.0"
-                        android:text="1080p·30f"
+                        android:text="1080p · 30f"
                         android:textColor="@color/vcam_white"
                         android:textSize="11sp"
                         android:textStyle="bold" />
@@ -274,7 +274,7 @@
                 android:id="@+id/cameraPreemptedOverlay"
                 android:layout_width="match_parent"
                 android:layout_height="match_parent"
-                android:background="#D0090D16"
+                android:background="#D8090A0D"
                 android:clickable="true"
                 android:elevation="8dp"
                 android:focusable="true"

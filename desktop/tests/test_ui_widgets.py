@@ -184,7 +184,7 @@ def test_match_input_selects_full_frame_and_locks_source_aspect(qapp: QApplicati
     # Clicking "跟随输入" selects 100% full input AND automatically syncs output resolution to 1920x1080
     win._aspect_chips["match_input"].click()
     assert win._cfg.aspect_mode == "match_input"
-    assert win._aspect_combo.currentData() == "match_input"
+    assert win._canvas._aspect_mode == "match_input"
     assert win._aspect_chips["match_input"].isChecked()
     assert not win._aspect_chips["match_output"].isChecked()
     assert win._canvas.crop_rect == CropRect(0.0, 0.0, 1.0, 1.0)
@@ -233,3 +233,159 @@ def test_match_input_syncs_output_fps_from_hello_and_status(qapp: QApplication) 
     assert win._cfg.out_fps == 60
     assert win._fps_combo.currentData() == 60
     win.close()
+
+
+def test_no_widget_crush_across_states_and_compact_window(qapp: QApplication) -> None:
+    """Verify QScrollArea + ElidedLabel eliminate widget crush even when expanded or resized to 1024x660."""
+    from PySide6.QtWidgets import QComboBox, QPushButton, QSpinBox
+
+    from vcam_desktop.protocol import CodecCapabilityInfo, DeviceCapabilities, HelloMessage
+
+    win = MainWindow(config=AppConfig(port=0))
+    win.show()
+    qapp.processEvents()
+
+    # Expand custom res, driver maintenance collapsible, UAC button, and long device name
+    win._custom_res_row_widget.setVisible(True)
+    if win._output_panel.driver_section is not None:
+        win._output_panel.driver_section.set_expanded(True)
+    if win._vcam_mf_uac_btn is not None:
+        win._vcam_mf_uac_btn.setVisible(True)
+    win._on_client_connected("192.168.1.99:55555")
+    win._on_hello(
+        HelloMessage(
+            device="Android Flagship Special Edition Long Name",
+            width=1920,
+            height=1080,
+            fps=60,
+            bitrate_kbps=16000,
+            capabilities=DeviceCapabilities(
+                resolutions=[(3840, 2160), (1920, 1080), (1280, 720)],
+                fps=[30, 60, 120],
+                bitrates_kbps=[4000, 8000, 16000],
+                zoom_min=0.6,
+                zoom_max=10.0,
+                zoom_presets=[0.6, 1.0, 2.0, 3.2, 5.0],
+                has_flash=True,
+                codecs=[CodecCapabilityInfo("h264", True), CodecCapabilityInfo("hevc", True)],
+            ),
+        )
+    )
+
+    # Window must smoothly resize down to 1024x660 without refusing or overflowing
+    win.resize(1024, 660)
+    qapp.processEvents()
+    assert win.width() <= 1040
+    assert win.height() <= 680
+
+    # Check all 3 tabs: zero visible buttons/combos/spinboxes crushed below 24px height
+    for tab_idx in range(win._side_tabs.count()):
+        win._side_tabs.setCurrentIndex(tab_idx)
+        qapp.processEvents()
+        panel = win._side_tabs.widget(tab_idx)
+        assert panel is not None
+        for cls in (QPushButton, QComboBox, QSpinBox):
+            for ctrl in panel.findChildren(cls):
+                if ctrl.isVisible() and ctrl.objectName() != "CollapseHeaderBtn":
+                    assert ctrl.height() >= 24, (
+                        f"Crushed control in tab {tab_idx}: {cls.__name__} "
+                        f"({ctrl.objectName()!r}) height={ctrl.height()}"
+                    )
+    win.close()
+
+
+def test_theater_mode_toggles_inspector_and_canvas_hud(qapp: QApplication) -> None:
+    win = MainWindow(config=AppConfig(port=0))
+    win.resize(1240, 760)
+    win.show()
+    qapp.processEvents()
+
+    normal_canvas_w = win._canvas.width()
+    assert win._side_tabs.isVisible()
+    assert not win._canvas._hud_visible
+
+    win.toggle_theater_mode(True)
+    qapp.processEvents()
+    assert not win._side_tabs.isVisible()
+    assert win._theater_btn.isChecked()
+    assert win._canvas._hud_visible
+    assert win._canvas.width() > normal_canvas_w + 200
+
+    win.toggle_theater_mode(False)
+    qapp.processEvents()
+    assert win._side_tabs.isVisible()
+    assert not win._theater_btn.isChecked()
+    assert not win._canvas._hud_visible
+    win.close()
+
+
+def test_ui_bugfix_regressions(qapp: QApplication) -> None:
+    """Regression suite covering Bugs #1-#6 fixed during Phase 3."""
+    from vcam_desktop.protocol import CodecCapabilityInfo, DeviceCapabilities, HelloMessage
+
+    # Bug #1: Saved non-zero rotation_deg must be reflected in _rotate_btn label on startup
+    win = MainWindow(config=AppConfig(port=0, rotation_deg=90))
+    assert "90" in win._rotate_btn.text() and "(" in win._rotate_btn.text()
+
+    # Bug #2: _on_hello must keep _format_decoder_backend_text() format (no flicker/mismatch)
+    win._on_client_connected("127.0.0.1:40000")
+    win._on_hello(
+        HelloMessage(
+            device="Pixel 9 Pro",
+            width=1920,
+            height=1080,
+            fps=60,
+            bitrate_kbps=12000,
+            codec="h264",
+            capabilities=DeviceCapabilities(
+                resolutions=[(1920, 1080), (1280, 720)],
+                fps=[30, 60],
+                bitrates_kbps=[6000, 12000],
+                zoom_min=0.5,
+                zoom_max=5.0,
+                zoom_presets=[0.5, 1.0, 2.0, 5.0],
+                has_flash=True,
+                codecs=[CodecCapabilityInfo("h264", True), CodecCapabilityInfo("hevc", True)],
+            ),
+        )
+    )
+    assert win._decoder_backend_lbl.text() == win._format_decoder_backend_text()
+    assert "1920x1080" in win._status_right.text()
+
+    # Bug #4: Zoom preset buttons use ChipBtn (no 26px fixedHeight clipping)
+    assert len(win._zoom_preset_buttons) == 4
+    for zbtn in win._zoom_preset_buttons:
+        assert zbtn.objectName() == "ChipBtn"
+
+    # Bug #3: OBS HTTP stream and SHM direct status must compose independently
+    win._obs_shm_running = True
+    win._refresh_obs_status_text()
+    assert "共享内存直连" in win._obs_status_lbl.text()
+    win._obs_server.start(port=0)
+    try:
+        win._refresh_obs_status_text()
+        assert "后台拉流" in win._obs_status_lbl.text()
+        assert "共享内存直连" in win._obs_status_lbl.text()
+        # Stopping HTTP stream must NOT wipe SHM direct status
+        win._obs_server.stop()
+        win._refresh_obs_status_text()
+        assert "共享内存直连" in win._obs_status_lbl.text()
+        assert "未开启" not in win._obs_status_lbl.text()
+    finally:
+        win._obs_server.stop()
+        win._obs_shm_running = False
+
+    # Bug #5: Changing ports/backend without starting updates self._cfg immediately
+    win._port_spin.setValue(9123)
+    win._obs_port_spin.setValue(19234)
+    assert win._cfg.port == 9123
+    assert win._cfg.obs_stream_port == 19234
+
+    # Bug #6: Disconnect clears stale remote device combos & zoom presets
+    win._on_client_disconnected("127.0.0.1:40000")
+    assert win._remote_res_combo.count() == 0
+    assert win._remote_fps_combo.count() == 0
+    assert win._remote_br_combo.count() == 0
+    assert len(win._zoom_preset_buttons) == 0
+    win.close()
+

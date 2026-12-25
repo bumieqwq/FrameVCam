@@ -81,7 +81,7 @@ def test_custom_resolution_and_crop_sync_and_dual_tabs():
     assert _align_even_res(4000) == 3840
 
     win = MainWindow(config=AppConfig(port=0, aspect_mode="match_output"))
-    assert win._side_tabs.count() == 2
+    assert win._side_tabs.count() == 3
 
     # Feed a 1920x1080 frame and crop half-width x half-height -> 960x540
     win._canvas.set_frame(np.zeros((1080, 1920, 3), dtype=np.uint8))
