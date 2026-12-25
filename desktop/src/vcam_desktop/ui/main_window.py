@@ -470,6 +470,7 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ Signals & Config
     def _bind_signals(self) -> None:
+        self._ip_combo.about_to_show_popup.connect(self._refresh_ips)
         self._ip_combo.currentIndexChanged.connect(self._on_ip_combo_changed)
         self._refresh_ip_btn.clicked.connect(self._refresh_ips)
         self._port_spin.valueChanged.connect(self._on_port_changed)
@@ -660,6 +661,7 @@ class MainWindow(QMainWindow):
         self._advanced_panel.retranslate_ui(norm, sim_running=sim_running)
 
         self._refresh_conn_badge()
+        self._relabel_ip_combo()
         self._refresh_obs_status_text()
         self._decoder_backend_lbl.setText(self._format_decoder_backend_text())
         if self._vcam_running and self._vcam_dev_info:
@@ -897,6 +899,20 @@ class MainWindow(QMainWindow):
         ip = self._ip_combo.currentData()
         if ip:
             self._cfg.last_host = str(ip)
+            if self._server.is_running and not self._connected_device:
+                udp_hint = f" · UDP:{self._server.udp_port}" if self._server.udp_port else ""
+                self._status_left.setText(
+                    tr("status.listening", self._lang, ip=str(ip), port=self._server.bound_port, udp=udp_hint)
+                )
+
+    def _relabel_ip_combo(self) -> None:
+        if not self._interfaces:
+            return
+        self._ip_combo.blockSignals(True)
+        for i, iface in enumerate(self._interfaces):
+            if i < self._ip_combo.count():
+                self._ip_combo.setItemText(i, iface.format_label(self._lang))
+        self._ip_combo.blockSignals(False)
 
     def _refresh_ips(self) -> None:
         preferred = self._ip_combo.currentData() or self._cfg.last_host
@@ -904,7 +920,7 @@ class MainWindow(QMainWindow):
         self._ip_combo.blockSignals(True)
         self._ip_combo.clear()
         for iface in self._interfaces:
-            self._ip_combo.addItem(iface.display_label, iface.ip)
+            self._ip_combo.addItem(iface.format_label(self._lang), iface.ip)
         if preferred:
             for i in range(self._ip_combo.count()):
                 if self._ip_combo.itemData(i) == preferred:
@@ -998,6 +1014,9 @@ class MainWindow(QMainWindow):
                 self._selected_usb_serial = device.serial
                 self._adb_monitor.set_auto_reverse(device.serial, port)
                 self._adb_monitor.start()
+            if not any(self._ip_combo.itemData(i) == "127.0.0.1" for i in range(self._ip_combo.count())):
+                self._refresh_ips()
+            self._select_ip("127.0.0.1")
             endpoint = f"127.0.0.1:{port}"
             QGuiApplication.clipboard().setText(endpoint)
             self._status_left.setText(f"{msg} (已复制 {endpoint})")
@@ -1097,7 +1116,11 @@ class MainWindow(QMainWindow):
         try:
             bound = self._server.start(port=port)
         except OSError as exc:
-            QMessageBox.critical(self, "端口监听失败", f"无法监听端口 {port}：\n{exc}")
+            QMessageBox.critical(
+                self,
+                tr("err.listen_title", self._lang),
+                tr("err.listen_body", self._lang, port=port, exc=exc),
+            )
             return
 
         self._cfg.port = bound
