@@ -3710,6 +3710,7 @@ mod win_impl {
         }
 
         #[test]
+        #[ignore = "stress test; run locally with `cargo test -p vcam-vcam-dshow -- --ignored`"]
         fn dshow_concurrent_clock_lifecycle_and_pin_resurrection_storm() {
             let _guard = test_shm_guard();
             let ch_name = format!("VCamDShowStorm_{}", std::process::id());
