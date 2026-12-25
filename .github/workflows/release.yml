@@ -83,15 +83,20 @@ jobs:
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: i686-pc-windows-msvc
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
 
-      - name: Run Rust unit tests & build OBS plugin and DirectShow driver
+      - name: Run Rust unit tests & build OBS plugin and 64/32-bit DirectShow drivers
         shell: pwsh
         run: |
           cargo test -p vcam-proto -p vcam-media-native -p vcam-obs-plugin -p vcam-vcam-dshow
+          cargo test --target i686-pc-windows-msvc -p vcam-proto -p vcam-vcam-dshow
           cargo build --release -p vcam-obs-plugin -p vcam-vcam-dshow
+          cargo build --release --target i686-pc-windows-msvc -p vcam-vcam-dshow --lib --example dshow_cross_arch_probe
+          Copy-Item -Force target\i686-pc-windows-msvc\release\vcam_virtualcam64.dll target\release\vcam_virtualcam32.dll
 
       - name: Install dependencies, build Rust core & PyInstaller
         working-directory: desktop
@@ -142,13 +147,17 @@ jobs:
           Copy-Item ..\target\release\vcam_obs.dll dist\VCamDesktop\plugins\vcam_obs.dll
           Copy-Item ..\target\release\vcam_obs.dll dist\VCamDesktop\_internal\vcam_desktop\vendor\obs_plugin\vcam_obs.dll
 
-          # Bundle standalone Windows DirectShow virtual camera driver (vcam_virtualcam64.dll)
+          # Bundle standalone Windows 64-bit & 32-bit WOW64 DirectShow virtual camera drivers
           New-Item -ItemType Directory -Force -Path dist\VCamDesktop\drivers | Out-Null
           New-Item -ItemType Directory -Force -Path dist\VCamDesktop\_internal\vcam_desktop\vendor\vcam_driver | Out-Null
           Copy-Item ..\target\release\vcam_virtualcam64.dll dist\VCamDesktop\drivers\vcam_virtualcam64.dll
           Copy-Item ..\target\release\vcam_virtualcam64.dll dist\VCamDesktop\_internal\vcam_desktop\vendor\vcam_driver\vcam_virtualcam64.dll
-          Set-Content -Path dist\VCamDesktop\drivers\vcam-virtualcam-install.bat -Encoding ASCII -Value "@echo off`r`nregsvr32 /s `"%~dp0vcam_virtualcam64.dll`"`r`nif errorlevel 1 (`r`n  echo Please run this script as Administrator.`r`n  pause`r`n) else (`r`n  echo FrameVCam virtual camera driver registered.`r`n)`r`n"
-          Set-Content -Path dist\VCamDesktop\drivers\vcam-virtualcam-uninstall.bat -Encoding ASCII -Value "@echo off`r`nregsvr32 /u /s `"%~dp0vcam_virtualcam64.dll`"`r`nif errorlevel 1 (`r`n  echo Please run this script as Administrator.`r`n  pause`r`n) else (`r`n  echo FrameVCam virtual camera driver unregistered.`r`n)`r`n"
+          if (Test-Path ..\target\release\vcam_virtualcam32.dll) {
+            Copy-Item ..\target\release\vcam_virtualcam32.dll dist\VCamDesktop\drivers\vcam_virtualcam32.dll
+            Copy-Item ..\target\release\vcam_virtualcam32.dll dist\VCamDesktop\_internal\vcam_desktop\vendor\vcam_driver\vcam_virtualcam32.dll
+          }
+          Set-Content -Path dist\VCamDesktop\drivers\vcam-virtualcam-install.bat -Encoding ASCII -Value "@echo off`r`n%SystemRoot%\System32\regsvr32.exe /s `"%~dp0vcam_virtualcam64.dll`"`r`nif exist `"%~dp0vcam_virtualcam32.dll`" %SystemRoot%\SysWOW64\regsvr32.exe /s `"%~dp0vcam_virtualcam32.dll`"`r`nif errorlevel 1 (`r`n  echo Please run this script as Administrator.`r`n  pause`r`n) else (`r`n  echo FrameVCam virtual camera driver (64/32-bit) registered.`r`n)`r`n"
+          Set-Content -Path dist\VCamDesktop\drivers\vcam-virtualcam-uninstall.bat -Encoding ASCII -Value "@echo off`r`n%SystemRoot%\System32\regsvr32.exe /u /s `"%~dp0vcam_virtualcam64.dll`"`r`nif exist `"%~dp0vcam_virtualcam32.dll`" %SystemRoot%\SysWOW64\regsvr32.exe /u /s `"%~dp0vcam_virtualcam32.dll`"`r`nif errorlevel 1 (`r`n  echo Please run this script as Administrator.`r`n  pause`r`n) else (`r`n  echo FrameVCam virtual camera driver unregistered.`r`n)`r`n"
 
           # Verify frozen executable boots cleanly
           $env:QT_QPA_PLATFORM = "offscreen"
