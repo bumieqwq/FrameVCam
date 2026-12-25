@@ -13,12 +13,14 @@
 //!   consumers immediately clear or switch to standby when phone input stops (zero frozen frame).
 
 use std::io;
+use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_SHM_NAME: &str = "VCamVideoShmV1";
 pub const DEFAULT_VCAM_SHM_NAME: &str = "VCamVirtualCamShmV1";
+pub const DEFAULT_MF_SHM_FILENAME: &str = "vcam_mf.shm";
 pub const SHM_MAGIC: [u8; 4] = *b"VCSH";
 pub const SHM_VERSION: u32 = 1;
 pub const SHM_SLOT_COUNT: usize = 3;
@@ -147,9 +149,19 @@ mod os_shm {
 
     type Handle = *mut c_void;
     const INVALID_HANDLE_VALUE: Handle = (-1isize) as Handle;
+    const PAGE_READONLY: u32 = 0x02;
     const PAGE_READWRITE: u32 = 0x04;
     const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
     const FILE_MAP_READ: u32 = 0x0004;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const OPEN_ALWAYS: u32 = 4;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+    const FILE_BEGIN: u32 = 0;
     const SDDL_REVISION_1: u32 = 1;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const STILL_ACTIVE: u32 = 259;
@@ -174,6 +186,23 @@ mod os_shm {
 
     #[link(name = "kernel32")]
     extern "system" {
+        fn CreateFileW(
+            file_name: *const u16,
+            desired_access: u32,
+            share_mode: u32,
+            security_attributes: *const c_void,
+            creation_disposition: u32,
+            flags_and_attributes: u32,
+            template_file: Handle,
+        ) -> Handle;
+        fn GetFileSizeEx(hfile: Handle, file_size: *mut i64) -> i32;
+        fn SetFilePointerEx(
+            hfile: Handle,
+            distance: i64,
+            new_file_pointer: *mut i64,
+            move_method: u32,
+        ) -> i32;
+        fn SetEndOfFile(hfile: Handle) -> i32;
         fn CreateFileMappingW(
             hfile: Handle,
             attrs: *const c_void,
@@ -276,7 +305,16 @@ mod os_shm {
         prefixed.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    fn path_to_wide(path: &Path) -> Vec<u16> {
+        use std::os::windows::ffi::OsStrExt;
+        path.as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
     pub struct ShmMapping {
+        file_handle: Handle,
         handle: Handle,
         ptr: NonNull<u8>,
         len: usize,
@@ -342,7 +380,12 @@ mod os_shm {
                 }
                 return Err(err);
             };
-            Ok(Self { handle, ptr, len })
+            Ok(Self {
+                file_handle: std::ptr::null_mut(),
+                handle,
+                ptr,
+                len,
+            })
         }
 
         pub fn open_readonly(name: &str, len: usize) -> io::Result<Self> {
@@ -359,7 +402,136 @@ mod os_shm {
                 }
                 return Err(err);
             };
-            Ok(Self { handle, ptr, len })
+            Ok(Self {
+                file_handle: std::ptr::null_mut(),
+                handle,
+                ptr,
+                len,
+            })
+        }
+
+        /// Open or create a file-backed unnamed shared mapping so non-admin Session-1 writers
+        /// and Session-0 `LOCAL SERVICE` (Windows 11 Camera FrameServer) share frames without
+        /// requiring `SeCreateGlobalPrivilege`.
+        pub fn create_or_open_file_backed(path: &Path, len: usize) -> io::Result<Self> {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            let wide = path_to_wide(path);
+            let hfile = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    std::ptr::null(),
+                    OPEN_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                    std::ptr::null_mut(),
+                )
+            };
+            if hfile.is_null() || hfile == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+
+            let mut cur_size: i64 = 0;
+            if unsafe { GetFileSizeEx(hfile, &mut cur_size) } == 0 {
+                let err = io::Error::last_os_error();
+                unsafe { CloseHandle(hfile) };
+                return Err(err);
+            }
+            if cur_size < len as i64 {
+                if unsafe { SetFilePointerEx(hfile, len as i64, std::ptr::null_mut(), FILE_BEGIN) } == 0
+                    || unsafe { SetEndOfFile(hfile) } == 0
+                {
+                    let err = io::Error::last_os_error();
+                    unsafe { CloseHandle(hfile) };
+                    return Err(err);
+                }
+            }
+
+            let max_high = ((len as u64) >> 32) as u32;
+            let max_low = (len as u64 & 0xFFFF_FFFF) as u32;
+            let handle = unsafe {
+                CreateFileMappingW(
+                    hfile,
+                    std::ptr::null(),
+                    PAGE_READWRITE,
+                    max_high,
+                    max_low,
+                    std::ptr::null(),
+                )
+            };
+            if handle.is_null() {
+                let err = io::Error::last_os_error();
+                unsafe { CloseHandle(hfile) };
+                return Err(err);
+            }
+            let view = unsafe { MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, len) };
+            let Some(ptr) = NonNull::new(view as *mut u8) else {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    CloseHandle(handle);
+                    CloseHandle(hfile);
+                }
+                return Err(err);
+            };
+            Ok(Self {
+                file_handle: hfile,
+                handle,
+                ptr,
+                len,
+            })
+        }
+
+        pub fn open_file_backed_readonly(path: &Path, len: usize) -> io::Result<Self> {
+            let wide = path_to_wide(path);
+            let hfile = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    std::ptr::null_mut(),
+                )
+            };
+            if hfile.is_null() || hfile == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            let mut cur_size: i64 = 0;
+            if unsafe { GetFileSizeEx(hfile, &mut cur_size) } == 0 || cur_size < len as i64 {
+                unsafe { CloseHandle(hfile) };
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "File-backed SHM file smaller than SHM_TOTAL_BYTES",
+                ));
+            }
+            let handle = unsafe {
+                CreateFileMappingW(hfile, std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null())
+            };
+            if handle.is_null() {
+                let err = io::Error::last_os_error();
+                unsafe { CloseHandle(hfile) };
+                return Err(err);
+            }
+            let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, len) };
+            let Some(ptr) = NonNull::new(view as *mut u8) else {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    CloseHandle(handle);
+                    CloseHandle(hfile);
+                }
+                return Err(err);
+            };
+            Ok(Self {
+                file_handle: hfile,
+                handle,
+                ptr,
+                len,
+            })
         }
 
         #[inline]
@@ -378,6 +550,9 @@ mod os_shm {
             unsafe {
                 UnmapViewOfFile(self.ptr.as_ptr() as *const c_void);
                 CloseHandle(self.handle);
+                if !self.file_handle.is_null() && self.file_handle != INVALID_HANDLE_VALUE {
+                    CloseHandle(self.file_handle);
+                }
             }
         }
     }
@@ -521,6 +696,69 @@ mod os_shm {
             })
         }
 
+        pub fn create_or_open_file_backed(path: &Path, len: usize) -> io::Result<Self> {
+            use std::os::unix::io::AsRawFd;
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                }
+            }
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)?;
+            if file.metadata()?.len() < len as u64 {
+                file.set_len(len as u64)?;
+            }
+            let view = unsafe {
+                mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    PROT_READ | PROT_WRITE,
+                    MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if view == MAP_FAILED || view.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self {
+                ptr: NonNull::new(view as *mut u8).unwrap(),
+                len,
+            })
+        }
+
+        pub fn open_file_backed_readonly(path: &Path, len: usize) -> io::Result<Self> {
+            use std::os::unix::io::AsRawFd;
+            let file = std::fs::OpenOptions::new().read(true).open(path)?;
+            if file.metadata()?.len() < len as u64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "File-backed SHM file smaller than SHM_TOTAL_BYTES",
+                ));
+            }
+            let view = unsafe {
+                mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    PROT_READ,
+                    MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            if view == MAP_FAILED || view.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self {
+                ptr: NonNull::new(view as *mut u8).unwrap(),
+                len,
+            })
+        }
+
         #[inline]
         pub fn as_ptr(&self) -> *mut u8 {
             self.ptr.as_ptr()
@@ -552,13 +790,7 @@ pub struct ShmVideoWriter {
 }
 
 impl ShmVideoWriter {
-    pub fn create_or_open(name: &str) -> io::Result<Self> {
-        let clean = if name.trim().is_empty() {
-            DEFAULT_SHM_NAME
-        } else {
-            name.trim()
-        };
-        let mapping = os_shm::ShmMapping::create_or_open(clean, SHM_TOTAL_BYTES)?;
+    fn from_mapping(name: String, mapping: os_shm::ShmMapping) -> Self {
         let header = unsafe { &mut *(mapping.as_ptr() as *mut ShmHeader) };
         let existing_seq = if header.magic == SHM_MAGIC && header.version == SHM_VERSION {
             header.write_seq.load(Ordering::Acquire)
@@ -580,12 +812,27 @@ impl ShmVideoWriter {
         };
         header.writer_pid.store(std::process::id(), Ordering::Release);
 
-        Ok(Self {
-            name: clean.to_string(),
+        Self {
+            name,
             mapping,
             next_seq: existing_seq,
             next_slot: 0,
-        })
+        }
+    }
+
+    pub fn create_or_open(name: &str) -> io::Result<Self> {
+        let clean = if name.trim().is_empty() {
+            DEFAULT_SHM_NAME
+        } else {
+            name.trim()
+        };
+        let mapping = os_shm::ShmMapping::create_or_open(clean, SHM_TOTAL_BYTES)?;
+        Ok(Self::from_mapping(clean.to_string(), mapping))
+    }
+
+    pub fn create_or_open_file(path: &Path) -> io::Result<Self> {
+        let mapping = os_shm::ShmMapping::create_or_open_file_backed(path, SHM_TOTAL_BYTES)?;
+        Ok(Self::from_mapping(path.to_string_lossy().to_string(), mapping))
     }
 
     pub fn name(&self) -> &str {
@@ -694,13 +941,7 @@ pub struct ShmVideoReader {
 }
 
 impl ShmVideoReader {
-    pub fn open(name: &str) -> io::Result<Self> {
-        let clean = if name.trim().is_empty() {
-            DEFAULT_SHM_NAME
-        } else {
-            name.trim()
-        };
-        let mapping = os_shm::ShmMapping::open_readonly(clean, SHM_TOTAL_BYTES)?;
+    fn from_mapping(name: String, mapping: os_shm::ShmMapping) -> io::Result<Self> {
         let header = unsafe { &*(mapping.as_ptr() as *const ShmHeader) };
         if header.magic != SHM_MAGIC || header.version != SHM_VERSION {
             return Err(io::Error::new(
@@ -708,10 +949,22 @@ impl ShmVideoReader {
                 "Invalid VCam SHM header magic/version",
             ));
         }
-        Ok(Self {
-            name: clean.to_string(),
-            mapping,
-        })
+        Ok(Self { name, mapping })
+    }
+
+    pub fn open(name: &str) -> io::Result<Self> {
+        let clean = if name.trim().is_empty() {
+            DEFAULT_SHM_NAME
+        } else {
+            name.trim()
+        };
+        let mapping = os_shm::ShmMapping::open_readonly(clean, SHM_TOTAL_BYTES)?;
+        Self::from_mapping(clean.to_string(), mapping)
+    }
+
+    pub fn open_file(path: &Path) -> io::Result<Self> {
+        let mapping = os_shm::ShmMapping::open_file_backed_readonly(path, SHM_TOTAL_BYTES)?;
+        Self::from_mapping(path.to_string_lossy().to_string(), mapping)
     }
 
     pub fn name(&self) -> &str {
@@ -977,5 +1230,57 @@ mod tests {
             }
             other => panic!("expected active isolated vcam frame, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn shm_file_backed_roundtrip_disconnect_and_multi_reader() {
+        let file_path = std::env::temp_dir().join(format!(
+            "vcam_file_shm_test_{}_{}.shm",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        {
+            let mut writer =
+                ShmVideoWriter::create_or_open_file(&file_path).expect("create file-backed shm");
+            let reader1 = ShmVideoReader::open_file(&file_path).expect("open file-backed reader1");
+            let reader2 = ShmVideoReader::open_file(&file_path).expect("open file-backed reader2");
+            assert!(reader1.is_writer_alive());
+            assert_eq!(reader1.writer_pid(), std::process::id());
+
+            let len = ShmPixelFormat::Nv12.expected_bytes(1920, 1080);
+            let mut payload = vec![0x5Au8; len];
+            payload[0] = 0xD1;
+            payload[len - 1] = 0x7E;
+
+            let seq = writer
+                .write_frame(&payload, 1920, 1080, 60, 1, ShmPixelFormat::Nv12, 0, false, 99999)
+                .expect("write file-backed frame");
+
+            let mut buf1 = Vec::new();
+            let mut buf2 = Vec::new();
+            match reader1.try_read_latest(0, &mut buf1) {
+                ShmReadOutcome::Frame(meta) => {
+                    assert_eq!(meta.seq, seq);
+                    assert_eq!((meta.width, meta.height), (1920, 1080));
+                    assert_eq!(buf1[0], 0xD1);
+                    assert_eq!(buf1[len - 1], 0x7E);
+                }
+                other => panic!("reader1 expected frame, got {:?}", other),
+            }
+            match reader2.try_read_latest(0, &mut buf2) {
+                ShmReadOutcome::Frame(meta) => {
+                    assert_eq!(meta.seq, seq);
+                    assert_eq!(buf2.len(), len);
+                }
+                other => panic!("reader2 expected frame, got {:?}", other),
+            }
+
+            writer.set_inactive();
+            assert_eq!(reader1.try_read_latest(seq, &mut buf1), ShmReadOutcome::Inactive);
+        }
+        let _ = std::fs::remove_file(&file_path);
     }
 }

@@ -47,9 +47,13 @@ from vcam_desktop.media import (
     convert_rgb_to_vcam_format,
     create_decoder,
     detect_available_backends,
+    is_vcam_mf_driver_registered,
     is_vcam_native_driver_registered,
+    is_win11_mf_vcam_supported,
     normalize_decoder_engine,
+    register_vcam_mf_driver,
     register_vcam_native_driver,
+    unregister_vcam_mf_driver,
     unregister_vcam_native_driver,
 )
 from vcam_desktop.media.codec_probe import (
@@ -545,7 +549,7 @@ class MainWindow(QMainWindow):
         self._backend_combo = QComboBox()
         self._backend_combo.addItem("自动", "auto")
         for b in detect_available_backends():
-            self._backend_combo.addItem(b, b)
+            self._backend_combo.addItem(self._backend_display_label(b), b)
         fps_row.addWidget(self._backend_combo, 1)
         v.addLayout(fps_row)
 
@@ -565,15 +569,28 @@ class MainWindow(QMainWindow):
         if sys.platform == "win32":
             drv_row = QHBoxLayout()
             self._vcam_drv_reg_btn = QPushButton(
-                "卸载 FrameVCam 独立驱动" if is_vcam_native_driver_registered() else "注册 FrameVCam 独立驱动"
+                "卸载经典驱动" if is_vcam_native_driver_registered() else "注册经典驱动 (DirectShow)"
             )
             self._vcam_drv_reg_btn.setToolTip(
-                "注册自带 FrameVCam 独立 DirectShow 驱动（免装 OBS，零冲突，原生 NV12/YUY2/I420/RGB 支持 4K60/竖屏，兼容浏览器与会议软件）"
+                "注册自带 64+32 位经典 DirectShow 独立驱动（设备名: FrameVCam；免装 OBS、零冲突、支持 4K60/竖屏，兼容浏览器/微信/QQ/会议软件/旧版32位客户端）"
             )
             drv_row.addWidget(self._vcam_drv_reg_btn, 1)
+
+            if is_win11_mf_vcam_supported():
+                self._vcam_mf_reg_btn = QPushButton(
+                    "卸载 Win11 MF" if is_vcam_mf_driver_registered() else "注册 Win11 原生驱动 (MF)"
+                )
+                self._vcam_mf_reg_btn.setToolTip(
+                    "注册 Windows 11 原生常驻 Media Foundation 驱动（设备名: FrameVCam (MF) Windows Virtual Camera；"
+                    "支持系统自带相机 UWP / 新版 MSIX Teams / 设置预览，可与经典 FrameVCam 共存）"
+                )
+                drv_row.addWidget(self._vcam_mf_reg_btn, 1)
+            else:
+                self._vcam_mf_reg_btn = None
             v.addLayout(drv_row)
         else:
             self._vcam_drv_reg_btn = None
+            self._vcam_mf_reg_btn = None
 
         self._vcam_status_lbl = QLabel("未开启输出")
         self._vcam_status_lbl.setObjectName("MutedLabel")
@@ -878,6 +895,8 @@ class MainWindow(QMainWindow):
         self._vcam_btn.clicked.connect(self._toggle_vcam)
         if self._vcam_drv_reg_btn is not None:
             self._vcam_drv_reg_btn.clicked.connect(self._on_toggle_vcam_native_driver)
+        if self._vcam_mf_reg_btn is not None:
+            self._vcam_mf_reg_btn.clicked.connect(self._on_toggle_vcam_mf_driver)
 
         self._obs_mode_combo.currentIndexChanged.connect(self._on_obs_mode_changed)
         self._obs_stream_btn.clicked.connect(self._toggle_obs_stream_server)
@@ -2212,6 +2231,14 @@ class MainWindow(QMainWindow):
         QGuiApplication.clipboard().setText(url)
         self._status_left.setText(f"已复制 OBS 拉流地址: {url}")
 
+    @staticmethod
+    def _backend_display_label(code: str) -> str:
+        if code == "vcam":
+            return "vcam (经典 FrameVCam)"
+        if code == "vcam_mf":
+            return "vcam_mf (Win11 MF)"
+        return code
+
     def _refresh_backend_combo(self) -> None:
         current = str(self._backend_combo.currentData() or self._cfg.preferred_backend or "auto")
         self._backend_combo.blockSignals(True)
@@ -2219,7 +2246,7 @@ class MainWindow(QMainWindow):
             self._backend_combo.clear()
             self._backend_combo.addItem("自动", "auto")
             for b in detect_available_backends():
-                self._backend_combo.addItem(b, b)
+                self._backend_combo.addItem(self._backend_display_label(b), b)
             idx = self._backend_combo.findData(current)
             self._backend_combo.setCurrentIndex(idx if idx >= 0 else 0)
         finally:
@@ -2234,12 +2261,28 @@ class MainWindow(QMainWindow):
         self._refresh_backend_combo()
         if self._vcam_drv_reg_btn is not None:
             self._vcam_drv_reg_btn.setText(
-                "卸载 FrameVCam 独立驱动" if is_vcam_native_driver_registered() else "注册 FrameVCam 独立驱动"
+                "卸载经典驱动" if is_vcam_native_driver_registered() else "注册经典驱动 (DirectShow)"
             )
         if not ok:
-            QMessageBox.warning(self, "FrameVCam 独立驱动操作失败", msg)
+            QMessageBox.warning(self, "FrameVCam 经典驱动操作失败", msg)
         else:
-            QMessageBox.information(self, "FrameVCam 独立驱动", msg)
+            QMessageBox.information(self, "FrameVCam 经典驱动", msg)
+
+    def _on_toggle_vcam_mf_driver(self) -> None:
+        if is_vcam_mf_driver_registered():
+            ok, msg = unregister_vcam_mf_driver(elevated=True)
+        else:
+            ok, msg = register_vcam_mf_driver(elevated=True)
+        self._status_left.setText(msg.splitlines()[0])
+        self._refresh_backend_combo()
+        if self._vcam_mf_reg_btn is not None:
+            self._vcam_mf_reg_btn.setText(
+                "卸载 Win11 MF" if is_vcam_mf_driver_registered() else "注册 Win11 原生驱动 (MF)"
+            )
+        if not ok:
+            QMessageBox.warning(self, "Windows 11 原生驱动 (MF) 操作失败", msg)
+        else:
+            QMessageBox.information(self, "Windows 11 原生驱动 (MF)", msg)
 
     def _on_toggle_obs_plugin_install(self) -> None:
         dlg = ObsPluginDialog(self)
