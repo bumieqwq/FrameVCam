@@ -1,0 +1,11 @@
+# FrameVCam v4l2loopback persistent module configuration example.
+#
+# Install:
+#   echo v4l2loopback | sudo tee /etc/modules-load.d/framevcam-v4l2loopback.conf
+#   sudo cp v4l2loopback-framevcam.conf.example /etc/modprobe.d/framevcam-v4l2loopback.conf
+#   sudo modprobe -r v4l2loopback 2>/dev/null || true
+#   sudo modprobe v4l2loopback
+#
+# Note: `exclusive_caps=1` is required so Chrome, Firefox, Zoom, and OBS recognize
+# the loopback node as a dedicated camera capture source.
+options v4l2loopback devices=1 exclusive_caps=1 card_label="FrameVCam"
