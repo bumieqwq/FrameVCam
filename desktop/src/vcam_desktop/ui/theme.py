@@ -66,8 +66,15 @@ RADIUS: dict[str, int] = {
     "scrollbar": 3,
 }
 
-FONT_SANS = '"Microsoft YaHei UI", "PingFang SC", "Segoe UI", "Helvetica Neue", Arial, sans-serif'
-FONT_MONO = '"JetBrains Mono", "Cascadia Mono", "SF Mono", "Menlo", Consolas, monospace'
+FONT_SANS = (
+    '"Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", "Source Han Sans SC", '
+    '"WenQuanYi Micro Hei", "Segoe UI", "Noto Sans", "Ubuntu", "Cantarell", '
+    '"Helvetica Neue", Arial, sans-serif'
+)
+FONT_MONO = (
+    '"JetBrains Mono", "Cascadia Mono", "SF Mono", "Noto Sans Mono", '
+    '"DejaVu Sans Mono", "Menlo", Consolas, monospace'
+)
 
 _INDICATOR_SVGS: dict[str, str] = {
     "check_white.svg": (

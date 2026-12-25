@@ -310,6 +310,22 @@ fn candidate_decoders(codec: &str, prefer_hw: bool) -> Vec<(&'static str, bool)>
             }
             _ => {}
         }
+        #[cfg(target_os = "linux")]
+        match codec {
+            "hevc" => {
+                out.push(("hevc_cuvid", true));
+                out.push(("hevc_qsv", true));
+            }
+            "h264" => {
+                out.push(("h264_cuvid", true));
+                out.push(("h264_qsv", true));
+            }
+            "av1" => {
+                out.push(("av1_cuvid", true));
+                out.push(("av1_qsv", true));
+            }
+            _ => {}
+        }
     }
     match codec {
         "hevc" => out.push(("hevc", false)),
@@ -852,5 +868,29 @@ impl Drop for NativeVideoDecoder {
                 (self.api.av_frame_free)(&mut self.frame);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_decoders_include_sw_fallback_and_platform_hw() {
+        let h264_sw = candidate_decoders("h264", false);
+        assert_eq!(h264_sw, vec![("h264", false)]);
+
+        let hevc_sw = candidate_decoders("hevc", false);
+        assert_eq!(hevc_sw, vec![("hevc", false)]);
+
+        let av1_sw = candidate_decoders("av1", false);
+        assert_eq!(av1_sw, vec![("libdav1d", false), ("av1", false)]);
+
+        let h264_hw = candidate_decoders("h264", true);
+        assert_eq!(h264_hw.last(), Some(&("h264", false)));
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
+        assert!(h264_hw.contains(&("h264_cuvid", true)));
+        #[cfg(target_os = "macos")]
+        assert!(h264_hw.contains(&("h264_videotoolbox", true)));
     }
 }

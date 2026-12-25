@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import ctypes
-from ctypes import wintypes
 from dataclasses import dataclass
 import hashlib
 import os
@@ -12,6 +11,11 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+
+if sys.platform == "win32":
+    from ctypes import wintypes
+else:  # pragma: no cover - Windows-only types
+    wintypes = None  # type: ignore[assignment]
 
 
 @dataclass(frozen=True)
@@ -70,11 +74,17 @@ def find_built_obs_plugin_binary() -> Path | None:
     return None
 
 
+def _linux_xdg_config_home() -> Path:
+    raw = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    return Path(raw) if raw else (Path.home() / ".config")
+
+
 def obs_plugin_install_target() -> Path:
     """Return standard per-machine/per-user OBS 28+ plugin target path.
 
     On Windows, OBS 28-32+ scans `%ProgramData%\\obs-studio\\plugins\\%module%\\bin\\64bit\\%module%.dll`,
     so the folder name (`vcam_obs`) MUST match the DLL stem (`vcam_obs.dll`).
+    On Linux, OBS 28-32+ scans `$XDG_CONFIG_HOME/obs-studio/plugins/%module%/bin/64bit/%module%.so`.
     """
     if sys.platform == "win32":
         prog_data = Path(os.environ.get("ProgramData", r"C:\ProgramData"))
@@ -91,7 +101,7 @@ def obs_plugin_install_target() -> Path:
             / "MacOS"
             / "vcam-obs"
         )
-    return Path.home() / ".config" / "obs-studio" / "plugins" / "vcam_obs" / "bin" / "64bit" / "libvcam_obs.so"
+    return _linux_xdg_config_home() / "obs-studio" / "plugins" / "vcam_obs" / "bin" / "64bit" / "vcam_obs.so"
 
 
 def legacy_misnamed_plugin_root() -> Path | None:
@@ -128,13 +138,29 @@ def is_obs_portable_dir(obs_root: Path) -> bool:
 
 
 def normalize_obs_plugin_target(selected_path: Path) -> Path:
-    """Normalize a user-selected OBS path (root, `bin/64bit`, `obs-plugins/64bit`, or `ProgramData/obs-studio/plugins`)
-    into the exact target DLL file path."""
+    """Normalize a user-selected OBS path (root, `bin/64bit`, `obs-plugins/64bit`, or `plugins`)
+    into the exact target plugin binary path."""
     p = Path(selected_path)
-    if sys.platform != "win32":
-        if p.name == "vcam-obs" or p.suffix in (".dylib", ".so"):
+    if sys.platform == "darwin":
+        if p.name == "vcam-obs" or p.suffix == ".dylib":
             return p
         return obs_plugin_install_target()
+
+    if sys.platform != "win32":
+        if p.suffix.lower() == ".so":
+            return p
+        low_parts = [part.lower() for part in p.parts]
+        if len(low_parts) >= 2 and low_parts[-2:] == ["bin", "64bit"]:
+            return p / "vcam_obs.so"
+        if low_parts and low_parts[-1] == "vcam_obs":
+            return p / "bin" / "64bit" / "vcam_obs.so"
+        if low_parts and low_parts[-1] == "plugins":
+            return p / "vcam_obs" / "bin" / "64bit" / "vcam_obs.so"
+        if low_parts and low_parts[-1] == "obs-studio":
+            return p / "plugins" / "vcam_obs" / "bin" / "64bit" / "vcam_obs.so"
+        if low_parts and low_parts[-1] == "obs-plugins":
+            return p / "vcam_obs.so"
+        return p / "vcam_obs" / "bin" / "64bit" / "vcam_obs.so"
 
     if p.suffix.lower() == ".dll":
         return p
@@ -170,7 +196,7 @@ def _path_needs_elevation(target_file: Path) -> bool:
 
 def _detect_running_obs_roots_win32() -> list[Path]:
     """Inspect running `obs64.exe` processes via Win32 Toolhelp32 API (zero subprocess overhead)."""
-    if sys.platform != "win32":
+    if sys.platform != "win32" or wintypes is None or not hasattr(ctypes, "windll"):
         return []
     roots: list[Path] = []
     TH32CS_SNAPPROCESS = 0x00000002
@@ -289,9 +315,105 @@ def _detect_common_obs_roots_win32() -> list[Path]:
     return [p for p in candidates if (p / "bin" / "64bit" / "obs64.exe").is_file() or (p / "obs-plugins" / "64bit").is_dir()]
 
 
+def _is_obs_running_linux(proc_root: Path = Path("/proc")) -> bool:
+    if not proc_root.is_dir():
+        return False
+    try:
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            comm_path = entry / "comm"
+            try:
+                if comm_path.read_text(encoding="utf-8", errors="ignore").strip() == "obs":
+                    return True
+            except OSError:
+                continue
+    except OSError:
+        return False
+    return False
+
+
+def _linux_plugin_present(target: Path) -> bool:
+    return target.is_file() or (target.parent / "libvcam_obs.so").is_file()
+
+
+def _detect_linux_obs_installations(
+    *,
+    home: Path | None = None,
+    xdg_config_home: Path | None = None,
+    proc_root: Path = Path("/proc"),
+) -> list[ObsInstallCandidate]:
+    home_dir = home or Path.home()
+    xdg_cfg = xdg_config_home or _linux_xdg_config_home()
+    running = _is_obs_running_linux(proc_root)
+
+    candidates: list[ObsInstallCandidate] = []
+    native_target = xdg_cfg / "obs-studio" / "plugins" / "vcam_obs" / "bin" / "64bit" / "vcam_obs.so"
+    candidates.append(
+        ObsInstallCandidate(
+            kind="programdata",
+            label=f"OBS Studio 用户插件目录: {native_target.parents[2]}",
+            obs_root=xdg_cfg / "obs-studio",
+            plugin_target=native_target,
+            source_hint="Linux 原生 OBS 28-32+ 标准插件目录",
+            is_running=running,
+            is_installed=_linux_plugin_present(native_target),
+        )
+    )
+
+    flatpak_root = home_dir / ".var" / "app" / "com.obsproject.Studio"
+    if flatpak_root.is_dir():
+        fp_target = (
+            flatpak_root
+            / "config"
+            / "obs-studio"
+            / "plugins"
+            / "vcam_obs"
+            / "bin"
+            / "64bit"
+            / "vcam_obs.so"
+        )
+        candidates.append(
+            ObsInstallCandidate(
+                kind="obs_dir",
+                label=f"Flatpak OBS 插件目录: {fp_target.parents[2]}",
+                obs_root=flatpak_root / "config" / "obs-studio",
+                plugin_target=fp_target,
+                source_hint="Flatpak 版 OBS (需共享 IPC/SHM，否则建议使用本地 HTTP 拉流)",
+                is_running=running,
+                is_installed=_linux_plugin_present(fp_target),
+            )
+        )
+
+    snap_root = home_dir / "snap" / "obs-studio" / "current"
+    if snap_root.is_dir():
+        snap_target = (
+            snap_root
+            / ".config"
+            / "obs-studio"
+            / "plugins"
+            / "vcam_obs"
+            / "bin"
+            / "64bit"
+            / "vcam_obs.so"
+        )
+        candidates.append(
+            ObsInstallCandidate(
+                kind="obs_dir",
+                label=f"Snap OBS 插件目录: {snap_target.parents[2]}",
+                obs_root=snap_root / ".config" / "obs-studio",
+                plugin_target=snap_target,
+                source_hint="Snap 版 OBS 用户插件目录",
+                is_running=running,
+                is_installed=_linux_plugin_present(snap_target),
+            )
+        )
+    return candidates
+
+
 def detect_obs_installations() -> list[ObsInstallCandidate]:
     """Detect all candidate OBS Studio plugin installation locations on the current OS."""
-    if sys.platform != "win32":
+    if sys.platform == "darwin":
         target = obs_plugin_install_target()
         return [
             ObsInstallCandidate(
@@ -299,10 +421,12 @@ def detect_obs_installations() -> list[ObsInstallCandidate]:
                 label="OBS Studio 用户插件目录",
                 obs_root=None,
                 plugin_target=target,
-                source_hint="系统标准插件目录",
+                source_hint="macOS 标准插件目录",
                 is_installed=target.is_file(),
             )
         ]
+    if sys.platform != "win32":
+        return _detect_linux_obs_installations()
 
     candidates: list[ObsInstallCandidate] = []
     seen_targets: set[str] = set()
@@ -394,7 +518,7 @@ def _ps_quote(s: str) -> str:
 
 def _run_elevated_powershell(script: str, timeout_ms: int = 60_000) -> tuple[bool, int]:
     """Run a PowerShell snippet via Windows UAC (`ShellExecuteExW` runas) and wait for exit code."""
-    if sys.platform != "win32":
+    if sys.platform != "win32" or wintypes is None or not hasattr(ctypes, "windll"):
         return False, -1
 
     SEE_MASK_NOCLOSEPROCESS = 0x00000040
@@ -511,6 +635,15 @@ def install_obs_plugin(
             os.chmod(dst, 0o755)
             plist_path = dst.parents[1] / "Info.plist"
             plist_path.write_text(_macos_plugin_info_plist(), encoding="utf-8")
+        elif sys.platform != "win32":
+            os.chmod(dst, 0o755)
+            # Clean up legacy sibling libvcam_obs.so when installing canonical vcam_obs.so
+            legacy_so = dst.parent / "libvcam_obs.so"
+            if dst.name == "vcam_obs.so" and legacy_so.is_file() and legacy_so.resolve() != dst.resolve():
+                try:
+                    legacy_so.unlink()
+                except OSError:
+                    pass
         _cleanup_legacy_misnamed_plugin(elevated=False)
         return (
             True,
@@ -649,7 +782,8 @@ def build_manual_install_guide(source_binary: Path | None = None, *, lang: str =
         return (
             "Linux manual install:\n"
             f"1. Binary: {src_str}\n"
-            "2. Copy to ~/.config/obs-studio/plugins/vcam_obs/bin/64bit/libvcam_obs.so\n"
+            "2. Copy to ~/.config/obs-studio/plugins/vcam_obs/bin/64bit/vcam_obs.so\n"
+            "   (Flatpak OBS: ~/.var/app/com.obsproject.Studio/config/obs-studio/plugins/vcam_obs/bin/64bit/vcam_obs.so)\n"
             "3. Restart OBS Studio and add 'FrameVCam Direct (Shared Memory)'."
         )
     if sys.platform == "win32":
@@ -670,6 +804,7 @@ def build_manual_install_guide(source_binary: Path | None = None, *, lang: str =
     return (
         "Linux 手动安装：\n"
         f"1. 插件位置：{src_str}\n"
-        "2. 复制至 ~/.config/obs-studio/plugins/vcam_obs/bin/64bit/libvcam_obs.so\n"
+        "2. 复制并重命名为 ~/.config/obs-studio/plugins/vcam_obs/bin/64bit/vcam_obs.so\n"
+        "   （Flatpak 版 OBS：~/.var/app/com.obsproject.Studio/config/obs-studio/plugins/vcam_obs/bin/64bit/vcam_obs.so）\n"
         "3. 重启 OBS Studio，添加「FrameVCam Direct (Shared Memory)」。"
     )
