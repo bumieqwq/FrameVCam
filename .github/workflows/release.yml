@@ -89,7 +89,7 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
 
-      - name: Run Rust unit tests & build OBS plugin and 64/32-bit DirectShow drivers
+      - name: Run Rust unit tests & build OBS plugin, DirectShow 64/32-bit, and Win11 MF drivers
         shell: pwsh
         run: |
           cargo test -p vcam-proto -p vcam-media-native -p vcam-obs-plugin -p vcam-vcam-dshow
@@ -97,6 +97,12 @@ jobs:
           cargo build --release -p vcam-obs-plugin -p vcam-vcam-dshow
           cargo build --release --target i686-pc-windows-msvc -p vcam-vcam-dshow --lib --example dshow_cross_arch_probe
           Copy-Item -Force target\i686-pc-windows-msvc\release\vcam_virtualcam64.dll target\release\vcam_virtualcam32.dll
+          cmake -S native/vcam-mf-source -B target/mf-build -A x64
+          cmake --build target/mf-build --config Release
+          Copy-Item -Force target\mf-build\Release\vcam_mf_source64.dll target\release\vcam_mf_source64.dll
+          Copy-Item -Force target\mf-build\Release\vcam_mf_ctl.exe target\release\vcam_mf_ctl.exe
+          .\target\mf-build\Release\vcam_mf_inproc_probe.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Install dependencies, build Rust core & PyInstaller
         working-directory: desktop
@@ -155,6 +161,14 @@ jobs:
           if (Test-Path ..\target\release\vcam_virtualcam32.dll) {
             Copy-Item ..\target\release\vcam_virtualcam32.dll dist\VCamDesktop\drivers\vcam_virtualcam32.dll
             Copy-Item ..\target\release\vcam_virtualcam32.dll dist\VCamDesktop\_internal\vcam_desktop\vendor\vcam_driver\vcam_virtualcam32.dll
+          }
+          if ((Test-Path ..\target\release\vcam_mf_source64.dll) -and (Test-Path ..\target\release\vcam_mf_ctl.exe)) {
+            Copy-Item ..\target\release\vcam_mf_source64.dll dist\VCamDesktop\drivers\vcam_mf_source64.dll
+            Copy-Item ..\target\release\vcam_mf_source64.dll dist\VCamDesktop\_internal\vcam_desktop\vendor\vcam_driver\vcam_mf_source64.dll
+            Copy-Item ..\target\release\vcam_mf_ctl.exe dist\VCamDesktop\drivers\vcam_mf_ctl.exe
+            Copy-Item ..\target\release\vcam_mf_ctl.exe dist\VCamDesktop\_internal\vcam_desktop\vendor\vcam_driver\vcam_mf_ctl.exe
+            Set-Content -Path dist\VCamDesktop\drivers\vcam-mf-win11-install.bat -Encoding ASCII -Value "@echo off`r`nmkdir `"%ProgramData%\FrameVCam\drivers`" 2>nul`r`nmkdir `"%ProgramData%\FrameVCam\shm`" 2>nul`r`ncopy /Y `"%~dp0vcam_mf_source64.dll`" `"%ProgramData%\FrameVCam\drivers\vcam_mf_source64.dll`" >nul`r`ncopy /Y `"%~dp0vcam_mf_ctl.exe`" `"%ProgramData%\FrameVCam\drivers\vcam_mf_ctl.exe`" >nul`r`nicacls `"%ProgramData%\FrameVCam\drivers`" /grant *S-1-5-19:(OI)(CI)RX *S-1-5-32-545:(OI)(CI)RX *S-1-15-2-1:(OI)(CI)RX /Q >nul`r`nicacls `"%ProgramData%\FrameVCam\shm`" /grant *S-1-5-32-545:(OI)(CI)M *S-1-5-19:(OI)(CI)R *S-1-5-18:(OI)(CI)F /Q >nul`r`n%SystemRoot%\System32\regsvr32.exe /s `"%ProgramData%\FrameVCam\drivers\vcam_mf_source64.dll`"`r`n`"%ProgramData%\FrameVCam\drivers\vcam_mf_ctl.exe`" register`r`nif errorlevel 1 (`r`n  echo Failed to register Win11 MF driver. Run as Administrator on Windows 11.`r`n  pause`r`n) else (`r`n  reg add `"HKLM\SOFTWARE\FrameVCam\MfVirtualCamera`" /v Registered /t REG_DWORD /d 1 /f >nul`r`n  echo FrameVCam (MF) Windows 11 virtual camera registered.`r`n)`r`n"
+            Set-Content -Path dist\VCamDesktop\drivers\vcam-mf-win11-uninstall.bat -Encoding ASCII -Value "@echo off`r`nif exist `"%ProgramData%\FrameVCam\drivers\vcam_mf_ctl.exe`" `"%ProgramData%\FrameVCam\drivers\vcam_mf_ctl.exe`" unregister`r`nif exist `"%ProgramData%\FrameVCam\drivers\vcam_mf_source64.dll`" %SystemRoot%\System32\regsvr32.exe /u /s `"%ProgramData%\FrameVCam\drivers\vcam_mf_source64.dll`"`r`nreg delete `"HKLM\SOFTWARE\FrameVCam\MfVirtualCamera`" /v Registered /f >nul 2>nul`r`necho FrameVCam (MF) Windows 11 virtual camera unregistered.`r`n"
           }
           Set-Content -Path dist\VCamDesktop\drivers\vcam-virtualcam-install.bat -Encoding ASCII -Value "@echo off`r`n%SystemRoot%\System32\regsvr32.exe /s `"%~dp0vcam_virtualcam64.dll`"`r`nif exist `"%~dp0vcam_virtualcam32.dll`" %SystemRoot%\SysWOW64\regsvr32.exe /s `"%~dp0vcam_virtualcam32.dll`"`r`nif errorlevel 1 (`r`n  echo Please run this script as Administrator.`r`n  pause`r`n) else (`r`n  echo FrameVCam virtual camera driver (64/32-bit) registered.`r`n)`r`n"
           Set-Content -Path dist\VCamDesktop\drivers\vcam-virtualcam-uninstall.bat -Encoding ASCII -Value "@echo off`r`n%SystemRoot%\System32\regsvr32.exe /u /s `"%~dp0vcam_virtualcam64.dll`"`r`nif exist `"%~dp0vcam_virtualcam32.dll`" %SystemRoot%\SysWOW64\regsvr32.exe /u /s `"%~dp0vcam_virtualcam32.dll`"`r`nif errorlevel 1 (`r`n  echo Please run this script as Administrator.`r`n  pause`r`n) else (`r`n  echo FrameVCam virtual camera driver unregistered.`r`n)`r`n"

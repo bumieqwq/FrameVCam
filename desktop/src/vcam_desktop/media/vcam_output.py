@@ -18,9 +18,12 @@ from vcam_desktop.rust_bridge import get_rust_core
 
 MACOS_DAL_PLUGIN_PATH = Path("/Library/CoreMediaIO/Plug-Ins/DAL/obs-mac-virtualcam.plugin")
 VCAM_DSHOW_CLSID = "{7C4E9B21-6F3A-4D88-B9E2-5A1D3F8E4C01}"
+VCAM_MF_SOURCE_CLSID = "{8D5FA032-7A4B-4E99-CAF3-6B2E409F5D02}"
 VCAM_DEFAULT_SHM_CHANNEL = "VCamVideoShmV1"
 VCAM_VIRTUALCAM_SHM_CHANNEL = "VCamVirtualCamShmV1"
 VCAM_DEVICE_DISPLAY_NAME = "FrameVCam"
+VCAM_MF_DEVICE_DISPLAY_NAME = "FrameVCam (MF)"
+_VCAM_MF_REG_KEY = r"SOFTWARE\FrameVCam\MfVirtualCamera"
 
 
 def _repo_root_candidates() -> list[Path]:
@@ -81,6 +84,127 @@ def installed_vcam_driver_dir() -> Path:
     """Return persistent system-readable driver directory (`%ProgramData%\\FrameVCam\\drivers`)."""
     prog_data = Path(os.environ.get("ProgramData", r"C:\ProgramData"))
     return prog_data / "FrameVCam" / "drivers"
+
+
+def installed_vcam_shm_dir() -> Path:
+    """Return persistent cross-session file-backed SHM directory (`%ProgramData%\\FrameVCam\\shm`)."""
+    prog_data = Path(os.environ.get("ProgramData", r"C:\ProgramData"))
+    return prog_data / "FrameVCam" / "shm"
+
+
+def mf_vcam_shm_file_path() -> Path:
+    """Return the file-backed SHM ring path shared between non-admin Desktop and Session-0 FrameServer."""
+    return installed_vcam_shm_dir() / "vcam_mf.shm"
+
+
+def is_win11_mf_vcam_supported() -> bool:
+    """Return True only on Windows 11 (22000+) where `mfsensorgroup.dll!MFCreateVirtualCamera` exists."""
+    if sys.platform != "win32":
+        return False
+    rc = get_rust_core()
+    if rc is not None and hasattr(rc, "win11_mf_vcam_supported"):
+        try:
+            return bool(rc.win11_mf_vcam_supported())
+        except Exception:
+            pass
+    try:
+        import ctypes
+
+        k32 = ctypes.windll.kernel32
+        k32.LoadLibraryW.argtypes = [ctypes.c_wchar_p]
+        k32.LoadLibraryW.restype = ctypes.c_void_p
+        k32.GetProcAddress.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        k32.GetProcAddress.restype = ctypes.c_void_p
+        k32.FreeLibrary.argtypes = [ctypes.c_void_p]
+        hmod = k32.LoadLibraryW("mfsensorgroup.dll")
+        if not hmod:
+            return False
+        try:
+            return bool(k32.GetProcAddress(hmod, b"MFCreateVirtualCamera"))
+        finally:
+            k32.FreeLibrary(hmod)
+    except Exception:
+        return False
+
+
+def find_built_vcam_mf_driver_dll() -> Path | None:
+    """Locate compiled Windows 11 Media Foundation `vcam_mf_source64.dll`."""
+    if sys.platform != "win32":
+        return None
+    rel_paths = [
+        Path("vcam_desktop") / "vendor" / "vcam_driver" / "vcam_mf_source64.dll",
+        Path("vendor") / "vcam_driver" / "vcam_mf_source64.dll",
+        Path("drivers") / "vcam_mf_source64.dll",
+        Path("target") / "release" / "vcam_mf_source64.dll",
+        Path("target") / "mf-build" / "Release" / "vcam_mf_source64.dll",
+        Path("target") / "mf-build" / "Debug" / "vcam_mf_source64.dll",
+    ]
+    for root in _repo_root_candidates():
+        for rel in rel_paths:
+            cand = root / rel
+            if cand.is_file():
+                return cand
+    return None
+
+
+def find_built_vcam_mf_ctl_exe() -> Path | None:
+    """Locate compiled `vcam_mf_ctl.exe` L2 System-lifetime lifecycle CLI helper."""
+    if sys.platform != "win32":
+        return None
+    rel_paths = [
+        Path("vcam_desktop") / "vendor" / "vcam_driver" / "vcam_mf_ctl.exe",
+        Path("vendor") / "vcam_driver" / "vcam_mf_ctl.exe",
+        Path("drivers") / "vcam_mf_ctl.exe",
+        Path("target") / "release" / "vcam_mf_ctl.exe",
+        Path("target") / "mf-build" / "Release" / "vcam_mf_ctl.exe",
+        Path("target") / "mf-build" / "Debug" / "vcam_mf_ctl.exe",
+    ]
+    for root in _repo_root_candidates():
+        for rel in rel_paths:
+            cand = root / rel
+            if cand.is_file():
+                return cand
+    return None
+
+
+def get_registered_vcam_mf_driver_path() -> Path | None:
+    """Return registered `InprocServer32` DLL path for FrameVCam Win11 MF media source, or None."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            rf"SOFTWARE\Classes\CLSID\{VCAM_MF_SOURCE_CLSID}\InprocServer32",
+        ) as key:
+            val, _ = winreg.QueryValueEx(key, "")
+            if isinstance(val, str) and val.strip():
+                return Path(val.strip().strip('"'))
+    except OSError:
+        return None
+    return None
+
+
+def _is_vcam_mf_system_marker_set() -> bool:
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _VCAM_MF_REG_KEY) as key:
+            val, _ = winreg.QueryValueEx(key, "Registered")
+            return int(val) == 1
+    except OSError:
+        return False
+
+
+def is_vcam_mf_driver_registered() -> bool:
+    """Return True if FrameVCam Win11 MF COM DLL is registered on disk AND L2 System camera is registered."""
+    if sys.platform != "win32":
+        return False
+    reg_path = get_registered_vcam_mf_driver_path()
+    return reg_path is not None and reg_path.is_file() and _is_vcam_mf_system_marker_set()
 
 
 def get_registered_vcam_driver_path() -> Path | None:
@@ -341,11 +465,178 @@ def unregister_vcam_native_driver(
     return False, f"regsvr32 卸载失败 (exit={rc})。"
 
 
+def format_mf_register_error(exit_code: int) -> str:
+    """Translate Windows MF virtual camera registration exit codes into actionable user diagnostics."""
+    u32 = exit_code & 0xFFFFFFFF
+    if u32 == 0x80070005:
+        return (
+            "Windows 11 原生驱动 (MF) 注册被系统访问控制拦截（E_ACCESSDENIED / 0x80070005）。\n"
+            "常见原因：系统启用了「智能应用控制 (Smart App Control)」或企业 WDAC 策略，阻止系统 FrameServer 加载未签名开源 DLL。\n"
+            "建议继续使用兼容全部浏览器、OBS、微信/QQ 与 32 位软件的经典 DirectShow「FrameVCam」独立驱动。"
+        )
+    if exit_code == 1223:
+        return "已取消管理员 UAC 授权，未修改 Windows 11 原生驱动状态。"
+    return (
+        f"Windows 11 原生驱动 (MF) 注册未完成（退出码 {exit_code} / 0x{u32:08X}）。\n"
+        "请确认当前系统为 Windows 11 (22000+) 并允许管理员权限，或改用经典 DirectShow「FrameVCam」驱动。"
+    )
+
+
+def register_vcam_mf_driver(
+    dll_path: Path | None = None,
+    *,
+    ctl_path: Path | None = None,
+    elevated: bool = True,
+) -> tuple[bool, str]:
+    """Deploy `vcam_mf_source64.dll` + `vcam_mf_ctl.exe` to `%ProgramData%\\FrameVCam\\drivers`,
+    configure cross-session `%ProgramData%\\FrameVCam\\shm` ACLs, register COM CLSID, and
+    persist the L2 System-lifetime `FrameVCam (MF)` Windows 11 virtual camera in a single UAC prompt."""
+    if sys.platform != "win32":
+        return False, "Windows 11 原生 Media Foundation 驱动仅支持 Windows 11 平台。"
+    if not is_win11_mf_vcam_supported():
+        return False, "当前系统不支持 MFCreateVirtualCamera（需要 Windows 11 22000+），请使用经典 DirectShow 独立驱动。"
+
+    src_dll = dll_path or find_built_vcam_mf_driver_dll()
+    if src_dll is None or not src_dll.is_file():
+        return False, "未找到 vcam_mf_source64.dll，请先构建 native/vcam-mf-source。"
+    src_ctl = ctl_path or find_built_vcam_mf_ctl_exe()
+    if src_ctl is None or not src_ctl.is_file():
+        return False, "未找到 vcam_mf_ctl.exe，请先构建 native/vcam-mf-source。"
+
+    drv_dir = installed_vcam_driver_dir()
+    shm_dir = installed_vcam_shm_dir()
+    dst_dll = drv_dir / "vcam_mf_source64.dll"
+    dst_ctl = drv_dir / "vcam_mf_ctl.exe"
+    reg64 = _system_regsvr32("64")
+
+    if elevated:
+        steps = [
+            "$ErrorActionPreference = 'Stop'",
+            _PS_STAGE_DLL_HELPER,
+            f"New-Item -ItemType Directory -Force -Path {_ps_quote(str(drv_dir))} | Out-Null",
+            f"New-Item -ItemType Directory -Force -Path {_ps_quote(str(shm_dir))} | Out-Null",
+        ]
+        if dst_dll.resolve() != src_dll.resolve():
+            steps.append(f"Stage-Dll {_ps_quote(str(src_dll))} {_ps_quote(str(dst_dll))}")
+        if dst_ctl.resolve() != src_ctl.resolve():
+            steps.append(f"Stage-Dll {_ps_quote(str(src_ctl))} {_ps_quote(str(dst_ctl))}")
+        steps.extend([
+            f"icacls {_ps_quote(str(drv_dir))} /grant '*S-1-5-19:(OI)(CI)RX' '*S-1-5-32-545:(OI)(CI)RX' '*S-1-15-2-1:(OI)(CI)RX' /Q | Out-Null",
+            f"icacls {_ps_quote(str(shm_dir))} /grant '*S-1-5-32-545:(OI)(CI)M' '*S-1-5-19:(OI)(CI)R' '*S-1-5-18:(OI)(CI)F' /Q | Out-Null",
+            f"$pReg = Start-Process -FilePath {_ps_quote(reg64)} -ArgumentList @('/s', {_ps_quote(str(dst_dll))}) -Wait -PassThru",
+            "if ($pReg.ExitCode -ne 0) { exit $pReg.ExitCode }",
+            f"$pCtl = Start-Process -FilePath {_ps_quote(str(dst_ctl))} -ArgumentList @('register') -Wait -PassThru -WindowStyle Hidden",
+            "if ($pCtl.ExitCode -ne 0) { exit $pCtl.ExitCode }",
+            "New-Item -Path 'HKLM:\\SOFTWARE\\FrameVCam\\MfVirtualCamera' -Force | Out-Null",
+            "Set-ItemProperty -Path 'HKLM:\\SOFTWARE\\FrameVCam\\MfVirtualCamera' -Name 'Registered' -Value 1 -Type DWord",
+            "exit 0",
+        ])
+        ok, code = _run_elevated_powershell("\n".join(steps))
+        if ok and is_vcam_mf_driver_registered():
+            return (
+                True,
+                f"已成功注册 Windows 11 原生虚拟摄像头驱动（常驻系统设备，位于 {drv_dir}）。\n"
+                "系统相机、新版 Teams 及浏览器中将显示为「FrameVCam (MF) Windows Virtual Camera」，"
+                "与经典 DirectShow「FrameVCam」清晰区分且可安全共存。",
+            )
+        return False, format_mf_register_error(code)
+
+    try:
+        shm_dir.mkdir(parents=True, exist_ok=True)
+        if dst_dll.resolve() != src_dll.resolve():
+            _stage_dll_file(src_dll, dst_dll)
+        if dst_ctl.resolve() != src_ctl.resolve():
+            _stage_dll_file(src_ctl, dst_ctl)
+    except OSError as exc:
+        return False, f"部署 Win11 MF 驱动文件失败：{exc}"
+
+    p_reg = subprocess.run([reg64, "/s", str(dst_dll)], check=False)
+    if p_reg.returncode != 0:
+        return False, format_mf_register_error(p_reg.returncode)
+    p_ctl = subprocess.run([str(dst_ctl), "register"], check=False)
+    if p_ctl.returncode != 0:
+        return False, format_mf_register_error(p_ctl.returncode)
+    return True, f"已注册 Windows 11 原生虚拟摄像头驱动（{VCAM_MF_DEVICE_DISPLAY_NAME}）。"
+
+
+def unregister_vcam_mf_driver(
+    dll_path: Path | None = None,
+    *,
+    ctl_path: Path | None = None,
+    elevated: bool = True,
+) -> tuple[bool, str]:
+    """Remove the persistent L2 System-lifetime `FrameVCam (MF)` camera, unregister COM DLL, and clean up files."""
+    if sys.platform != "win32":
+        return False, "Windows 11 原生 Media Foundation 驱动仅支持 Windows 11 平台。"
+    drv_dir = installed_vcam_driver_dir()
+    shm_file = mf_vcam_shm_file_path()
+    persisted_dll = drv_dir / "vcam_mf_source64.dll"
+    persisted_ctl = drv_dir / "vcam_mf_ctl.exe"
+
+    reg_dll = get_registered_vcam_mf_driver_path()
+    dll_to_unreg = (
+        dll_path
+        or (reg_dll if reg_dll is not None and reg_dll.is_file() else None)
+        or (persisted_dll if persisted_dll.is_file() else None)
+        or find_built_vcam_mf_driver_dll()
+    )
+    ctl_to_use = (
+        ctl_path
+        or (persisted_ctl if persisted_ctl.is_file() else None)
+        or find_built_vcam_mf_ctl_exe()
+    )
+    reg64 = _system_regsvr32("64")
+
+    if elevated:
+        steps = ["$ErrorActionPreference = 'Continue'", "$rc = 0"]
+        if ctl_to_use is not None and ctl_to_use.is_file():
+            steps.append(
+                f"$pCtl = Start-Process -FilePath {_ps_quote(str(ctl_to_use))} -ArgumentList @('unregister') -Wait -PassThru -WindowStyle Hidden"
+            )
+        if dll_to_unreg is not None and dll_to_unreg.is_file():
+            steps.append(
+                f"$pReg = Start-Process -FilePath {_ps_quote(reg64)} -ArgumentList @('/u', '/s', {_ps_quote(str(dll_to_unreg))}) -Wait -PassThru; if ($pReg.ExitCode -ne 0) {{ $rc = $pReg.ExitCode }}"
+            )
+        steps.append(
+            "Remove-ItemProperty -Path 'HKLM:\\SOFTWARE\\FrameVCam\\MfVirtualCamera' -Name 'Registered' -ErrorAction SilentlyContinue"
+        )
+        for p in (persisted_dll, persisted_ctl, shm_file):
+            steps.append(
+                f"if (Test-Path -LiteralPath {_ps_quote(str(p))}) {{ Remove-Item -LiteralPath {_ps_quote(str(p))} -Force -ErrorAction SilentlyContinue }}"
+            )
+        for p in (persisted_dll, persisted_ctl):
+            steps.append(
+                f"Get-ChildItem -LiteralPath {_ps_quote(str(drv_dir))} -Filter {_ps_quote(p.name + '.old.*')} -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue"
+            )
+        steps.append("exit $rc")
+        ok, code = _run_elevated_powershell("\n".join(steps))
+        if ok and not is_vcam_mf_driver_registered():
+            return True, "已卸载 Windows 11 原生驱动 (FrameVCam MF) 并清理系统虚拟摄像头节点（不影响经典 DirectShow 驱动）。"
+        return False, f"卸载 Windows 11 原生驱动未完成（退出码 {code}，请关闭占用相机的软件后重试）。"
+
+    if ctl_to_use is not None and ctl_to_use.is_file():
+        subprocess.run([str(ctl_to_use), "unregister"], check=False)
+    rc = 0
+    if dll_to_unreg is not None and dll_to_unreg.is_file():
+        rc = subprocess.run([reg64, "/u", "/s", str(dll_to_unreg)], check=False).returncode
+    return (rc == 0), ("已卸载 Win11 原生驱动。" if rc == 0 else f"regsvr32 卸载失败 (exit={rc})。")
+
+
 def detect_available_backends() -> list[str]:
     if sys.platform == "win32":
-        if is_vcam_native_driver_registered():
-            return ["vcam", "obs", "unitycapture"]
-        return ["obs", "unitycapture", "vcam"]
+        backends: list[str] = []
+        has_ds = is_vcam_native_driver_registered()
+        has_mf = is_vcam_mf_driver_registered()
+        if has_ds:
+            backends.append("vcam")
+        if has_mf:
+            backends.append("vcam_mf")
+        backends.extend(["obs", "unitycapture"])
+        if not has_ds:
+            backends.append("vcam")
+        if not has_mf and is_win11_mf_vcam_supported():
+            backends.append("vcam_mf")
+        return backends
     if sys.platform == "darwin":
         return ["obs"]
     return ["v4l2loopback"]
@@ -354,7 +645,7 @@ def detect_available_backends() -> list[str]:
 def preferred_native_format_for_backend(backend: str | None) -> list[str]:
     """Return ordered pixel format candidates avoiding redundant CPU RGB<->YUV conversion."""
     b = (backend or "").lower()
-    if b == "vcam":
+    if b in ("vcam", "vcam_mf", "vcam+mf"):
         return ["nv12"]
     if sys.platform == "win32" and b in ("obs", ""):
         return ["nv12", "rgb"]
@@ -397,12 +688,19 @@ def build_missing_driver_help() -> str:
 
 
 class VirtualCamOutput:
-    """Thin lifecycle manager supporting FrameVCam native SHM DirectShow (`vcam`) and `pyvirtualcam` backends."""
+    """Thin lifecycle manager supporting FrameVCam DirectShow (`vcam`), Windows 11 MF (`vcam_mf`),
+    auto dual-feed coexistence, and `pyvirtualcam` backends."""
 
-    def __init__(self, shm_channel: str = VCAM_VIRTUALCAM_SHM_CHANNEL) -> None:
+    def __init__(
+        self,
+        shm_channel: str = VCAM_VIRTUALCAM_SHM_CHANNEL,
+        mf_shm_file: Path | None = None,
+    ) -> None:
         self._cam = None
         self._shm_writer = None
+        self._mf_shm_writer = None
         self._shm_channel = shm_channel
+        self._mf_shm_file = mf_shm_file
         self._next_pace_ts = 0.0
         self._width = 1280
         self._height = 720
@@ -413,7 +711,11 @@ class VirtualCamOutput:
 
     @property
     def is_open(self) -> bool:
-        return self._cam is not None or self._shm_writer is not None
+        return (
+            self._cam is not None
+            or self._shm_writer is not None
+            or self._mf_shm_writer is not None
+        )
 
     @property
     def pixel_format(self) -> str:
@@ -426,17 +728,47 @@ class VirtualCamOutput:
             return ""
         return f"{self._device_name} ({self._backend_name}, {self._pixel_format.upper()})"
 
-    def _open_native_vcam(self, width: int, height: int, fps: int) -> str:
+    def _open_native_vcam(
+        self,
+        width: int,
+        height: int,
+        fps: int,
+        *,
+        use_dshow: bool = True,
+        use_mf: bool = False,
+    ) -> str:
         rc = get_rust_core()
         if rc is None or not hasattr(rc, "RustShmVideoWriter"):
             raise RuntimeError("Rust 共享内存内核 (vcam_core.RustShmVideoWriter) 不可用。")
-        writer = rc.RustShmVideoWriter(self._shm_channel)
-        self._shm_writer = writer
+
+        ds_writer = rc.RustShmVideoWriter(self._shm_channel) if use_dshow else None
+        mf_writer = None
+        if use_mf:
+            mf_path = self._mf_shm_file or mf_vcam_shm_file_path()
+            try:
+                mf_writer = rc.RustShmVideoWriter(self._shm_channel, str(mf_path))
+            except Exception as exc:
+                if ds_writer is None:
+                    raise RuntimeError(
+                        f"无法打开 Windows 11 原生驱动共享内存文件 ({mf_path})。\n"
+                        "请先点击「注册 Win11 原生驱动 (MF)」完成目录权限初始化，或改用经典 DirectShow 驱动。\n"
+                        f"底层详情：{exc}"
+                    ) from exc
+
+        self._shm_writer = ds_writer
+        self._mf_shm_writer = mf_writer
         self._width = int(width)
         self._height = int(height)
         self._fps = max(1, int(fps))
-        self._backend_name = "vcam"
-        self._device_name = VCAM_DEVICE_DISPLAY_NAME
+        if ds_writer is not None and mf_writer is not None:
+            self._backend_name = "vcam+mf"
+            self._device_name = f"{VCAM_DEVICE_DISPLAY_NAME} + {VCAM_MF_DEVICE_DISPLAY_NAME}"
+        elif mf_writer is not None:
+            self._backend_name = "vcam_mf"
+            self._device_name = VCAM_MF_DEVICE_DISPLAY_NAME
+        else:
+            self._backend_name = "vcam"
+            self._device_name = VCAM_DEVICE_DISPLAY_NAME
         self._pixel_format = "nv12"
         self._next_pace_ts = time.perf_counter()
         return self.device_info
@@ -452,14 +784,19 @@ class VirtualCamOutput:
         self.close()
         pref = (preferred_backend or "auto").strip().lower()
         if pref == "vcam":
-            return self._open_native_vcam(width, height, fps)
+            return self._open_native_vcam(width, height, fps, use_dshow=True, use_mf=False)
+        if pref == "vcam_mf":
+            return self._open_native_vcam(width, height, fps, use_dshow=False, use_mf=True)
 
-        # In auto mode on Windows, prefer native VCam Virtual Camera if registered!
-        if pref == "auto" and sys.platform == "win32" and is_vcam_native_driver_registered():
-            try:
-                return self._open_native_vcam(width, height, fps)
-            except Exception:
-                pass
+        # In auto mode on Windows, feed whichever native FrameVCam drivers are registered (or BOTH simultaneously!).
+        if pref == "auto" and sys.platform == "win32":
+            has_ds = is_vcam_native_driver_registered()
+            has_mf = is_vcam_mf_driver_registered()
+            if has_ds or has_mf:
+                try:
+                    return self._open_native_vcam(width, height, fps, use_dshow=has_ds, use_mf=has_mf)
+                except Exception:
+                    pass
 
         try:
             import pyvirtualcam
@@ -477,7 +814,7 @@ class VirtualCamOutput:
         if pref and pref != "auto":
             backends = [pref]
         else:
-            backends = [b for b in detect_available_backends() if b != "vcam"] + [None]
+            backends = [b for b in detect_available_backends() if b not in ("vcam", "vcam_mf")] + [None]
 
         last_err: Exception | None = None
         for backend in backends:
@@ -508,23 +845,37 @@ class VirtualCamOutput:
 
     def send(self, frame: np.ndarray) -> None:
         """Send a frame in either active native format or RGB24 (auto-converted if needed)."""
-        if self._shm_writer is not None:
+        if self._shm_writer is not None or self._mf_shm_writer is not None:
             if frame.ndim == 3 and frame.shape == (self._height, self._width, 3):
                 frame = convert_rgb_to_vcam_format(frame, "nv12")
             elif not frame.flags["C_CONTIGUOUS"]:
                 frame = np.ascontiguousarray(frame)
             flat = frame.reshape(-1)
-            self._shm_writer.write_frame(
-                flat,
-                self._width,
-                self._height,
-                self._fps,
-                1,
-                "nv12",
-                0,
-                False,
-                time.monotonic_ns(),
-            )
+            ts = time.monotonic_ns()
+            if self._shm_writer is not None:
+                self._shm_writer.write_frame(
+                    flat,
+                    self._width,
+                    self._height,
+                    self._fps,
+                    1,
+                    "nv12",
+                    0,
+                    False,
+                    ts,
+                )
+            if self._mf_shm_writer is not None:
+                self._mf_shm_writer.write_frame(
+                    flat,
+                    self._width,
+                    self._height,
+                    self._fps,
+                    1,
+                    "nv12",
+                    0,
+                    False,
+                    ts,
+                )
             return
 
         if self._cam is None:
@@ -547,15 +898,16 @@ class VirtualCamOutput:
         self._cam.send(frame)
 
     def set_inactive(self) -> None:
-        """Signal disconnect/idle to native SHM driver so consumers immediately show standby."""
-        if self._shm_writer is not None:
-            try:
-                self._shm_writer.set_inactive()
-            except Exception:
-                pass
+        """Signal disconnect/idle to native SHM drivers so consumers immediately show standby."""
+        for writer in (self._shm_writer, self._mf_shm_writer):
+            if writer is not None:
+                try:
+                    writer.set_inactive()
+                except Exception:
+                    pass
 
     def sleep_until_next_frame(self) -> None:
-        if self._shm_writer is not None:
+        if self._shm_writer is not None or self._mf_shm_writer is not None:
             interval = 1.0 / max(1.0, float(self._fps))
             self._next_pace_ts += interval
             now = time.perf_counter()
@@ -571,12 +923,14 @@ class VirtualCamOutput:
             self._cam.sleep_until_next_frame()
 
     def close(self) -> None:
-        if self._shm_writer is not None:
-            try:
-                self._shm_writer.set_inactive()
-            except Exception:
-                pass
-            self._shm_writer = None
+        for writer in (self._shm_writer, self._mf_shm_writer):
+            if writer is not None:
+                try:
+                    writer.set_inactive()
+                except Exception:
+                    pass
+        self._shm_writer = None
+        self._mf_shm_writer = None
         if self._cam is not None:
             try:
                 self._cam.close()

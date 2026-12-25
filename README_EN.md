@@ -27,7 +27,7 @@ An open-source, no-watermark Android virtual webcam for Windows & macOS — a fr
 
 - **Open Source & Free**: Licensed under GPL-3.0 with no watermarks or subscriptions. Releases are built from source by GitHub Actions with SHA256 checksums and SLSA provenance attestations.
 - **Native OBS Studio Plugin**: Lightweight pure-Rust plugin reading lock-free shared-memory NV12 frames directly (~1–3 ms latency, zero extra GPU encoding overhead, instant clear on disconnect) with an interactive OBS path verification & UAC installer dialog.
-- **Standalone Windows Virtual Camera Driver (`FrameVCam`)**: Built-in **64-bit + 32-bit (WOW64) dual-architecture** `FrameVCam` DirectShow filter supporting `NV12 / YUY2 / I420 / RGB24 / RGB32`, up to 4K60 and portrait output, compatible with Chrome / Edge / Firefox, Zoom, Discord, WeChat, QQ, legacy 32-bit apps, and OBS without requiring OBS Virtual Camera.
+- **Standalone Windows Virtual Camera Drivers (`FrameVCam` & `FrameVCam (MF)`)**: Built-in **64+32-bit DirectShow** (`FrameVCam`) plus optional **Windows 11 Native Media Foundation System driver** (`FrameVCam (MF)`) supporting `NV12 / YUY2 / I420 / RGB24 / RGB32`, up to 4K60 and portrait output — compatible with Windows 11 Camera UWP, modern MSIX Teams, Chrome / Edge / Firefox, Zoom, Discord, WeChat, QQ, legacy 32-bit apps, and OBS without requiring OBS Virtual Camera.
 - **Wireless & USB Plug-and-Play**: One-tap QR pairing over LAN or USB wired mode with bundled official `adb`, adaptive fallback, and packet-loss recovery.
 - **Live Cropping & Multi-Codec Acceleration**: Draggable ROI crop canvas, output horizontal mirror toggle, H.264 / HEVC / AV1 hardware decoding, and a high-performance Rust core.
 
@@ -67,7 +67,7 @@ An open-source, no-watermark Android virtual webcam for Windows & macOS — a fr
 ## Verify Release Artifacts
 
 ```bash
-gh attestation verify vcam-desktop-windows-x64-v0.10.2.zip --repo bumieqwq/FrameVCam
+gh attestation verify vcam-desktop-windows-x64-v0.11.0.zip --repo bumieqwq/FrameVCam
 ```
 
 ## Build from Source

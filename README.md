@@ -27,7 +27,7 @@
 
 - **开源免费 · 无水印无订阅**：基于 GPL-3.0 协议完全开源，所有 Release 均由 GitHub Actions 从源码自动构建并附带校验与溯源证明。
 - **OBS 原生插件直连**：轻量级纯 Rust 插件（`vcam_obs.dll` / `libvcam_obs.dylib`）直接读取共享内存画面，毫秒级延迟、零额外 GPU 编码占用、断流自动清画，内置智能路径确认与 UAC 安装向导。
-- **独立虚拟摄像头驱动 (`FrameVCam`)**：Windows 内置 **64 位 + 32 位 (WOW64) 双架构** `FrameVCam` 独立 DirectShow 驱动，原生支持 `NV12 / YUY2 / I420 / RGB24 / RGB32`、4K60 与竖屏输出，全面兼容 Chrome / Edge / Firefox、微信、QQ、腾讯会议、Zoom、Discord 与 OBS（含旧版 32 位客户端），无需依赖 OBS 虚拟摄像头。
+- **独立虚拟摄像头驱动 (`FrameVCam` / `FrameVCam (MF)`)**：Windows 内置 **64+32 位经典 DirectShow**（`FrameVCam`）与 **Windows 11 原生 Media Foundation 常驻驱动**（`FrameVCam (MF)`），原生支持 `NV12 / YUY2 / I420 / RGB24 / RGB32`、4K60 与竖屏输出，全面兼容 Windows 11 自带相机 UWP、新版 Teams、Chrome / Edge / Firefox、微信、QQ、会议软件、OBS 与 32 位客户端，两者可独立安装或安全共存。
 - **无线 & USB 即插即用**：支持局域网扫码一键连接与 USB 有线直连，内置官方 `adb`，弱网自动回落与抗丢包恢复。
 - **实时裁剪与多编码硬解**：自由框选输出区域，支持跟随输入/跟随输出、仅虚拟摄像头水平镜像、H.264 / HEVC / AV1 硬解切换与高性能 Rust 内核。
 
@@ -67,7 +67,7 @@
 ## 校验构建产物
 
 ```bash
-gh attestation verify vcam-desktop-windows-x64-v0.10.2.zip --repo bumieqwq/FrameVCam
+gh attestation verify vcam-desktop-windows-x64-v0.11.0.zip --repo bumieqwq/FrameVCam
 ```
 
 ## 从源码运行

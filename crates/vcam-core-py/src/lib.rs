@@ -1007,10 +1007,14 @@ struct PyShmVideoWriter {
 #[pymethods]
 impl PyShmVideoWriter {
     #[new]
-    #[pyo3(signature = (name = DEFAULT_SHM_NAME))]
-    fn new(name: &str) -> PyResult<Self> {
-        let writer = ShmVideoWriter::create_or_open(name)
-            .map_err(|e| PyRuntimeError::new_err(format!("SHM writer open failed: {e}")))?;
+    #[pyo3(signature = (name = DEFAULT_SHM_NAME, file_path = None))]
+    fn new(name: &str, file_path: Option<String>) -> PyResult<Self> {
+        let writer = if let Some(fp) = file_path.filter(|s| !s.trim().is_empty()) {
+            ShmVideoWriter::create_or_open_file(std::path::Path::new(&fp))
+        } else {
+            ShmVideoWriter::create_or_open(name)
+        }
+        .map_err(|e| PyRuntimeError::new_err(format!("SHM writer open failed: {e}")))?;
         Ok(Self {
             inner: Mutex::new(writer),
         })
@@ -1076,10 +1080,14 @@ struct PyShmVideoReader {
 #[pymethods]
 impl PyShmVideoReader {
     #[new]
-    #[pyo3(signature = (name = DEFAULT_SHM_NAME))]
-    fn new(name: &str) -> PyResult<Self> {
-        let reader = ShmVideoReader::open(name)
-            .map_err(|e| PyRuntimeError::new_err(format!("SHM reader open failed: {e}")))?;
+    #[pyo3(signature = (name = DEFAULT_SHM_NAME, file_path = None))]
+    fn new(name: &str, file_path: Option<String>) -> PyResult<Self> {
+        let reader = if let Some(fp) = file_path.filter(|s| !s.trim().is_empty()) {
+            ShmVideoReader::open_file(std::path::Path::new(&fp))
+        } else {
+            ShmVideoReader::open(name)
+        }
+        .map_err(|e| PyRuntimeError::new_err(format!("SHM reader open failed: {e}")))?;
         Ok(Self {
             inner: reader,
             scratch: Mutex::new(Vec::new()),
@@ -1139,6 +1147,37 @@ impl PyShmVideoReader {
     }
 }
 
+/// Dynamically probe whether Windows 11 `mfsensorgroup.dll!MFCreateVirtualCamera` is available.
+/// Never statically links `mfsensorgroup.lib`, keeping Windows 10 imports 100% safe.
+#[pyfunction]
+fn win11_mf_vcam_supported() -> bool {
+    #[cfg(windows)]
+    {
+        use std::ffi::{c_char, c_void};
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+            fn GetProcAddress(hmodule: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
+            fn FreeLibrary(hlib_module: *mut c_void) -> i32;
+        }
+        let dll: Vec<u16> = "mfsensorgroup.dll\0".encode_utf16().collect();
+        let hmod = unsafe { LoadLibraryW(dll.as_ptr()) };
+        if hmod.is_null() {
+            return false;
+        }
+        let sym = b"MFCreateVirtualCamera\0";
+        let proc = unsafe { GetProcAddress(hmod, sym.as_ptr() as *const c_char) };
+        unsafe {
+            FreeLibrary(hmod);
+        }
+        !proc.is_null()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 #[pyfunction]
 fn rust_core_info<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
@@ -1151,6 +1190,7 @@ fn rust_core_info<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("yuv_direct_pipeline", true)?;
     d.set_item("nvdec_hw_scale_supported", true)?;
     d.set_item("shm_video_queue", true)?;
+    d.set_item("win11_mf_vcam_supported", win11_mf_vcam_supported())?;
     d.set_item("gil_free", true)?;
     Ok(d)
 }
@@ -1179,6 +1219,7 @@ fn vcam_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rust_nv12_planes_to_rgb24, m)?)?;
     m.add_function(wrap_pyfunction!(rust_transform_nv12_to_rgb24, m)?)?;
     m.add_function(wrap_pyfunction!(rust_transform_nv12_to_vcam, m)?)?;
+    m.add_function(wrap_pyfunction!(win11_mf_vcam_supported, m)?)?;
     m.add_function(wrap_pyfunction!(rust_core_info, m)?)?;
     Ok(())
 }

@@ -471,9 +471,9 @@ def _macos_plugin_info_plist() -> str:
     <key>CFBundlePackageType</key>
     <string>BNDL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.10.2</string>
+    <string>0.11.0</string>
     <key>CFBundleVersion</key>
-    <string>0.10.2</string>
+    <string>0.11.0</string>
 </dict>
 </plist>
 """
