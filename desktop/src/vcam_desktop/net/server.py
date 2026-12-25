@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import random
 import socket
+import sys
 import threading
 import time
 from collections.abc import Callable
@@ -86,6 +87,12 @@ class VcamTcpServer:
         return self._running
 
     @property
+    def bound_host(self) -> str:
+        if self._server_sock is not None:
+            return str(self._server_sock.getsockname()[0])
+        return self._host
+
+    @property
     def bound_port(self) -> int:
         if self._server_sock is not None:
             return int(self._server_sock.getsockname()[1])
@@ -111,10 +118,18 @@ class VcamTcpServer:
             self._port = port
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((self._host, self._port))
-        sock.listen(4)
-        sock.settimeout(0.5)
+        if sys.platform == "win32":
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            sock.bind((self._host, self._port))
+            sock.listen(4)
+            sock.settimeout(0.5)
+        except OSError:
+            sock.close()
+            raise
 
         self._server_sock = sock
         bound = int(sock.getsockname()[1])

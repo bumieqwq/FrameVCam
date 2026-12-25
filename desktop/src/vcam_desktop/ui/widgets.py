@@ -10,6 +10,7 @@ from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QFontMetrics, QPainter
 from PySide6.QtWidgets import (
     QButtonGroup,
+    QComboBox,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -371,3 +372,13 @@ class LinkMetricsPill(QFrame):
             self.loss_label.setText(f"{loss_pct:.1f}%")
             self.loss_label.setProperty("level", level)
             repolish(self.loss_label)
+
+
+class PopupRefreshComboBox(QComboBox):
+    """QComboBox emitting `about_to_show_popup` right before expanding so dynamic lists stay fresh."""
+
+    about_to_show_popup = Signal()
+
+    def showPopup(self) -> None:  # noqa: N802 - Qt API override
+        self.about_to_show_popup.emit()
+        super().showPopup()

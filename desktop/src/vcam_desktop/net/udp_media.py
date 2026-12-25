@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import socket
 import struct
+import sys
 import threading
 import time
 from collections import deque
@@ -274,6 +275,12 @@ class UdpMediaServer:
         self._bound_port = 0
 
     @property
+    def bound_host(self) -> str:
+        if self._sock is not None:
+            return str(self._sock.getsockname()[0])
+        return ""
+
+    @property
     def bound_port(self) -> int:
         return self._bound_port
 
@@ -302,12 +309,20 @@ class UdpMediaServer:
     def start(self, host: str, port: int) -> int:
         self.stop()
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if sys.platform == "win32":
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
         except OSError:
             pass
-        sock.bind((host, port))
+        try:
+            sock.bind((host, port))
+        except OSError:
+            sock.close()
+            raise
         sock.settimeout(0.4)
         self._sock = sock
         self._bound_port = int(sock.getsockname()[1])

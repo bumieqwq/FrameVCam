@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 from vcam_desktop.ui.i18n import tr
 from vcam_desktop.ui.icons import icon_size, load_icon
 from vcam_desktop.ui.theme import PALETTE
-from vcam_desktop.ui.widgets import ElidedLabel, LinkMetricsPill, make_divider
+from vcam_desktop.ui.widgets import ElidedLabel, LinkMetricsPill, PopupRefreshComboBox, make_divider
 
 
 class TopBar(QWidget):
@@ -37,12 +37,11 @@ class TopBar(QWidget):
         self.wifi_icon_label.setPixmap(load_icon("wifi-off", PALETTE["text_muted"], 18).pixmap(18, 18))
         layout.addWidget(self.wifi_icon_label)
 
-        self.ip_combo = QComboBox(self)
+        self.ip_combo = PopupRefreshComboBox(self)
         self.ip_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.ip_combo.setMinimumContentsLength(14)
         self.ip_combo.setMinimumWidth(156)
         self.ip_combo.setMaximumWidth(235)
-        self.ip_combo.view().setMinimumWidth(260)
         layout.addWidget(self.ip_combo)
 
         self.refresh_ip_btn = QPushButton(self)
