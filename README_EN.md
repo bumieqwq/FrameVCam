@@ -2,7 +2,7 @@
 
 English | [简体中文](README.md)
 
-An open-source, no-watermark Android virtual webcam for **Windows 10/11** and **macOS 12.7+ Intel** — a free DroidCam / Iriun alternative with **USB & Wi-Fi**, **up to 4K60 / 1080p120**, **live ROI cropping**, **standalone Windows virtual camera drivers**, and a **low-latency Rust OBS Studio plugin**.
+An open-source, no-watermark Android virtual webcam for **Windows 10/11**, **macOS 12.7+ Intel**, and **Linux (Ubuntu / Fedora / Arch / AppImage / Flatpak / source tarball)** — a free DroidCam / Iriun alternative with **USB & Wi-Fi**, **up to 4K60 / 1080p120**, **live ROI cropping**, **standalone Windows drivers & rootless Linux PipeWire virtual camera**, and a **low-latency Rust OBS Studio plugin**.
 
 [![CI](https://github.com/bumieqwq/FrameVCam/actions/workflows/ci.yml/badge.svg)](https://github.com/bumieqwq/FrameVCam/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/bumieqwq/FrameVCam)](https://github.com/bumieqwq/FrameVCam/releases)
@@ -77,8 +77,11 @@ Because FrameVCam is maintained independently with a limited set of test devices
 ## Requirements
 
 - **Phone**: Android 7.0 or newer.
-- **Computer**: Windows 10/11 (x64) or macOS 12.7+ (Intel x86_64).
-- **Virtual Camera**: On Windows, use the built-in one-click **FrameVCam** driver. On macOS, install **OBS Studio** and toggle its Virtual Camera once to initialize the system extension.
+- **Computer**: Windows 10/11 (x64), macOS 12.7+ (Intel x86_64), or Linux (x86_64: Ubuntu 22.04+ / Debian 12+ / Fedora 41+ / Arch Linux).
+- **Virtual Camera**:
+  - **Windows**: Use the built-in one-click **FrameVCam** driver.
+  - **Linux**: Built-in **PipeWire Native** virtual camera (zero root, Secure-Boot & Flatpak safe, works directly with Firefox, Chrome, and OBS 30+) plus **`v4l2loopback`** fallback for legacy V4L2-only apps.
+  - **macOS**: Install **OBS Studio** and toggle its Virtual Camera once to initialize the system extension.
 
 ## Quick Start
 
@@ -108,12 +111,17 @@ gh attestation verify vcam-desktop-windows-x64-v0.11.2.zip --repo bumieqwq/Frame
 
 ```bash
 # Rust unit tests
-cargo test -p vcam-proto -p vcam-media-native -p vcam-obs-plugin -p vcam-vcam-dshow
+cargo test -p vcam-proto -p vcam-media-native -p vcam-obs-plugin -p vcam-vcam-pipewire -p vcam-vcam-dshow
 
-# Desktop (Windows: Python 3.12 / macOS 12.7 Intel: Python 3.11)
+# Desktop (Windows: Python 3.12 / macOS 12.7 Intel: Python 3.11 / Linux: Python 3.11-3.14)
 cd desktop
-pip install -r requirements-win.txt -e .   # Use requirements-mac12.txt on macOS
+pip install -r requirements-win.txt -e .   # macOS: requirements-mac12.txt; Linux: requirements-linux.txt
 python -m vcam_desktop
+
+# Linux source build & install (see also packaging/linux/arch/PKGBUILD & packaging/flatpak/)
+make -f packaging/linux/Makefile build
+make -f packaging/linux/Makefile test
+sudo make -f packaging/linux/Makefile install PREFIX=/usr/local
 
 # Android (JDK 17 + Android SDK)
 cd android
