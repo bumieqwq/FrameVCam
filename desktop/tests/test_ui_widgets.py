@@ -460,6 +460,29 @@ def test_zero_text_truncation_zh_and_en(qapp: QApplication) -> None:
                     assert win._conn_badge.width() >= win._conn_badge.sizeHint().width() - 2
                 # Check protocol label inside MetricsPill never clips
                 assert win._proto_badge.width() >= win._proto_badge.sizeHint().width()
+                # Enforce uniform control height parity across toolbar & inspector rows
+                if has_real_fonts and tab_idx == 0:
+                    tb = win._canvas_toolbar
+                    canvas_row_heights = [
+                        tb.mode_bar.height(),
+                        tb.aspect_chips["match_input"].height(),
+                        tb.sync_crop_res_btn.height(),
+                        win._side_tabs.seg_bar.height(),
+                    ]
+                    assert max(canvas_row_heights) - min(canvas_row_heights) <= 2, (
+                        f"CANVAS_HEIGHT_MISMATCH lang={lang} heights={canvas_row_heights}"
+                    )
+                    top_row_heights = [
+                        win._top_bar.ip_combo.height(),
+                        win._top_bar.port_spin.height(),
+                        win._top_bar.metrics_pill.height(),
+                        win._top_bar.lang_btn.height(),
+                        win._top_bar.server_btn.height(),
+                    ]
+                    assert max(top_row_heights) - min(top_row_heights) <= 2, (
+                        f"TOPBAR_HEIGHT_MISMATCH lang={lang} heights={top_row_heights}"
+                    )
+                    assert abs(win._output_panel.obs_mode_combo.height() - win._output_panel.obs_port_spin.height()) <= 2
                 for btn in win.findChildren(QPushButton):
                     if not btn.isVisible() or btn.objectName() in ("IconBtn", "CollapseHeaderBtn"):
                         continue

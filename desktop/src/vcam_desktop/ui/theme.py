@@ -245,10 +245,10 @@ QPushButton#SegBtn {{
     color: {p['text_secondary']};
     border: 1px solid transparent;
     border-radius: 4px;
-    padding: 5px 10px;
+    padding: 2px 9px;
     font-size: 12px;
     font-weight: 500;
-    min-height: 20px;
+    min-height: 18px;
 }}
 
 QPushButton#SegBtn:hover:!checked {{
@@ -325,7 +325,7 @@ QPushButton {{
     color: {p['text_primary']};
     border: 1px solid {p['border_control']};
     border-radius: 5px;
-    padding: 5px 11px;
+    padding: 4px 11px;
     font-weight: 500;
     min-height: 20px;
 }}
@@ -446,10 +446,10 @@ QPushButton#ChipBtn {{
     color: {p['text_secondary']};
     border: 1px solid {p['border_subtle']};
     border-radius: 4px;
-    padding: 3px 7px;
+    padding: 4px 7px;
     font-size: 11.5px;
     font-weight: 500;
-    min-height: 18px;
+    min-height: 20px;
 }}
 
 QPushButton#ChipBtn:hover {{
@@ -554,7 +554,9 @@ QComboBox QAbstractItemView::item:selected {{
 
 QSpinBox {{
     font-family: {FONT_MONO};
-    padding: 4px 8px;
+    padding: 2px 6px;
+    min-height: 24px;
+    max-height: 24px;
 }}
 
 /* ---------------- CheckBoxes ---------------- */
