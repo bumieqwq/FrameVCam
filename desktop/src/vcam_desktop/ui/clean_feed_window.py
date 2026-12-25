@@ -20,7 +20,7 @@ class CleanFeedWindow(QWidget):
 
     def __init__(self, width: int = 1280, height: int = 720, parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("VCam Clean Feed")
+        self.setWindowTitle("FrameVCam Clean Feed")
         self.setWindowIcon(load_icon("videocam-outline", "#38BDF8", 24))
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setMinimumSize(320, 180)

@@ -147,8 +147,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path dist\VCamDesktop\_internal\vcam_desktop\vendor\vcam_driver | Out-Null
           Copy-Item ..\target\release\vcam_virtualcam64.dll dist\VCamDesktop\drivers\vcam_virtualcam64.dll
           Copy-Item ..\target\release\vcam_virtualcam64.dll dist\VCamDesktop\_internal\vcam_desktop\vendor\vcam_driver\vcam_virtualcam64.dll
-          Set-Content -Path dist\VCamDesktop\drivers\vcam-virtualcam-install.bat -Encoding ASCII -Value "@echo off`r`nregsvr32 /s `"%~dp0vcam_virtualcam64.dll`"`r`nif errorlevel 1 (`r`n  echo Please run this script as Administrator.`r`n  pause`r`n) else (`r`n  echo VCam Virtual Camera driver registered.`r`n)`r`n"
-          Set-Content -Path dist\VCamDesktop\drivers\vcam-virtualcam-uninstall.bat -Encoding ASCII -Value "@echo off`r`nregsvr32 /u /s `"%~dp0vcam_virtualcam64.dll`"`r`nif errorlevel 1 (`r`n  echo Please run this script as Administrator.`r`n  pause`r`n) else (`r`n  echo VCam Virtual Camera driver unregistered.`r`n)`r`n"
+          Set-Content -Path dist\VCamDesktop\drivers\vcam-virtualcam-install.bat -Encoding ASCII -Value "@echo off`r`nregsvr32 /s `"%~dp0vcam_virtualcam64.dll`"`r`nif errorlevel 1 (`r`n  echo Please run this script as Administrator.`r`n  pause`r`n) else (`r`n  echo FrameVCam virtual camera driver registered.`r`n)`r`n"
+          Set-Content -Path dist\VCamDesktop\drivers\vcam-virtualcam-uninstall.bat -Encoding ASCII -Value "@echo off`r`nregsvr32 /u /s `"%~dp0vcam_virtualcam64.dll`"`r`nif errorlevel 1 (`r`n  echo Please run this script as Administrator.`r`n  pause`r`n) else (`r`n  echo FrameVCam virtual camera driver unregistered.`r`n)`r`n"
 
           # Verify frozen executable boots cleanly
           $env:QT_QPA_PLATFORM = "offscreen"
@@ -395,16 +395,21 @@ jobs:
           else:
               changes_md = f"- 详见 [CHANGELOG.md](https://github.com/{repo}/blob/{tag}/CHANGELOG.md)。"
 
-          notes = f"""## VCam {tag}
+          notes = f"""## FrameVCam {tag}
 
           ### 更新内容
           {changes_md}
 
           ### 下载说明
-          - **Windows (x64)**：`vcam-desktop-windows-x64-{tag}.zip`（解压运行 `VCamDesktop.exe`，内置 OBS 插件与独立驱动）
+          - **Windows (x64)**：`vcam-desktop-windows-x64-{tag}.zip`（解压运行 `VCamDesktop.exe`，内置 OBS 插件与 FrameVCam 独立驱动）
           - **macOS (Intel x86_64)**：`vcam-desktop-macos-intel-{tag}.dmg`（适用于 macOS 12.7+，拖入「应用程序」使用）
           - **Android 客户端**：`vcam-android-{tag}.apk`（适用于 Android 7.0+）
           - **完整性校验**：`SHA256SUMS.txt`
+
+          ### 校验 / Verify
+          ```bash
+          gh attestation verify vcam-desktop-windows-x64-{tag}.zip --repo {repo}
+          ```
 
           > **macOS 首次打开提示**：如系统提示「无法验证开发者」或「已损坏」，在终端运行一次 `xattr -cr /Applications/VCamDesktop.app` 即可正常打开。
 
@@ -421,6 +426,6 @@ jobs:
             gh release edit "${TAG}" --notes-file release-notes.md
           else
             gh release create "${TAG}" release-dist/* \
-              --title "VCam ${TAG}" \
+              --title "FrameVCam ${TAG}" \
               --notes-file release-notes.md
           fi

@@ -70,15 +70,14 @@ from vcam_desktop.net import (
     setup_usb_reverse,
 )
 from vcam_desktop.net.obs_plugin_installer import (
-    install_obs_plugin,
     is_obs_plugin_installed,
-    uninstall_obs_plugin,
 )
 from vcam_desktop.net.obs_stream_server import ObsStreamServer
 from vcam_desktop.protocol import ControlCommand, DeviceCapabilities, HelloMessage, StatusMessage
 from vcam_desktop.ui.clean_feed_window import CleanFeedWindow
 from vcam_desktop.ui.crop_canvas import CropCanvas
 from vcam_desktop.ui.icons import icon_size, load_icon
+from vcam_desktop.ui.obs_plugin_dialog import ObsPluginDialog
 from vcam_desktop.ui.qr_dialog import QrConnectDialog
 from vcam_desktop.ui.theme import DARK_STYLESHEET
 
@@ -165,7 +164,7 @@ class MainWindow(QMainWindow):
         self._latest_loss_pct = 0.0
         self._latest_rx_mbps = 0.0
 
-        self.setWindowTitle("VCam Desktop - 无线虚拟摄像头")
+        self.setWindowTitle("FrameVCam - 无线虚拟摄像头")
         self.setWindowIcon(load_icon("videocam-outline", "#38BDF8", 24))
         self.resize(1240, 760)
         self.setStyleSheet(DARK_STYLESHEET)
@@ -566,10 +565,10 @@ class MainWindow(QMainWindow):
         if sys.platform == "win32":
             drv_row = QHBoxLayout()
             self._vcam_drv_reg_btn = QPushButton(
-                "卸载 VCam 独立驱动" if is_vcam_native_driver_registered() else "注册 VCam 独立驱动"
+                "卸载 FrameVCam 独立驱动" if is_vcam_native_driver_registered() else "注册 FrameVCam 独立驱动"
             )
             self._vcam_drv_reg_btn.setToolTip(
-                "注册自带 VCam Virtual Camera 独立 DirectShow 驱动（免装 OBS，零冲突，原生 NV12 支持 4K60/竖屏）"
+                "注册自带 FrameVCam 独立 DirectShow 驱动（免装 OBS，零冲突，原生 NV12/YUY2/I420/RGB 支持 4K60/竖屏，兼容浏览器与会议软件）"
             )
             drv_row.addWidget(self._vcam_drv_reg_btn, 1)
             v.addLayout(drv_row)
@@ -631,9 +630,11 @@ class MainWindow(QMainWindow):
             "通过无锁三缓冲共享内存直喂 OBS 原生插件（零二次编码、4K60/120fps 仅 1-3ms 延迟）"
         )
         self._obs_plugin_btn = QPushButton(
-            "卸载 OBS 插件" if is_obs_plugin_installed() else "安装 OBS 插件"
+            "管理 OBS 插件 (已装)" if is_obs_plugin_installed() else "安装 OBS 插件"
         )
-        self._obs_plugin_btn.setToolTip("一键安装/卸载纯 Rust VCam OBS 共享内存插件（兼容 OBS 28-32+）")
+        self._obs_plugin_btn.setToolTip(
+            "打开 OBS 原生共享内存插件安装向导：自动检测 OBS 位置、确认或自选目录、按需 UAC 提权安装，并提供手动安装指引"
+        )
         shm_row.addWidget(self._obs_shm_btn, 1)
         shm_row.addWidget(self._obs_plugin_btn)
         v.addLayout(shm_row)
@@ -2211,32 +2212,43 @@ class MainWindow(QMainWindow):
         QGuiApplication.clipboard().setText(url)
         self._status_left.setText(f"已复制 OBS 拉流地址: {url}")
 
+    def _refresh_backend_combo(self) -> None:
+        current = str(self._backend_combo.currentData() or self._cfg.preferred_backend or "auto")
+        self._backend_combo.blockSignals(True)
+        try:
+            self._backend_combo.clear()
+            self._backend_combo.addItem("自动", "auto")
+            for b in detect_available_backends():
+                self._backend_combo.addItem(b, b)
+            idx = self._backend_combo.findData(current)
+            self._backend_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        finally:
+            self._backend_combo.blockSignals(False)
+
     def _on_toggle_vcam_native_driver(self) -> None:
         if is_vcam_native_driver_registered():
             ok, msg = unregister_vcam_native_driver(elevated=True)
         else:
             ok, msg = register_vcam_native_driver(elevated=True)
-        self._status_left.setText(msg)
-        if not ok:
-            QMessageBox.warning(self, "VCam 独立驱动操作失败", msg)
-        else:
-            QMessageBox.information(self, "VCam 独立驱动", msg)
+        self._status_left.setText(msg.splitlines()[0])
+        self._refresh_backend_combo()
         if self._vcam_drv_reg_btn is not None:
             self._vcam_drv_reg_btn.setText(
-                "卸载 VCam 独立驱动" if is_vcam_native_driver_registered() else "注册 VCam 独立驱动"
+                "卸载 FrameVCam 独立驱动" if is_vcam_native_driver_registered() else "注册 FrameVCam 独立驱动"
             )
+        if not ok:
+            QMessageBox.warning(self, "FrameVCam 独立驱动操作失败", msg)
+        else:
+            QMessageBox.information(self, "FrameVCam 独立驱动", msg)
 
     def _on_toggle_obs_plugin_install(self) -> None:
-        if is_obs_plugin_installed():
-            ok, msg = uninstall_obs_plugin()
-        else:
-            ok, msg = install_obs_plugin()
-        self._status_left.setText(msg)
-        if not ok:
-            QMessageBox.warning(self, "OBS 插件管理", msg)
-        else:
-            QMessageBox.information(self, "OBS 插件管理", msg)
-        self._obs_plugin_btn.setText("卸载 OBS 插件" if is_obs_plugin_installed() else "安装 OBS 插件")
+        dlg = ObsPluginDialog(self)
+        dlg.exec()
+        if dlg.last_message:
+            self._status_left.setText(dlg.last_message.splitlines()[0])
+        self._obs_plugin_btn.setText(
+            "管理 OBS 插件 (已装)" if is_obs_plugin_installed() else "安装 OBS 插件"
+        )
 
     def _toggle_obs_shm_direct(self) -> None:
         if self._obs_shm_running:
@@ -2264,7 +2276,7 @@ class MainWindow(QMainWindow):
         self._obs_shm_btn.setChecked(True)
         self._obs_shm_btn.setText("停止插件直连")
         self._obs_status_lbl.setText(
-            f"共享内存直连运行中 ({VCAM_DEFAULT_SHM_CHANNEL}) | 请在 OBS 来源中添加「VCam Direct (Shared Memory)」"
+            f"共享内存直连运行中 ({VCAM_DEFAULT_SHM_CHANNEL}) | 请在 OBS 来源中添加「FrameVCam Direct (Shared Memory)」"
         )
         self._status_left.setText(f"OBS 共享内存直连已启动 ({VCAM_DEFAULT_SHM_CHANNEL})")
 
@@ -2333,7 +2345,7 @@ class MainWindow(QMainWindow):
         win.show()
         self._clean_feed_btn.setChecked(True)
         self._last_rendered_seq = -1
-        self._status_left.setText("已打开纯净输出窗口 (VCam Clean Feed)，双击可切换无边框")
+        self._status_left.setText("已打开纯净输出窗口 (FrameVCam Clean Feed)，双击可切换无边框")
 
     def _on_clean_feed_closed(self) -> None:
         self._clean_feed_win = None

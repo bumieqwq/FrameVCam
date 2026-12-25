@@ -1,62 +1,91 @@
-# VCam
+# FrameVCam
 
-将安卓手机摄像头通过局域网无线或 USB 有线转化为电脑虚拟摄像头与 OBS 采集源，并在电脑端通过**可调整裁剪框（ROI）**实时框选输出画面的跨平台工具。
+[English](README_EN.md) | 简体中文
 
-> 当前版本：**`v0.8.1`** | 开源许可：**[GNU GPL-3.0](LICENSE)**
+开源免费无水印的安卓手机虚拟摄像头，支持 Windows / macOS、USB / Wi-Fi、4K60 / 1080p120、实时自由裁剪、独立 DirectShow 驱动、Rust 低延迟 OBS 原生插件，DroidCam / Iriun 开源替代。
 
-## 核心特性
+> `FrameVCam` 为项目与虚拟摄像头设备展示名；为保持最大升级与脚本兼容性，可执行程序、安装包与底层组件沿用 `VCamDesktop.exe` / `VCamDesktop.app` / `vcam_obs.dll` / `vcam_virtualcam64.dll` / `com.vcam.android` 命名。
 
-- **低延迟混合传输（TCP 控制 + UDP 媒体）**：支持 `自动 / UDP / TCP` 切换与 UDP 连通性自动回落、AIMD 动态码率调节、实时链路延迟（ms）与丢包率（%）监控。
-- **一键扫码 & 一键 USB 有线**：支持离线 ZXing 扫码连接、命名网卡切换，以及桌面端顶栏一键 **「USB 有线」**（多设备自动优先物理真机，`adb reverse` 低延迟稳定传输）。
-- **实时可调裁剪框 & 跟随输入/输出双模式**：
-  - **跟随输入**：100% 全选输入画面，自动同步输出分辨率与输出帧率（最高 240 FPS），支持手机横竖屏切换自动联动；
-  - **跟随输出**：固定虚拟摄像头输出分辨率，选框居中最大化内切无黑边，同时支持 `16:9 / 9:16 / 4:3 / 1:1 / 自由` 比例与「同步选框分辨率」。
-- **高帧率自适应支持（最高 4K@60 / 1080p@120~240 / 720p@120~240）**：动态探测镜头常规/高速帧率能力，支持高通 `StreamBasedFPSTable` 60 FPS 与逻辑多摄物理主摄自动升格、异常自动平滑降级不断流。
-- **零冲突 OBS 直播/录制捕获**：内置后台本地拉流服务（`/cropped.mjpg`、`/view`、`/cropped.ts`、零重编码原画直通 `/raw.ts`）及按需开启的无边框纯净输出窗口（Clean Feed）。
-- **专业手机端影院 HUD & 防抢占保活**：支持系统锁屏方向下的横竖屏 UI 旋转、圆弧对数变焦盘、高倍率可拖动陀螺仪小全览框、OLED 黑屏省电遮罩；摄像头被其他 App 抢占时不断连、电脑端展示动态待机测试图并支持点击恢复。
-- **跨平台桌面端（Windows & macOS 12.7+ x86_64 Intel）**：零 OpenCV 依赖，全双端统一采用 [Material Symbols (Iconify)](https://icon-sets.iconify.design/material-symbols/) 矢量图标（零 Emoji）。
+[![CI](https://github.com/bumieqwq/FrameVCam/actions/workflows/ci.yml/badge.svg)](https://github.com/bumieqwq/FrameVCam/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/bumieqwq/FrameVCam)](https://github.com/bumieqwq/FrameVCam/releases)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-## 目录结构
+## 界面预览
 
-```text
-vcam/
-├── .github/workflows/    # GitHub Actions CI/CD 自动测试、构建与 SLSA 溯源发布
-├── assets/icons/         # Material Symbols 图标清单（单一真相源）
-├── docs/                 # 架构、协议、平台开发与排障文档体系（私有仓完整保留）
-├── scripts/              # 图标同步、ADB 有线脚本、公开镜像脱敏同步脚本
-├── desktop/              # Python 桌面端（PySide6 + PyAV + NumPy + Pillow + pyvirtualcam）
-└── android/              # 安卓端 App（Kotlin + Camera2 + MediaCodec + ZXing）
+<table>
+  <tr>
+    <td width="72%" valign="top">
+      <img src="assets/screenshots/desktop.png" alt="FrameVCam Desktop" />
+    </td>
+    <td width="28%" valign="top">
+      <img src="assets/screenshots/android.png" alt="FrameVCam Android" />
+    </td>
+  </tr>
+</table>
+
+## 核心优势
+
+- **开源免费 · 无水印无订阅**：基于 GPL-3.0 协议完全开源，所有 Release 均由 GitHub Actions 从源码自动构建并附带校验与溯源证明。
+- **OBS 原生插件直连**：轻量级纯 Rust 插件（`vcam_obs.dll` / `libvcam_obs.dylib`）直接读取共享内存画面，毫秒级延迟、零额外 GPU 编码占用、断流自动清画，内置智能路径确认与 UAC 安装向导。
+- **独立虚拟摄像头驱动 (`FrameVCam`)**：Windows 内置 `FrameVCam` 独立 DirectShow 驱动，原生支持 `NV12 / YUY2 / I420 / RGB24 / RGB32`、4K60 与竖屏输出，全面兼容 Chrome / Edge / Firefox、微信、QQ、腾讯会议、Zoom、Discord 与 OBS，无需依赖 OBS 虚拟摄像头。
+- **无线 & USB 即插即用**：支持局域网扫码一键连接与 USB 有线直连，内置官方 `adb`，弱网自动回落与抗丢包恢复。
+- **实时裁剪与多编码硬解**：自由框选输出区域，支持跟随输入/跟随输出、仅虚拟摄像头水平镜像、H.264 / HEVC / AV1 硬解切换与高性能 Rust 内核。
+
+## 性能参考
+
+| 场景 / 通道 | 1080p60 | 1080p120 | 4K60 |
+| --- | ---: | ---: | ---: |
+| **OBS 原生插件** (`vcam_obs.dll`) | **1.02 ms** | **0.95 ms** | **2.24 ms** |
+| **独立虚拟摄像头** (`FrameVCam`) | **1.41 ms** | **1.37 ms** | **3.31 ms** |
+| **OBS 本地拉流** (`/cropped.ts` NVENC) | 38.2 ms | 21.0 ms | 48.3 ms |
+| **纯软编回退** (`/cropped.ts` `libx264`) | 38.3 ms | — | 47.5 ms |
+| **解码与变换单核 CPU 占用** | ~10.7% | ~24–27% | ~10–12% |
+
+- **测试设备**：
+  - 电脑端：Windows 11 / AMD Ryzen 9 9955HX / RTX 5070 Ti Laptop GPU
+  - 手机端：Xiaomi 14 Pro
+- **免责声明**：以上数据仅代表上述测试设备与当前环境下的单次实测结果，实际延迟、帧率与资源占用会因硬件配置、网络/USB 环境、驱动版本及输出设置而有所不同，仅供参考。
+
+## 环境要求
+
+- **手机端**：Android 7.0 及以上。
+- **电脑端**：Windows 10/11 (x64) 或 macOS 12.7+ (Intel x86_64)。
+- **虚拟摄像头**：
+  - **Windows**：推荐使用桌面端一键注册的 **FrameVCam** 独立驱动，也兼容 OBS 虚拟摄像头与 UnityCapture。
+  - **macOS**：安装 **OBS Studio** 并先在 OBS 内开关一次虚拟摄像机完成初始化。
+
+## 快速开始
+
+1. 前往 [Releases](https://github.com/bumieqwq/FrameVCam/releases) 下载对应系统的桌面端安装包与安卓 `APK`。
+2. 手机安装并打开 **FrameVCam**；Windows 解压运行 `VCamDesktop.exe`，macOS 打开 `.dmg` 将 `VCamDesktop.app` 拖入「应用程序」。
+   > macOS 首次打开如提示「无法验证开发者」或「已损坏」，在终端执行一次 `xattr -cr /Applications/VCamDesktop.app` 即可。
+3. **连接方式**：
+   - **无线**：同局域网下，电脑点「扫码连接」→ 手机扫码直连。
+   - **USB 有线**：开启手机「USB 调试」并连接数据线 → 电脑点「USB 有线」→ 手机输入 `127.0.0.1:9000` 点击播放。
+4. 点击 **「开启虚拟摄像头」** 并在会议/浏览器/OBS 中选择 **FrameVCam** 即可使用；如需 OBS 原生直连，点击 **「安装 OBS 插件」** 确认 OBS 位置并开启 **「插件直连」**。
+
+## 校验构建产物
+
+```bash
+gh attestation verify vcam-desktop-windows-x64-v0.10.1.zip --repo bumieqwq/FrameVCam
 ```
 
-## 快速启动
+## 从源码运行
 
-### 1. 桌面端（Windows / macOS 12.7+ x86_64）
+```bash
+# Rust 单元测试与驱动/插件构建
+cargo test -p vcam-proto -p vcam-media-native -p vcam-obs-plugin -p vcam-vcam-dshow
 
-```powershell
-# Windows (Python 3.12)
+# 桌面端 (Windows: Python 3.12 / macOS 12.7 Intel: Python 3.11)
 cd desktop
-py -3.12 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -r requirements-win.txt -e .
+pip install -r requirements-win.txt -e .   # macOS 使用 requirements-mac12.txt
 python -m vcam_desktop
-```
 
-macOS 12.7 Intel 请参考 [macOS 12.7 x86_64 专项适配指南](docs/dev-macos12-x86.md) 使用 Python 3.11 与 `requirements-mac12.txt`。
-
-### 2. 安卓端 App
-
-```powershell
+# 安卓端 (JDK 17 + Android SDK)
 cd android
-.\gradlew.bat testDebugUnitTest assembleDebug
-adb install -r app\build\outputs\apk\debug\app-debug.apk
+./gradlew assembleDebug
 ```
-
-### 3. 连接使用
-
-1. 电脑端点击顶部 **「启动监听」**（无线）或直接点击 **「USB 有线」**（数据线模式），再点击右侧 **「开启虚拟摄像头」** 或 OBS **「后台拉流」**。
-2. 手机端打开 **VCam**，扫码或填入 `IP:端口`（USB 有线填 `127.0.0.1:9000`）点击绿色播放按钮开始推流。
-3. 在会议/直播软件中选择 `OBS Virtual Camera`（或将 OBS 拉流地址填入媒体源/浏览器源）。
 
 ## 开源许可
 
-本项目采用 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 开源；UI 图标采用 Google Material Symbols（Apache-2.0 License）。
+本项目采用 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 开源；第三方开源组件、依赖及修改说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

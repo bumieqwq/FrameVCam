@@ -21,6 +21,7 @@ pub type HKEY = *mut c_void;
 
 pub const S_OK: HRESULT = 0;
 pub const S_FALSE: HRESULT = 1;
+pub const VFW_S_CANT_CUE: HRESULT = 0x0004_0268;
 pub const E_NOTIMPL: HRESULT = 0x8000_4001u32 as i32;
 pub const E_NOINTERFACE: HRESULT = 0x8000_4002u32 as i32;
 pub const E_POINTER: HRESULT = 0x8000_4003u32 as i32;
@@ -30,13 +31,16 @@ pub const E_OUTOFMEMORY: HRESULT = 0x8007_000Eu32 as i32;
 pub const CLASS_E_CLASSNOTAVAILABLE: HRESULT = 0x8004_0111u32 as i32;
 pub const CLASS_E_NOAGGREGATION: HRESULT = 0x8004_0110u32 as i32;
 pub const VFW_E_NOT_CONNECTED: HRESULT = 0x8004_0209u32 as i32;
+pub const VFW_E_NO_ALLOCATOR: HRESULT = 0x8004_020Au32 as i32;
 pub const VFW_E_ALREADY_CONNECTED: HRESULT = 0x8004_0204u32 as i32;
 pub const VFW_E_TYPE_NOT_ACCEPTED: HRESULT = 0x8004_022Au32 as i32;
 pub const VFW_E_NO_ACCEPTABLE_TYPES: HRESULT = 0x8004_0207u32 as i32;
 pub const VFW_E_NOT_STOPPED: HRESULT = 0x8004_0224u32 as i32;
+pub const VFW_E_WRONG_STATE: HRESULT = 0x8004_0227u32 as i32;
 pub const VFW_E_NOT_FOUND: HRESULT = 0x8004_0216u32 as i32;
 pub const E_PROP_SET_UNSUPPORTED: HRESULT = 0x8007_0492u32 as i32;
 pub const E_PROP_ID_UNSUPPORTED: HRESULT = 0x8007_0490u32 as i32;
+pub const COINIT_MULTITHREADED: DWORD = 0;
 
 pub const TRUE: BOOL = 1;
 pub const FALSE: BOOL = 0;
@@ -76,7 +80,8 @@ impl GUID {
     }
 }
 
-/// Unique COM CLSID for VCam Virtual Camera: `{7C4E9B21-6F3A-4D88-B9E2-5A1D3F8E4C01}`.
+/// Unique COM CLSID for FrameVCam Virtual Camera: `{7C4E9B21-6F3A-4D88-B9E2-5A1D3F8E4C01}`.
+/// Preserved identically across brand updates so re-registration updates FriendlyName in-place with zero ghost devices.
 pub const CLSID_VCAM_VIRTUAL_CAMERA: GUID = GUID::from_values(
     0x7C4E_9B21,
     0x6F3A,
@@ -84,7 +89,7 @@ pub const CLSID_VCAM_VIRTUAL_CAMERA: GUID = GUID::from_values(
     [0xB9, 0xE2, 0x5A, 0x1D, 0x3F, 0x8E, 0x4C, 0x01],
 );
 pub const CLSID_VCAM_VIRTUAL_CAMERA_STR: &str = "{7C4E9B21-6F3A-4D88-B9E2-5A1D3F8E4C01}";
-pub const VCAM_FRIENDLY_NAME: &str = "VCam Virtual Camera";
+pub const VCAM_FRIENDLY_NAME: &str = "FrameVCam";
 
 // Standard COM & DirectShow IIDs / CLSIDs / Media Types
 pub const IID_IUNKNOWN: GUID =
@@ -111,6 +116,12 @@ pub const IID_IKSPROPERTYSET: GUID =
     GUID::from_values(0x31EF_AC30, 0x515C, 0x11D0, [0xA9, 0xAA, 0x00, 0xAA, 0x00, 0x61, 0xBE, 0x93]);
 pub const IID_IMEMINPUTPIN: GUID =
     GUID::from_values(0x56A8_689D, 0x0AD4, 0x11CE, [0xB0, 0x3A, 0x00, 0x20, 0xAF, 0x0B, 0xA7, 0x70]);
+pub const IID_IMEMALLOCATOR: GUID =
+    GUID::from_values(0x56A8_689C, 0x0AD4, 0x11CE, [0xB0, 0x3A, 0x00, 0x20, 0xAF, 0x0B, 0xA7, 0x70]);
+pub const CLSID_MEMORY_ALLOCATOR: GUID =
+    GUID::from_values(0x1E65_1CC0, 0xB199, 0x11D0, [0x82, 0x12, 0x00, 0xC0, 0x4F, 0xC3, 0x2C, 0x45]);
+pub const IID_IREFERENCECLOCK: GUID =
+    GUID::from_values(0x56A8_6897, 0x0AD4, 0x11CE, [0xB0, 0x3A, 0x00, 0x20, 0xAF, 0x0B, 0xA7, 0x70]);
 pub const IID_IFILTERMAPPER2: GUID =
     GUID::from_values(0xB79B_B0B0, 0x33C1, 0x11D1, [0xAB, 0xE1, 0x00, 0xA0, 0xC9, 0x05, 0xF3, 0x75]);
 pub const CLSID_FILTERMAPPER2: GUID =
@@ -129,14 +140,21 @@ pub const MEDIASUBTYPE_NV12: GUID =
     GUID::from_values(0x3231_564E, 0x0000, 0x0010, [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71]);
 pub const MEDIASUBTYPE_YUY2: GUID =
     GUID::from_values(0x3259_5559, 0x0000, 0x0010, [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71]);
+pub const MEDIASUBTYPE_I420: GUID =
+    GUID::from_values(0x3032_3449, 0x0000, 0x0010, [0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71]);
 pub const MEDIASUBTYPE_RGB24: GUID =
     GUID::from_values(0xE436_EB7D, 0x524F, 0x11CE, [0x9F, 0x53, 0x00, 0x20, 0xAF, 0x0B, 0xA7, 0x70]);
+pub const MEDIASUBTYPE_RGB32: GUID =
+    GUID::from_values(0xE436_EB7E, 0x524F, 0x11CE, [0x9F, 0x53, 0x00, 0x20, 0xAF, 0x0B, 0xA7, 0x70]);
 pub const FORMAT_VIDEOINFO: GUID =
     GUID::from_values(0x0558_9F80, 0xC356, 0x11CE, [0xBF, 0x01, 0x00, 0xAA, 0x00, 0x55, 0x59, 0x5A]);
+pub const FORMAT_VIDEOINFO2: GUID =
+    GUID::from_values(0xF72A_76A0, 0xEB0A, 0x11D0, [0xAC, 0xE4, 0x00, 0x00, 0xC0, 0xCC, 0x16, 0xBA]);
 pub const GUID_NULL: GUID = GUID::from_values(0, 0, 0, [0; 8]);
 
 pub const FOURCC_NV12: DWORD = u32::from_le_bytes(*b"NV12");
 pub const FOURCC_YUY2: DWORD = u32::from_le_bytes(*b"YUY2");
+pub const FOURCC_I420: DWORD = u32::from_le_bytes(*b"I420");
 pub const BI_RGB: DWORD = 0;
 
 // ---------------------------------------------------------------------------
@@ -182,6 +200,23 @@ pub struct VIDEOINFOHEADER {
     pub dwBitRate: DWORD,
     pub dwBitErrorRate: DWORD,
     pub AvgTimePerFrame: REFERENCE_TIME,
+    pub bmiHeader: BITMAPINFOHEADER,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct VIDEOINFOHEADER2 {
+    pub rcSource: RECT,
+    pub rcTarget: RECT,
+    pub dwBitRate: DWORD,
+    pub dwBitErrorRate: DWORD,
+    pub AvgTimePerFrame: REFERENCE_TIME,
+    pub dwInterlaceFlags: DWORD,
+    pub dwCopyProtectFlags: DWORD,
+    pub dwPictAspectRatioX: DWORD,
+    pub dwPictAspectRatioY: DWORD,
+    pub dwControlFlags: DWORD,
+    pub dwReserved2: DWORD,
     pub bmiHeader: BITMAPINFOHEADER,
 }
 
@@ -471,6 +506,27 @@ pub struct IMediaSampleVtbl {
 }
 
 #[repr(C)]
+pub struct IReferenceClockVtbl {
+    pub base: IUnknownVtbl,
+    pub GetTime: unsafe extern "system" fn(*mut c_void, *mut REFERENCE_TIME) -> HRESULT,
+    pub AdviseTime: unsafe extern "system" fn(
+        *mut c_void,
+        REFERENCE_TIME,
+        REFERENCE_TIME,
+        usize,
+        *mut usize,
+    ) -> HRESULT,
+    pub AdvisePeriodic: unsafe extern "system" fn(
+        *mut c_void,
+        REFERENCE_TIME,
+        REFERENCE_TIME,
+        usize,
+        *mut usize,
+    ) -> HRESULT,
+    pub Unadvise: unsafe extern "system" fn(*mut c_void, usize) -> HRESULT,
+}
+
+#[repr(C)]
 pub struct IFilterMapper2Vtbl {
     pub base: IUnknownVtbl,
     pub CreateCategory: unsafe extern "system" fn(*mut c_void, *const GUID, DWORD, *const u16) -> HRESULT,
@@ -574,6 +630,16 @@ pub unsafe fn alloc_am_media_type(
     height: i32,
     fps: u32,
 ) -> *mut AM_MEDIA_TYPE {
+    alloc_am_media_type_ex(subtype, width, height, fps, false)
+}
+
+pub unsafe fn alloc_am_media_type_ex(
+    subtype: GUID,
+    width: i32,
+    height: i32,
+    fps: u32,
+    top_down: bool,
+) -> *mut AM_MEDIA_TYPE {
     let mt = CoTaskMemAlloc(std::mem::size_of::<AM_MEDIA_TYPE>()) as *mut AM_MEDIA_TYPE;
     if mt.is_null() {
         return std::ptr::null_mut();
@@ -583,7 +649,7 @@ pub unsafe fn alloc_am_media_type(
         CoTaskMemFree(mt as *mut c_void);
         return std::ptr::null_mut();
     }
-    fill_media_type(mt, vih, subtype, width, height, fps);
+    fill_media_type_ex(mt, vih, subtype, width, height, fps, top_down);
     mt
 }
 
@@ -595,13 +661,31 @@ pub unsafe fn fill_media_type(
     height: i32,
     fps: u32,
 ) {
-    let (bit_count, compression, sample_size) = if subtype == MEDIASUBTYPE_NV12 {
-        (12u16, FOURCC_NV12, (width as u32) * (height as u32) * 3 / 2)
+    fill_media_type_ex(mt, vih, subtype, width, height, fps, false);
+}
+
+pub unsafe fn fill_media_type_ex(
+    mt: *mut AM_MEDIA_TYPE,
+    vih: *mut VIDEOINFOHEADER,
+    subtype: GUID,
+    width: i32,
+    height: i32,
+    fps: u32,
+    top_down: bool,
+) {
+    let abs_h = height.abs();
+    let (bit_count, compression, sample_size, is_rgb) = if subtype == MEDIASUBTYPE_NV12 {
+        (12u16, FOURCC_NV12, (width as u32) * (abs_h as u32) * 3 / 2, false)
+    } else if subtype == MEDIASUBTYPE_I420 {
+        (12u16, FOURCC_I420, (width as u32) * (abs_h as u32) * 3 / 2, false)
     } else if subtype == MEDIASUBTYPE_YUY2 {
-        (16u16, FOURCC_YUY2, (width as u32) * (height as u32) * 2)
+        (16u16, FOURCC_YUY2, (width as u32) * (abs_h as u32) * 2, false)
+    } else if subtype == MEDIASUBTYPE_RGB32 {
+        (32u16, BI_RGB, (width as u32) * (abs_h as u32) * 4, true)
     } else {
-        (24u16, BI_RGB, (width as u32) * (height as u32) * 3)
+        (24u16, BI_RGB, (width as u32) * (abs_h as u32) * 3, true)
     };
+    let bmi_height = if is_rgb && top_down { -abs_h } else { abs_h };
     let safe_fps = fps.max(1) as i64;
     let avg_time = 10_000_000 / safe_fps;
 
@@ -610,13 +694,13 @@ pub unsafe fn fill_media_type(
             left: 0,
             top: 0,
             right: width,
-            bottom: height,
+            bottom: abs_h,
         },
         rcTarget: RECT {
             left: 0,
             top: 0,
             right: width,
-            bottom: height,
+            bottom: abs_h,
         },
         dwBitRate: sample_size.saturating_mul(fps.max(1)).saturating_mul(8),
         dwBitErrorRate: 0,
@@ -624,7 +708,7 @@ pub unsafe fn fill_media_type(
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as DWORD,
             biWidth: width,
-            biHeight: height,
+            biHeight: bmi_height,
             biPlanes: 1,
             biBitCount: bit_count,
             biCompression: compression,
