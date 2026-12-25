@@ -9,26 +9,32 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
     QLabel,
     QListWidget,
+    QMenu,
     QSlider,
     QSpinBox,
+    QStyle,
     QTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
 from vcam_desktop.ui.theme import (
+    COMBO_POPUP_MAX_WIDTH,
     DARK_STYLESHEET,
     PALETTE,
     RADIUS,
     StudioProxyStyle,
     apply_studio_theme,
     apply_windows_dark_titlebar,
+    build_dark_palette,
+    sync_combo_popup_width,
 )
 from vcam_desktop.ui.widgets import (
     CollapsibleSection,
@@ -259,4 +265,93 @@ def test_obs_plugin_dialog_custom_dir_elevation_detection(qapp: QApplication, mo
     assert cand.needs_elevation is True
     assert "UAC" in dlg._target_preview_lbl.text()
     dlg.close()
+
+
+def test_dark_palette_eliminates_light_fallbacks(qapp: QApplication) -> None:
+    pal = build_dark_palette()
+    app_pal = qapp.palette()
+    for palette in (pal, app_pal):
+        for role in (
+            QPalette.ColorRole.Window,
+            QPalette.ColorRole.Base,
+            QPalette.ColorRole.AlternateBase,
+            QPalette.ColorRole.ToolTipBase,
+            QPalette.ColorRole.Button,
+            QPalette.ColorRole.Light,
+        ):
+            color = palette.color(role)
+            assert color.lightness() < 80, f"Palette role {role} leaked light color {color.name()}"
+
+
+def test_combo_popup_has_no_white_border_and_autofits_width(qapp: QApplication) -> None:
+    assert "QComboBoxPrivateContainer" in DARK_STYLESHEET
+    assert not qapp.isEffectEnabled(Qt.UIEffect.UI_AnimateCombo)
+
+    host = QWidget()
+    layout = QVBoxLayout(host)
+    combo = QComboBox(host)
+    combo.setFixedWidth(180)
+    combo.addItems(
+        [
+            "WLAN (192.168.1.10)",
+            "[虚拟/VPN] VMware Network Adapter VMnet1 (192.0.2.10)",
+            "[虚拟/VPN] vEthernet (WSL (Hyper-V firewall)) (172.16.0.1)",
+        ]
+    )
+    layout.addWidget(combo)
+    host.resize(320, 120)
+    host.show()
+    qapp.processEvents()
+
+    # Fusion legacy QComboMenuDelegate popup mode must be disabled so QSS items render cleanly
+    assert qapp.style().styleHint(QStyle.StyleHint.SH_ComboBox_Popup, None, combo) == 0
+
+    # Auto-width must expand past the 180px combo button for long adapter names, capped cleanly
+    assert combo.view().minimumWidth() > combo.width()
+    assert combo.view().minimumWidth() <= COMBO_POPUP_MAX_WIDTH
+
+    combo.showPopup()
+    qapp.processEvents()
+    view = combo.view()
+    container = view.parentWidget()
+    assert container is not None
+    assert container.metaObject().className() == "QComboBoxPrivateContainer"
+    assert container.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+    # Zero 4px top/bottom scroller white-strip gaps
+    assert view.geometry().top() == 0
+    assert view.geometry().height() == container.height()
+
+    img = container.grab().toImage()
+    assert not img.isNull()
+    # Scan top 6 rows, bottom 6 rows, left 4 cols, right 4 cols for any pure-white/light halo pixels
+    light_border_pixels = 0
+    w, h = img.width(), img.height()
+    for y in list(range(min(6, h))) + list(range(max(0, h - 6), h)):
+        for x in range(w):
+            px = QColor(img.pixel(x, y))
+            if px.alpha() > 0 and px.lightness() > 200:
+                light_border_pixels += 1
+    for y in range(h):
+        for x in list(range(min(4, w))) + list(range(max(0, w - 4), w)):
+            px = QColor(img.pixel(x, y))
+            if px.alpha() > 0 and px.lightness() > 200:
+                light_border_pixels += 1
+    assert light_border_pixels == 0, f"Detected {light_border_pixels} bright border pixels on combo popup"
+
+    combo.hidePopup()
+
+    # Adding an absurdly long item must stay clamped to COMBO_POPUP_MAX_WIDTH
+    combo.addItem("X" * 200)
+    qapp.processEvents()
+    assert sync_combo_popup_width(combo) == COMBO_POPUP_MAX_WIDTH
+
+    # QMenu must also render cleanly under translucent frameless polish
+    menu = QMenu(host)
+    menu.addAction("Action One")
+    menu.addAction("Action Two")
+    menu.ensurePolished()
+    assert menu.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+    assert not menu.grab().isNull()
+
+    host.close()
 
