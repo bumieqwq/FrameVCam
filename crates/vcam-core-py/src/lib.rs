@@ -1025,25 +1025,25 @@ impl PyShmVideoWriter {
 
     #[getter]
     fn name(&self) -> String {
-        self.inner.lock().unwrap().name().to_string()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).name().to_string()
     }
 
     #[getter]
     fn is_attached(&self) -> bool {
-        self.inner.lock().unwrap().is_attached()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).is_attached()
     }
 
     fn try_attach(&self) -> bool {
-        self.inner.lock().unwrap().try_attach()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).try_attach()
     }
 
     #[getter]
     fn is_active(&self) -> bool {
-        self.inner.lock().unwrap().is_active()
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).is_active()
     }
 
     fn set_inactive(&self) {
-        self.inner.lock().unwrap().set_inactive();
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).set_inactive();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1076,7 +1076,7 @@ impl PyShmVideoWriter {
             timestamp_ns
         };
         py.allow_threads(|| {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.write_frame(slice, width, height, fps_num, fps_den, fmt, rotation_deg, mirror_h, ts)
         })
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))
@@ -1126,7 +1126,7 @@ impl PyShmVideoReader {
         timeout_ms: u64,
     ) -> PyResult<(String, Option<Bound<'py, PyDict>>, Option<Bound<'py, PyArray1<u8>>>)> {
         let (outcome, data_copy) = py.allow_threads(|| {
-            let mut buf = self.scratch.lock().unwrap();
+            let mut buf = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             let out = self.inner.wait_next_frame(
                 last_seq,
                 std::time::Duration::from_millis(timeout_ms),

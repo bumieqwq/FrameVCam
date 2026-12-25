@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from typing import Callable
 
@@ -802,6 +803,7 @@ class VirtualCamOutput:
         shm_channel: str = VCAM_VIRTUALCAM_SHM_CHANNEL,
         mf_shm_channel: str = VCAM_MF_GLOBAL_SHM_CHANNEL,
     ) -> None:
+        self._lock = threading.RLock()
         self._cam = None
         self._shm_writer = None
         self._mf_shm_writer = None
@@ -817,40 +819,46 @@ class VirtualCamOutput:
 
     @property
     def is_open(self) -> bool:
-        return (
-            self._cam is not None
-            or self._shm_writer is not None
-            or self._mf_shm_writer is not None
-        )
+        with self._lock:
+            return (
+                self._cam is not None
+                or self._shm_writer is not None
+                or self._mf_shm_writer is not None
+            )
 
     @property
     def uses_mf_channel(self) -> bool:
-        return self._mf_shm_writer is not None
+        with self._lock:
+            return self._mf_shm_writer is not None
 
     @property
     def is_mf_attached(self) -> bool:
-        if self._mf_shm_writer is None:
-            return False
-        return bool(getattr(self._mf_shm_writer, "is_attached", True))
+        with self._lock:
+            if self._mf_shm_writer is None:
+                return False
+            return bool(getattr(self._mf_shm_writer, "is_attached", True))
 
     def attach_mf_now(self) -> bool:
         """Immediately attempt to attach pure-RAM Global\\VCamMfShmV1 (used by R2 UAC fallback)."""
-        if self._mf_shm_writer is None:
-            return False
-        if hasattr(self._mf_shm_writer, "try_attach"):
-            return bool(self._mf_shm_writer.try_attach())
-        return self.is_mf_attached
+        with self._lock:
+            if self._mf_shm_writer is None:
+                return False
+            if hasattr(self._mf_shm_writer, "try_attach"):
+                return bool(self._mf_shm_writer.try_attach())
+            return bool(getattr(self._mf_shm_writer, "is_attached", True))
 
     @property
     def pixel_format(self) -> str:
         """Active negotiated pixel format: 'nv12' | 'uyvy' | 'i420' | 'rgb'."""
-        return self._pixel_format
+        with self._lock:
+            return self._pixel_format
 
     @property
     def device_info(self) -> str:
-        if not self.is_open:
-            return ""
-        return f"{self._device_name} ({self._backend_name}, {self._pixel_format.upper()})"
+        with self._lock:
+            if not self.is_open:
+                return ""
+            return f"{self._device_name} ({self._backend_name}, {self._pixel_format.upper()})"
 
     def _open_native_vcam(
         self,
@@ -897,134 +905,137 @@ class VirtualCamOutput:
         preferred_backend: str = "auto",
         prefer_native_format: bool = True,
     ) -> str:
-        self.close()
-        pref = (preferred_backend or "auto").strip().lower()
-        if pref == "vcam":
-            return self._open_native_vcam(width, height, fps, use_dshow=True, use_mf=False)
-        if pref == "vcam_mf":
-            return self._open_native_vcam(width, height, fps, use_dshow=False, use_mf=True)
+        with self._lock:
+            self.close()
+            pref = (preferred_backend or "auto").strip().lower()
+            if pref == "vcam":
+                return self._open_native_vcam(width, height, fps, use_dshow=True, use_mf=False)
+            if pref == "vcam_mf":
+                return self._open_native_vcam(width, height, fps, use_dshow=False, use_mf=True)
 
-        # In auto mode on Windows, feed whichever native FrameVCam drivers are registered (or BOTH simultaneously!).
-        if pref == "auto" and sys.platform == "win32":
-            has_ds = is_vcam_native_driver_registered()
-            has_mf = is_vcam_mf_driver_registered()
-            if has_ds or has_mf:
-                try:
-                    return self._open_native_vcam(width, height, fps, use_dshow=has_ds, use_mf=has_mf)
-                except Exception:
-                    pass
+            # In auto mode on Windows, feed whichever native FrameVCam drivers are registered (or BOTH simultaneously!).
+            if pref == "auto" and sys.platform == "win32":
+                has_ds = is_vcam_native_driver_registered()
+                has_mf = is_vcam_mf_driver_registered()
+                if has_ds or has_mf:
+                    try:
+                        return self._open_native_vcam(width, height, fps, use_dshow=has_ds, use_mf=has_mf)
+                    except Exception:
+                        pass
 
-        try:
-            import pyvirtualcam
-        except ImportError as exc:
-            raise RuntimeError("未安装 pyvirtualcam，请先按平台依赖文件安装。") from exc
+            try:
+                import pyvirtualcam
+            except ImportError as exc:
+                raise RuntimeError("未安装 pyvirtualcam，请先按平台依赖文件安装。") from exc
 
-        fmt_map = {
-            "rgb": pyvirtualcam.PixelFormat.RGB,
-            "nv12": pyvirtualcam.PixelFormat.NV12,
-            "uyvy": pyvirtualcam.PixelFormat.UYVY,
-            "i420": pyvirtualcam.PixelFormat.I420,
-        }
+            fmt_map = {
+                "rgb": pyvirtualcam.PixelFormat.RGB,
+                "nv12": pyvirtualcam.PixelFormat.NV12,
+                "uyvy": pyvirtualcam.PixelFormat.UYVY,
+                "i420": pyvirtualcam.PixelFormat.I420,
+            }
 
-        backends: list[str | None]
-        if pref and pref != "auto":
-            backends = [pref]
-        else:
-            backends = [b for b in detect_available_backends() if b not in ("vcam", "vcam_mf")] + [None]
+            backends: list[str | None]
+            if pref and pref != "auto":
+                backends = [pref]
+            else:
+                backends = [b for b in detect_available_backends() if b not in ("vcam", "vcam_mf")] + [None]
 
-        last_err: Exception | None = None
-        for backend in backends:
-            fmt_candidates = preferred_native_format_for_backend(backend) if prefer_native_format else ["rgb"]
-            for fmt_key in fmt_candidates:
-                try:
-                    kwargs = {
-                        "width": int(width),
-                        "height": int(height),
-                        "fps": int(fps),
-                        "fmt": fmt_map[fmt_key],
-                    }
-                    if backend is not None:
-                        kwargs["backend"] = backend
-                    cam = pyvirtualcam.Camera(**kwargs)
-                    self._cam = cam
-                    self._width = int(width)
-                    self._height = int(height)
-                    self._fps = int(fps)
-                    self._backend_name = str(cam.backend)
-                    self._device_name = str(cam.device)
-                    self._pixel_format = fmt_key
-                    return self.device_info
-                except Exception as exc:
-                    last_err = exc
+            last_err: Exception | None = None
+            for backend in backends:
+                fmt_candidates = preferred_native_format_for_backend(backend) if prefer_native_format else ["rgb"]
+                for fmt_key in fmt_candidates:
+                    try:
+                        kwargs = {
+                            "width": int(width),
+                            "height": int(height),
+                            "fps": int(fps),
+                            "fmt": fmt_map[fmt_key],
+                        }
+                        if backend is not None:
+                            kwargs["backend"] = backend
+                        cam = pyvirtualcam.Camera(**kwargs)
+                        self._cam = cam
+                        self._width = int(width)
+                        self._height = int(height)
+                        self._fps = int(fps)
+                        self._backend_name = str(cam.backend)
+                        self._device_name = str(cam.device)
+                        self._pixel_format = fmt_key
+                        return self.device_info
+                    except Exception as exc:
+                        last_err = exc
 
-        raise RuntimeError(f"{build_missing_driver_help()}\n\n底层详情：{last_err}") from last_err
+            raise RuntimeError(f"{build_missing_driver_help()}\n\n底层详情：{last_err}") from last_err
 
     def send(self, frame: np.ndarray) -> None:
         """Send a frame in either active native format or RGB24 (auto-converted if needed)."""
-        if self._shm_writer is not None or self._mf_shm_writer is not None:
-            if frame.ndim == 3 and frame.shape == (self._height, self._width, 3):
+        with self._lock:
+            shm_w = self._shm_writer
+            mf_w = self._mf_shm_writer
+            cam = self._cam
+            w, h, fps = self._width, self._height, self._fps
+            pix_fmt = self._pixel_format
+
+        if shm_w is not None or mf_w is not None:
+            if frame.ndim == 3 and frame.shape == (h, w, 3):
                 frame = convert_rgb_to_vcam_format(frame, "nv12")
             elif not frame.flags["C_CONTIGUOUS"]:
                 frame = np.ascontiguousarray(frame)
             flat = frame.reshape(-1)
             ts = time.monotonic_ns()
-            if self._shm_writer is not None:
-                self._shm_writer.write_frame(
-                    flat,
-                    self._width,
-                    self._height,
-                    self._fps,
-                    1,
-                    "nv12",
-                    0,
-                    False,
-                    ts,
-                )
-            if self._mf_shm_writer is not None:
-                self._mf_shm_writer.write_frame(
-                    flat,
-                    self._width,
-                    self._height,
-                    self._fps,
-                    1,
-                    "nv12",
-                    0,
-                    False,
-                    ts,
-                )
+            with self._lock:
+                # Re-verify writers are still open under lock so concurrent close() cannot race
+                if self._shm_writer is not None:
+                    self._shm_writer.write_frame(
+                        flat, w, h, fps, 1, "nv12", 0, False, ts,
+                    )
+                if self._mf_shm_writer is not None:
+                    self._mf_shm_writer.write_frame(
+                        flat, w, h, fps, 1, "nv12", 0, False, ts,
+                    )
             return
 
-        if self._cam is None:
+        if cam is None:
             return
-        if self._pixel_format == "rgb":
-            if frame.shape != (self._height, self._width, 3):
+        if pix_fmt == "rgb":
+            if frame.shape != (h, w, 3):
                 raise ValueError(
-                    f"Expected frame {(self._height, self._width, 3)}, got {frame.shape}"
+                    f"Expected frame {(h, w, 3)}, got {frame.shape}"
                 )
             if not frame.flags["C_CONTIGUOUS"]:
                 frame = np.ascontiguousarray(frame)
-            self._cam.send(frame)
+            with self._lock:
+                if self._cam is cam:
+                    self._cam.send(frame)
             return
 
         # Allow callers (e.g. standby test card) to still pass RGB24 seamlessly
-        if frame.ndim == 3 and frame.shape == (self._height, self._width, 3):
-            frame = convert_rgb_to_vcam_format(frame, self._pixel_format)
+        if frame.ndim == 3 and frame.shape == (h, w, 3):
+            frame = convert_rgb_to_vcam_format(frame, pix_fmt)
         elif not frame.flags["C_CONTIGUOUS"]:
             frame = np.ascontiguousarray(frame)
-        self._cam.send(frame)
+        with self._lock:
+            if self._cam is cam:
+                self._cam.send(frame)
 
     def set_inactive(self) -> None:
         """Signal disconnect/idle to native SHM drivers so consumers immediately show standby."""
-        for writer in (self._shm_writer, self._mf_shm_writer):
-            if writer is not None:
-                try:
-                    writer.set_inactive()
-                except Exception:
-                    pass
+        with self._lock:
+            for writer in (self._shm_writer, self._mf_shm_writer):
+                if writer is not None:
+                    try:
+                        writer.set_inactive()
+                    except Exception:
+                        pass
 
     def sleep_until_next_frame(self) -> None:
-        if self._shm_writer is not None or self._mf_shm_writer is not None:
-            interval = 1.0 / max(1.0, float(self._fps))
+        with self._lock:
+            use_shm = self._shm_writer is not None or self._mf_shm_writer is not None
+            fps = self._fps
+            cam = self._cam
+        if use_shm:
+            interval = 1.0 / max(1.0, float(fps))
             self._next_pace_ts += interval
             now = time.perf_counter()
             if self._next_pace_ts < now - interval:
@@ -1035,24 +1046,25 @@ class VirtualCamOutput:
             while time.perf_counter() < self._next_pace_ts:
                 time.sleep(0)
             return
-        if self._cam is not None:
-            self._cam.sleep_until_next_frame()
+        if cam is not None:
+            cam.sleep_until_next_frame()
 
     def close(self) -> None:
-        for writer in (self._shm_writer, self._mf_shm_writer):
-            if writer is not None:
+        with self._lock:
+            for writer in (self._shm_writer, self._mf_shm_writer):
+                if writer is not None:
+                    try:
+                        writer.set_inactive()
+                    except Exception:
+                        pass
+            self._shm_writer = None
+            self._mf_shm_writer = None
+            if self._cam is not None:
                 try:
-                    writer.set_inactive()
+                    self._cam.close()
                 except Exception:
                     pass
-        self._shm_writer = None
-        self._mf_shm_writer = None
-        if self._cam is not None:
-            try:
-                self._cam.close()
-            except Exception:
-                pass
-            self._cam = None
-        self._backend_name = ""
-        self._device_name = ""
-        self._pixel_format = "rgb"
+                self._cam = None
+            self._backend_name = ""
+            self._device_name = ""
+            self._pixel_format = "rgb"

@@ -3,14 +3,19 @@
 // pure-RAM SHM live frame delivery, SMPTE multi-color TV standby test card on disconnect,
 // zero disk files created, and clean Shutdown + DllCanUnloadNow == S_OK.
 
+#define PSAPI_VERSION 2
 #include <windows.h>
 #include <mfapi.h>
 #include <mfidl.h>
+#include <psapi.h>
 #include <wrl/client.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "guids.h"
@@ -54,7 +59,8 @@ struct TestRamSection {
             hdr->state.store(0, std::memory_order_release);
             return;
         }
-        uint8_t* slotBase = base + vcam_mf::kShmHeaderSize;
+        const uint32_t slotIdx = static_cast<uint32_t>(seq % vcam_mf::kShmSlotCount);
+        uint8_t* slotBase = base + vcam_mf::kShmHeaderSize + static_cast<size_t>(slotIdx) * vcam_mf::kShmSlotStride;
         auto* slot = reinterpret_cast<vcam_mf::ShmSlotHeader*>(slotBase);
         uint8_t* payload = slotBase + vcam_mf::kShmSlotHeaderSize;
         const uint32_t yLen = w * h;
@@ -63,6 +69,7 @@ struct TestRamSection {
 
         const uint64_t odd = (slot->slot_seq.load(std::memory_order_relaxed) | 1ull) + 2ull;
         slot->slot_seq.store(odd, std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_release);
         slot->frame_seq = seq;
         slot->width = w;
         slot->height = h;
@@ -77,11 +84,349 @@ struct TestRamSection {
         std::memset(payload + yLen, uvVal, uvLen);
         slot->slot_seq.store(odd + 1ull, std::memory_order_release);
 
-        hdr->active_slot.store(0, std::memory_order_release);
+        hdr->active_slot.store(slotIdx, std::memory_order_release);
         hdr->write_seq.store(seq, std::memory_order_release);
         hdr->state.store(1, std::memory_order_release);
     }
 };
+
+struct ProcStats {
+    DWORD handles = 0;
+    double privateMb = 0.0;
+    double rssMb = 0.0;
+};
+
+ProcStats SampleProcStats() {
+    ProcStats s{};
+    HANDLE self = GetCurrentProcess();
+    GetProcessHandleCount(self, &s.handles);
+    PROCESS_MEMORY_COUNTERS_EX pmc{};
+    if (GetProcessMemoryInfo(self, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc), sizeof(pmc))) {
+        s.privateMb = static_cast<double>(pmc.PrivateUsage) / (1024.0 * 1024.0);
+        s.rssMb = static_cast<double>(pmc.WorkingSetSize) / (1024.0 * 1024.0);
+    }
+    return s;
+}
+
+int RunStressMode(const std::wstring& dllPath, int cycles) {
+    const std::wstring shmName = L"Local\\VCamMfStressRam_" + std::to_wstring(GetCurrentProcessId());
+    TestRamSection ram;
+    if (!ram.OpenOrCreate(shmName)) {
+        std::fprintf(stderr, "FAIL: stress could not create pure-RAM SHM\n");
+        return 101;
+    }
+    ram.WriteFrame(1280, 720, 180, 140, true, 1);
+
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    MFStartup(MF_VERSION, MFSTARTUP_LITE);
+
+    HMODULE hDll = LoadLibraryW(dllPath.c_str());
+    if (!hDll) {
+        std::fwprintf(stderr, L"FAIL: LoadLibraryW failed for %ls\n", dllPath.c_str());
+        return 102;
+    }
+
+    auto fnGetClass = reinterpret_cast<FnDllGetClassObject>(GetProcAddress(hDll, "DllGetClassObject"));
+    auto fnCanUnload = reinterpret_cast<FnDllCanUnloadNow>(GetProcAddress(hDll, "DllCanUnloadNow"));
+    auto fnSetName = reinterpret_cast<FnSetTestShmName>(GetProcAddress(hDll, "vcam_mf_set_shm_name_for_test"));
+    if (!fnGetClass || !fnCanUnload || !fnSetName) {
+        FreeLibrary(hDll);
+        return 103;
+    }
+    fnSetName(shmName.c_str());
+
+    auto runOneCycle = [&](int iter) -> bool {
+        ComPtr<IClassFactory> cf;
+        if (FAILED(fnGetClass(vcam_mf::CLSID_FrameVCamMfSource, IID_PPV_ARGS(&cf))) || !cf) return false;
+        ComPtr<IMFActivate> act;
+        if (FAILED(cf->CreateInstance(nullptr, IID_PPV_ARGS(&act))) || !act) return false;
+        ComPtr<IMFMediaSourceEx> src;
+        if (FAILED(act->ActivateObject(IID_PPV_ARGS(&src))) || !src) return false;
+        ComPtr<IMFPresentationDescriptor> pd;
+        if (FAILED(src->CreatePresentationDescriptor(&pd)) || !pd) return false;
+        PROPVARIANT startPos{};
+        PropVariantInit(&startPos);
+        if (FAILED(src->Start(pd.Get(), &GUID_NULL, &startPos))) return false;
+
+        ComPtr<IMFMediaStream2> stream;
+        for (int e = 0; e < 4 && !stream; ++e) {
+            ComPtr<IMFMediaEvent> evt;
+            if (SUCCEEDED(src->GetEvent(0, &evt)) && evt) {
+                MediaEventType met = MEUnknown;
+                evt->GetType(&met);
+                if (met == MENewStream) {
+                    PROPVARIANT v{};
+                    if (SUCCEEDED(evt->GetValue(&v)) && v.vt == VT_UNKNOWN && v.punkVal) {
+                        v.punkVal->QueryInterface(IID_PPV_ARGS(&stream));
+                    }
+                    PropVariantClear(&v);
+                }
+            }
+        }
+        if (!stream) return false;
+        {
+            ComPtr<IMFMediaEvent> evt;
+            stream->GetEvent(0, &evt);
+        }
+        if (iter % 2 == 0) {
+            ram.WriteFrame(1280, 720, static_cast<uint8_t>(60 + (iter % 150)), 128, true, static_cast<uint64_t>(iter + 2));
+        } else {
+            ram.WriteFrame(1280, 720, 0, 0, false, static_cast<uint64_t>(iter + 2));
+        }
+        if (FAILED(stream->RequestSample(nullptr))) return false;
+        ComPtr<IMFMediaEvent> sampleEvt;
+        if (FAILED(stream->GetEvent(0, &sampleEvt)) || !sampleEvt) return false;
+        src->Stop();
+        act->ShutdownObject();
+        return true;
+    };
+
+    // Warm up 10 cycles before capturing baseline handles & PrivateBytes
+    for (int i = 0; i < 10; ++i) {
+        if (!runOneCycle(i)) return 104;
+        if (fnCanUnload() != S_OK) return 105;
+    }
+    const ProcStats baseStats = SampleProcStats();
+
+    // Phase A: N-cycle full COM lifecycle leak gate
+    for (int i = 0; i < cycles; ++i) {
+        if (!runOneCycle(i + 10)) {
+            std::fprintf(stderr, "FAIL: lifecycle cycle %d failed\n", i);
+            return 106;
+        }
+        if (fnCanUnload() != S_OK) {
+            std::fprintf(stderr, "FAIL: DllCanUnloadNow != S_OK after cycle %d\n", i);
+            return 107;
+        }
+    }
+    const ProcStats afterCycles = SampleProcStats();
+
+    // Phase B: 4-thread concurrency, 4K<->720p torn-read & GetMediaSource resurrection storm
+    std::atomic<bool> stopStorm{ false };
+    std::atomic<uint64_t> stormSamples{ 0 };
+    std::atomic<uint64_t> stormWrites{ 0 };
+    std::atomic<uint64_t> stormResSwitches{ 0 };
+    std::atomic<uint64_t> resurrectionChecks{ 0 };
+    std::atomic<bool> stormFailed{ false };
+
+    {
+        ComPtr<IClassFactory> cf;
+        if (FAILED(fnGetClass(vcam_mf::CLSID_FrameVCamMfSource, IID_PPV_ARGS(&cf)))) return 108;
+        ComPtr<IMFActivate> act;
+        if (FAILED(cf->CreateInstance(nullptr, IID_PPV_ARGS(&act)))) return 109;
+        ComPtr<IMFMediaSourceEx> src;
+        if (FAILED(act->ActivateObject(IID_PPV_ARGS(&src)))) return 110;
+        ComPtr<IMFPresentationDescriptor> pd;
+        if (FAILED(src->CreatePresentationDescriptor(&pd))) return 111;
+        PROPVARIANT startPos{};
+        PropVariantInit(&startPos);
+        if (FAILED(src->Start(pd.Get(), &GUID_NULL, &startPos))) return 112;
+
+        ComPtr<IMFMediaStream2> stream;
+        for (int e = 0; e < 4 && !stream; ++e) {
+            ComPtr<IMFMediaEvent> evt;
+            if (SUCCEEDED(src->GetEvent(0, &evt)) && evt) {
+                MediaEventType met = MEUnknown;
+                evt->GetType(&met);
+                if (met == MENewStream) {
+                    PROPVARIANT v{};
+                    if (SUCCEEDED(evt->GetValue(&v)) && v.vt == VT_UNKNOWN && v.punkVal) {
+                        v.punkVal->QueryInterface(IID_PPV_ARGS(&stream));
+                    }
+                    PropVariantClear(&v);
+                }
+            }
+        }
+        if (!stream) return 113;
+
+        // Thread 1: High-rate 4K <-> 720p <-> Portrait <-> Inactive SHM writer (S1 torn-read stress!)
+        std::thread tWriter([&]() {
+            const uint32_t dims[4][2] = { { 3840, 2160 }, { 1280, 720 }, { 1080, 1920 }, { 640, 480 } };
+            uint64_t seq = 1000;
+            while (!stopStorm.load(std::memory_order_acquire)) {
+                const auto& d = dims[seq % 4];
+                const bool active = (seq % 11) != 0;
+                ram.WriteFrame(d[0], d[1], static_cast<uint8_t>((seq * 13) & 0xFF), 128, active, seq++);
+                stormWrites.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+
+        // Thread 2: RequestSample + GetEvent consumer
+        std::thread tReader([&]() {
+            CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            while (!stopStorm.load(std::memory_order_acquire)) {
+                HRESULT hr = stream->RequestSample(nullptr);
+                if (SUCCEEDED(hr)) {
+                    ComPtr<IMFMediaEvent> ev;
+                    if (SUCCEEDED(stream->GetEvent(MF_EVENT_FLAG_NO_WAIT, &ev)) && ev) {
+                        MediaEventType met = MEUnknown;
+                        ev->GetType(&met);
+                        if (met == MEMediaSample) {
+                            stormSamples.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                } else {
+                    Sleep(1);
+                }
+            }
+            CoUninitialize();
+        });
+
+        // Thread 3: Concurrent Stop / Start / Format & D3DManager churn
+        std::thread tChurn([&]() {
+            CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            int step = 0;
+            while (!stopStorm.load(std::memory_order_acquire)) {
+                src->SetD3DManager(nullptr);
+                if (step % 4 == 0) {
+                    src->Stop();
+                    Sleep(2);
+                    ComPtr<IMFPresentationDescriptor> pd2;
+                    if (SUCCEEDED(src->CreatePresentationDescriptor(&pd2)) && pd2) {
+                        BOOL sel = FALSE;
+                        ComPtr<IMFStreamDescriptor> sd;
+                        if (SUCCEEDED(pd2->GetStreamDescriptorByIndex(0, &sel, &sd)) && sd) {
+                            ComPtr<IMFMediaTypeHandler> h;
+                            if (SUCCEEDED(sd->GetMediaTypeHandler(&h)) && h) {
+                                DWORD cnt = 0;
+                                h->GetMediaTypeCount(&cnt);
+                                if (cnt > 0) {
+                                    ComPtr<IMFMediaType> mt;
+                                    // Alternate across NV12 and RGB32 presets
+                                    if (SUCCEEDED(h->GetMediaTypeByIndex(static_cast<DWORD>(step) % cnt, &mt)) && mt) {
+                                        h->SetCurrentMediaType(mt.Get());
+                                    }
+                                }
+                            }
+                        }
+                        PROPVARIANT sp{};
+                        PropVariantInit(&sp);
+                        src->Start(pd2.Get(), &GUID_NULL, &sp);
+                        stormResSwitches.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                // Drain source events so queue stays bounded
+                ComPtr<IMFMediaEvent> sev;
+                while (SUCCEEDED(src->GetEvent(MF_EVENT_FLAG_NO_WAIT, &sev)) && sev) {
+                    sev.Reset();
+                }
+                ++step;
+                Sleep(6);
+            }
+            CoUninitialize();
+        });
+
+        // Thread 4: S3 GetMediaSource vs Source final Release resurrection storm (400 pairs)
+        std::thread tResurrect([&]() {
+            CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            for (int k = 0; k < 400; ++k) {
+                ComPtr<IClassFactory> lcf;
+                if (FAILED(fnGetClass(vcam_mf::CLSID_FrameVCamMfSource, IID_PPV_ARGS(&lcf))) || !lcf) {
+                    stormFailed.store(true);
+                    break;
+                }
+                ComPtr<IMFActivate> lact;
+                if (FAILED(lcf->CreateInstance(nullptr, IID_PPV_ARGS(&lact))) || !lact) {
+                    stormFailed.store(true);
+                    break;
+                }
+                ComPtr<IMFMediaSource> lsrc;
+                if (FAILED(lact->ActivateObject(IID_PPV_ARGS(&lsrc))) || !lsrc) {
+                    stormFailed.store(true);
+                    break;
+                }
+                // Detach from activator so lsrc holds the sole strong reference to FrameVCamMediaSource!
+                lact->DetachObject();
+
+                ComPtr<IMFPresentationDescriptor> lpd;
+                if (SUCCEEDED(lsrc->CreatePresentationDescriptor(&lpd)) && lpd) {
+                    PROPVARIANT sp{};
+                    PropVariantInit(&sp);
+                    lsrc->Start(lpd.Get(), &GUID_NULL, &sp);
+                    ComPtr<IMFMediaStream> lstrm;
+                    for (int e = 0; e < 4 && !lstrm; ++e) {
+                        ComPtr<IMFMediaEvent> ev;
+                        if (SUCCEEDED(lsrc->GetEvent(0, &ev)) && ev) {
+                            MediaEventType met = MEUnknown;
+                            ev->GetType(&met);
+                            if (met == MENewStream) {
+                                PROPVARIANT v{};
+                                if (SUCCEEDED(ev->GetValue(&v)) && v.vt == VT_UNKNOWN && v.punkVal) {
+                                    v.punkVal->QueryInterface(IID_PPV_ARGS(&lstrm));
+                                }
+                                PropVariantClear(&v);
+                            }
+                        }
+                    }
+                    if (lstrm) {
+                        std::thread racer([lstrm]() {
+                            for (int r = 0; r < 24; ++r) {
+                                ComPtr<IMFMediaSource> got;
+                                HRESULT hr = lstrm->GetMediaSource(&got);
+                                if (SUCCEEDED(hr) && got) {
+                                    DWORD chars = 0;
+                                    got->GetCharacteristics(&chars);
+                                }
+                            }
+                        });
+                        // Concurrently drop the sole strong reference WITHOUT calling Shutdown first!
+                        lsrc.Reset();
+                        racer.join();
+                        resurrectionChecks.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+            CoUninitialize();
+        });
+
+        Sleep(4500);
+        stopStorm.store(true, std::memory_order_release);
+        tWriter.join();
+        tReader.join();
+        tChurn.join();
+        tResurrect.join();
+
+        src->Stop();
+        act->ShutdownObject();
+    }
+
+    const ProcStats endStats = SampleProcStats();
+    const bool canUnload = (fnCanUnload() == S_OK);
+    const long handleDelta = static_cast<long>(afterCycles.handles) - static_cast<long>(baseStats.handles);
+    const long endHandleDelta = static_cast<long>(endStats.handles) - static_cast<long>(baseStats.handles);
+    const double privDeltaMb = afterCycles.privateMb - baseStats.privateMb;
+    const double endPrivDeltaMb = endStats.privateMb - baseStats.privateMb;
+
+    std::printf(
+        "MF_STRESS_RESULT CYCLES=%d CAN_UNLOAD=%d STORM_FAIL=%d WRITES=%llu SAMPLES=%llu RES_SWITCHES=%llu RESURRECT_CHECKS=%llu "
+        "BASE_HANDLES=%lu CYCLES_HANDLE_DELTA=%ld END_HANDLE_DELTA=%ld "
+        "BASE_PRIV_MB=%.2f CYCLES_PRIV_DELTA_MB=%.2f END_PRIV_DELTA_MB=%.2f END_RSS_MB=%.2f\n",
+        cycles,
+        canUnload ? 1 : 0,
+        stormFailed.load() ? 1 : 0,
+        static_cast<unsigned long long>(stormWrites.load()),
+        static_cast<unsigned long long>(stormSamples.load()),
+        static_cast<unsigned long long>(stormResSwitches.load()),
+        static_cast<unsigned long long>(resurrectionChecks.load()),
+        baseStats.handles,
+        handleDelta,
+        endHandleDelta,
+        baseStats.privateMb,
+        privDeltaMb,
+        endPrivDeltaMb,
+        endStats.rssMb
+    );
+
+    fnSetName(nullptr);
+    FreeLibrary(hDll);
+    MFShutdown();
+    CoUninitialize();
+
+    if (!canUnload || stormFailed.load() || handleDelta > 4 || endHandleDelta > 8 || privDeltaMb > 16.0 || resurrectionChecks.load() < 400) {
+        return 120;
+    }
+    return 0;
+}
 
 } // namespace
 
@@ -91,6 +436,13 @@ int wmain(int argc, wchar_t** argv) {
     std::wstring dir(exePath);
     const size_t slash = dir.find_last_of(L"\\/");
     if (slash != std::wstring::npos) dir.resize(slash + 1);
+
+    if (argc >= 2 && std::wstring(argv[1]) == L"--stress") {
+        const std::wstring dllPath = (argc >= 3) ? std::wstring(argv[2]) : (dir + L"vcam_mf_source64.dll");
+        const int cycles = (argc >= 4) ? _wtoi(argv[3]) : 200;
+        return RunStressMode(dllPath, cycles > 0 ? cycles : 200);
+    }
+
     const std::wstring dllPath = (argc >= 2) ? std::wstring(argv[1]) : (dir + L"vcam_mf_source64.dll");
     const bool externalShm = (argc >= 3);
     const std::wstring shmName = externalShm

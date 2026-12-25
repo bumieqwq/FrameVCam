@@ -16,6 +16,7 @@ use std::io;
 use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_SHM_NAME: &str = "VCamVideoShmV1";
@@ -1122,6 +1123,7 @@ impl Drop for ShmVideoWriter {
 pub struct ShmVideoReader {
     name: String,
     mapping: os_shm::ShmMapping,
+    stage_buf: Mutex<Vec<u8>>,
 }
 
 impl ShmVideoReader {
@@ -1133,7 +1135,11 @@ impl ShmVideoReader {
                 "Invalid VCam SHM header magic/version",
             ));
         }
-        Ok(Self { name, mapping })
+        Ok(Self {
+            name,
+            mapping,
+            stage_buf: Mutex::new(Vec::new()),
+        })
     }
 
     pub fn open(name: &str) -> io::Result<Self> {
@@ -1185,6 +1191,8 @@ impl ShmVideoReader {
             return ShmReadOutcome::Unchanged;
         }
 
+        let mut stage = self.stage_buf.lock().unwrap_or_else(|e| e.into_inner());
+
         // Up to 4 seqlock retries in case writer wrapped around on an ultra-fast stream
         for _ in 0..4 {
             let slot_idx = (header.active_slot.load(Ordering::Acquire) as usize) % SHM_SLOT_COUNT;
@@ -1213,12 +1221,20 @@ impl ShmVideoReader {
             let payload_len = slot_hdr.payload_len as usize;
             let timestamp_ns = slot_hdr.timestamp_ns;
 
-            if payload_len == 0 || payload_len > SHM_SLOT_CAPACITY || payload_len > self.mapping.len() {
+            if width < 16 || height < 16 || width > 3840 || height > 3840 {
                 continue;
             }
-            out_buf.resize(payload_len, 0);
+            let min_bytes = format.expected_bytes(width, height);
+            if payload_len == 0
+                || payload_len < min_bytes
+                || payload_len > SHM_SLOT_CAPACITY
+                || payload_len > self.mapping.len()
+            {
+                continue;
+            }
+            stage.resize(payload_len, 0);
             unsafe {
-                std::ptr::copy_nonoverlapping(slot_data, out_buf.as_mut_ptr(), payload_len);
+                std::ptr::copy_nonoverlapping(slot_data, stage.as_mut_ptr(), payload_len);
             }
             fence(Ordering::Acquire);
             let s2 = slot_hdr.slot_seq.load(Ordering::Acquire);
@@ -1226,6 +1242,8 @@ impl ShmVideoReader {
                 if frame_seq == last_seq {
                     return ShmReadOutcome::Unchanged;
                 }
+                // Atomic O(1) swap: caller's out_buf is NEVER corrupted by torn seqlock retries.
+                std::mem::swap(out_buf, &mut *stage);
                 return ShmReadOutcome::Frame(ShmFrameMeta {
                     seq: frame_seq,
                     width,
@@ -1500,5 +1518,98 @@ mod tests {
         writer.set_inactive();
         assert_eq!(reader.try_read_latest(seq, &mut buf), ShmReadOutcome::Inactive);
         drop(blank_section);
+    }
+
+    #[test]
+    fn shm_eight_reader_torn_buffer_preservation_and_res_storm() {
+        let name = format!("VCamShmStorm8R_{}", std::process::id());
+        let mut writer = ShmVideoWriter::create_or_open(&name).expect("create storm writer");
+
+        // Prime initial frame so readers always attach cleanly
+        let init_len = ShmPixelFormat::Nv12.expected_bytes(640, 480);
+        let init_payload = vec![0x42u8; init_len];
+        writer
+            .write_frame(&init_payload, 640, 480, 60, 1, ShmPixelFormat::Nv12, 0, false, 1)
+            .expect("prime frame");
+
+        let stages: &[(u32, u32)] = &[
+            (640, 480),
+            (1920, 1080),
+            (3840, 2160),
+            (1080, 1920),
+            (1280, 720),
+        ];
+        let done = Arc::new(AtomicU32::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let n = name.clone();
+            let d = Arc::clone(&done);
+            handles.push(thread::spawn(move || {
+                let reader = ShmVideoReader::open(&n).expect("open storm reader");
+                let mut buf = Vec::new();
+                let mut last_seq = 0u64;
+                let mut last_expected_len = 0usize;
+                let mut last_tag = 0u8;
+                let mut frames_ok = 0usize;
+                while d.load(Ordering::Acquire) == 0 {
+                    match reader.try_read_latest(last_seq, &mut buf) {
+                        ShmReadOutcome::Frame(meta) => {
+                            assert!(meta.seq > last_seq);
+                            let expected = meta.format.expected_bytes(meta.width, meta.height);
+                            assert_eq!(buf.len(), expected);
+                            let tag = buf[0];
+                            assert_eq!(buf[expected / 3], tag, "torn byte at 1/3");
+                            assert_eq!(buf[expected / 2], tag, "torn byte at 1/2");
+                            assert_eq!(buf[expected - 1], tag, "torn byte at end");
+                            last_seq = meta.seq;
+                            last_expected_len = expected;
+                            last_tag = tag;
+                            frames_ok += 1;
+                        }
+                        ShmReadOutcome::Unchanged => {
+                            // Verify S4 invariant: Unchanged MUST NEVER mutate or shrink caller's cached buf!
+                            if last_expected_len > 0 {
+                                assert_eq!(buf.len(), last_expected_len, "out_buf shrunk/mutated on Unchanged");
+                                assert_eq!(buf[0], last_tag);
+                                assert_eq!(buf[last_expected_len - 1], last_tag);
+                            }
+                            std::hint::spin_loop();
+                        }
+                        ShmReadOutcome::Inactive => {
+                            std::hint::spin_loop();
+                        }
+                    }
+                }
+                frames_ok
+            }));
+        }
+
+        // Pre-allocate payloads once so the writer hammers SHM at maximum speed (maximum seqlock contention)
+        let payloads: Vec<(u32, u32, Vec<u8>)> = stages
+            .iter()
+            .enumerate()
+            .map(|(i, &(w, h))| {
+                let len = ShmPixelFormat::Nv12.expected_bytes(w, h);
+                (w, h, vec![((i * 37 + 19) & 0xFF) as u8; len])
+            })
+            .collect();
+
+        for i in 0u64..180 {
+            let (w, h, ref frame) = payloads[(i as usize) % payloads.len()];
+            writer
+                .write_frame(frame, w, h, 120, 1, ShmPixelFormat::Nv12, 0, false, (i + 2) * 8_333_333)
+                .expect("write storm frame");
+            if i % 15 == 0 {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        writer.set_inactive();
+        done.store(1, Ordering::Release);
+        let mut total_ok = 0usize;
+        for h in handles {
+            total_ok += h.join().expect("reader thread panicked");
+        }
+        assert!(total_ok >= 40, "expected >=40 tear-free reads across 8 readers, got {total_ok}");
     }
 }

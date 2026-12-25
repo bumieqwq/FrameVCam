@@ -38,9 +38,14 @@ mod win_impl {
     static SERVER_LOCKS: AtomicU32 = AtomicU32::new(0);
     static SHM_CHANNEL_OVERRIDE: OnceLock<Mutex<String>> = OnceLock::new();
 
+    #[inline]
+    fn lock_unpoison<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+        m.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn shm_channel_override() -> Option<String> {
         if let Some(m) = SHM_CHANNEL_OVERRIDE.get() {
-            let s = m.lock().unwrap();
+            let s = lock_unpoison(m);
             if !s.is_empty() {
                 return Some(s.clone());
             }
@@ -429,14 +434,14 @@ mod win_impl {
         allocator_committed: AtomicBool,
         run_start_time: AtomicI64,
         run_instant: Mutex<Option<Instant>>,
-        graph_ptr: AtomicPtr<c_void>,
-        sync_clock_ptr: AtomicPtr<c_void>,
+        graph_ptr: Mutex<usize>,
+        sync_clock: Mutex<usize>,
         filter_name: Mutex<String>,
         active_format: Mutex<FormatPreset>,
         connection: Mutex<Option<PinConnection>>,
         worker_stop: Arc<AtomicBool>,
         worker_handle: Mutex<Option<JoinHandle<()>>>,
-        parent_filter_com: AtomicPtr<c_void>,
+        parent_filter_com: Mutex<usize>,
     }
 
     impl VCamSharedState {
@@ -447,14 +452,14 @@ mod win_impl {
                 allocator_committed: AtomicBool::new(false),
                 run_start_time: AtomicI64::new(0),
                 run_instant: Mutex::new(None),
-                graph_ptr: AtomicPtr::new(std::ptr::null_mut()),
-                sync_clock_ptr: AtomicPtr::new(std::ptr::null_mut()),
+                graph_ptr: Mutex::new(0),
+                sync_clock: Mutex::new(0),
                 filter_name: Mutex::new(VCAM_FRIENDLY_NAME.to_string()),
                 active_format: Mutex::new(DEFAULT_FORMAT_PRESET),
                 connection: Mutex::new(None),
                 worker_stop: Arc::new(AtomicBool::new(false)),
                 worker_handle: Mutex::new(None),
-                parent_filter_com: AtomicPtr::new(std::ptr::null_mut()),
+                parent_filter_com: Mutex::new(0),
             })
         }
 
@@ -463,7 +468,7 @@ mod win_impl {
                 return S_OK;
             }
             let alloc = {
-                let guard = self.connection.lock().unwrap();
+                let guard = lock_unpoison(&self.connection);
                 let Some(conn) = guard.as_ref() else {
                     return S_OK;
                 };
@@ -493,7 +498,7 @@ mod win_impl {
                 return;
             }
             let alloc = {
-                let guard = self.connection.lock().unwrap();
+                let guard = lock_unpoison(&self.connection);
                 match guard.as_ref() {
                     Some(conn) if conn.allocator != 0 => {
                         unsafe {
@@ -515,18 +520,34 @@ mod win_impl {
         }
 
         fn compute_stream_time_100ns(&self) -> REFERENCE_TIME {
-            let clk = self.sync_clock_ptr.load(Ordering::Acquire);
-            if !clk.is_null() {
-                unsafe {
-                    let vtbl = *(clk as *const *const IReferenceClockVtbl);
-                    let mut now: REFERENCE_TIME = 0;
-                    if ((*vtbl).GetTime)(clk, &mut now) == S_OK {
-                        let start = self.run_start_time.load(Ordering::Acquire);
-                        return now.saturating_sub(start).max(0);
+            // Acquire an owned COM reference under lock so concurrent SetSyncSource()
+            // cannot release IReferenceClock while GetTime() is executing on the worker thread.
+            let clk_owned: *mut c_void = {
+                let g = lock_unpoison(&self.sync_clock);
+                if *g != 0 {
+                    let p = *g as *mut c_void;
+                    unsafe {
+                        com_add_ref(p);
                     }
+                    p
+                } else {
+                    std::ptr::null_mut()
+                }
+            };
+            if !clk_owned.is_null() {
+                let res = unsafe {
+                    let vtbl = *(clk_owned as *const *const IReferenceClockVtbl);
+                    let mut now: REFERENCE_TIME = 0;
+                    let hr = ((*vtbl).GetTime)(clk_owned, &mut now);
+                    com_release(clk_owned);
+                    if hr == S_OK { Some(now) } else { None }
+                };
+                if let Some(now) = res {
+                    let start = self.run_start_time.load(Ordering::Acquire);
+                    return now.saturating_sub(start).max(0);
                 }
             }
-            if let Some(inst) = *self.run_instant.lock().unwrap() {
+            if let Some(inst) = *lock_unpoison(&self.run_instant) {
                 (inst.elapsed().as_nanos() / 100) as REFERENCE_TIME
             } else {
                 0
@@ -534,7 +555,7 @@ mod win_impl {
         }
 
         fn pause_streaming(&self) -> HRESULT {
-            let _lock = self.state_lock.lock().unwrap();
+            let _lock = lock_unpoison(&self.state_lock);
             let cur = self.filter_state.load(Ordering::Acquire);
             if cur == STATE_STOPPED {
                 let hr = self.commit_allocator_locked();
@@ -548,7 +569,7 @@ mod win_impl {
         }
 
         fn stop_streaming(&self) {
-            let _lock = self.state_lock.lock().unwrap();
+            let _lock = lock_unpoison(&self.state_lock);
             // CRITICAL DirectShow order:
             // 1) Signal stop & STATE_STOPPED
             // 2) Decommit allocator FIRST to immediately unblock any thread waiting in GetBuffer()
@@ -556,29 +577,29 @@ mod win_impl {
             self.worker_stop.store(true, Ordering::Release);
             self.filter_state.store(STATE_STOPPED, Ordering::Release);
             self.decommit_allocator_locked();
-            if let Some(h) = self.worker_handle.lock().unwrap().take() {
+            if let Some(h) = lock_unpoison(&self.worker_handle).take() {
                 let _ = h.join();
             }
-            *self.run_instant.lock().unwrap() = None;
+            *lock_unpoison(&self.run_instant) = None;
         }
 
         fn start_streaming(self: &Arc<Self>, t_start: REFERENCE_TIME) -> HRESULT {
-            let _lock = self.state_lock.lock().unwrap();
+            let _lock = lock_unpoison(&self.state_lock);
             self.run_start_time.store(t_start, Ordering::Release);
             {
-                let mut ri = self.run_instant.lock().unwrap();
+                let mut ri = lock_unpoison(&self.run_instant);
                 if ri.is_none() {
                     *ri = Some(Instant::now());
                 }
             }
 
             let cur = self.filter_state.load(Ordering::Acquire);
-            if cur == STATE_RUNNING && self.worker_handle.lock().unwrap().is_some() {
+            if cur == STATE_RUNNING && lock_unpoison(&self.worker_handle).is_some() {
                 return S_OK;
             }
 
             let (mem_in, alloc, fmt) = {
-                let conn_guard = self.connection.lock().unwrap();
+                let conn_guard = lock_unpoison(&self.connection);
                 let Some(conn) = conn_guard.as_ref() else {
                     self.filter_state.store(STATE_RUNNING, Ordering::Release);
                     return S_OK;
@@ -590,7 +611,7 @@ mod win_impl {
                     com_add_ref(conn.mem_input_pin as *mut c_void);
                     com_add_ref(conn.allocator as *mut c_void);
                 }
-                (conn.mem_input_pin, conn.allocator, *self.active_format.lock().unwrap())
+                (conn.mem_input_pin, conn.allocator, *lock_unpoison(&self.active_format))
             };
 
             let commit_hr = self.commit_allocator_locked();
@@ -605,7 +626,7 @@ mod win_impl {
             self.filter_state.store(STATE_RUNNING, Ordering::Release);
 
             // If worker already exists (resuming from STATE_PAUSED), reuse it instead of spawning a duplicate
-            if self.worker_handle.lock().unwrap().is_some() {
+            if lock_unpoison(&self.worker_handle).is_some() {
                 unsafe {
                     com_release(mem_in as *mut c_void);
                     com_release(alloc as *mut c_void);
@@ -616,7 +637,7 @@ mod win_impl {
             self.worker_stop.store(false, Ordering::Release);
             let stop = Arc::clone(&self.worker_stop);
             let shared = Arc::clone(self);
-            let handle = thread::Builder::new()
+            let spawn_res = thread::Builder::new()
                 .name("vcam-dshow-push".to_string())
                 .spawn(move || {
                     let _com_guard = ComThreadGuard::init_mta();
@@ -819,11 +840,22 @@ mod win_impl {
                         com_release(mem_in_ptr);
                         com_release(alloc_ptr);
                     }
-                })
-                .expect("spawn vcam-dshow push thread");
+                });
 
-            *self.worker_handle.lock().unwrap() = Some(handle);
-            S_OK
+            match spawn_res {
+                Ok(handle) => {
+                    *lock_unpoison(&self.worker_handle) = Some(handle);
+                    S_OK
+                }
+                Err(_) => {
+                    self.filter_state.store(STATE_STOPPED, Ordering::Release);
+                    unsafe {
+                        com_release(mem_in as *mut c_void);
+                        com_release(alloc as *mut c_void);
+                    }
+                    E_OUTOFMEMORY
+                }
+            }
         }
     }
 
@@ -918,11 +950,11 @@ mod win_impl {
             return E_POINTER;
         }
         let pin = &*(this as *mut VCamPinCom);
-        if pin.shared.connection.lock().unwrap().is_some() {
+        if lock_unpoison(&pin.shared.connection).is_some() {
             return VFW_E_ALREADY_CONNECTED;
         }
 
-        let prev_fmt = *pin.shared.active_format.lock().unwrap();
+        let prev_fmt = *lock_unpoison(&pin.shared.active_format);
         let candidates = match resolve_connect_candidates(pmt, prev_fmt) {
             Ok(c) => c,
             Err(hr) => return hr,
@@ -940,7 +972,7 @@ mod win_impl {
             if mt.is_null() {
                 return E_OUTOFMEMORY;
             }
-            *pin.shared.active_format.lock().unwrap() = cand;
+            *lock_unpoison(&pin.shared.active_format) = cand;
             let hr = ((*recv_vtbl).ReceiveConnection)(receive_pin, this, mt);
             free_am_media_type(mt);
             if hr == S_OK {
@@ -950,7 +982,7 @@ mod win_impl {
                 let qi_hr =
                     ((*recv_vtbl).base.QueryInterface)(receive_pin, &IID_IMEMINPUTPIN, &mut mem_in);
                 if qi_hr != S_OK || mem_in.is_null() {
-                    *pin.shared.active_format.lock().unwrap() = prev_fmt;
+                    *lock_unpoison(&pin.shared.active_format) = prev_fmt;
                     ((*recv_vtbl).Disconnect)(receive_pin);
                     return VFW_E_NO_ACCEPTABLE_TYPES;
                 }
@@ -992,7 +1024,7 @@ mod win_impl {
                 if sp_hr < 0 || actual_props.cbBuffer < need_bytes {
                     com_release(alloc);
                     com_release(mem_in);
-                    *pin.shared.active_format.lock().unwrap() = prev_fmt;
+                    *lock_unpoison(&pin.shared.active_format) = prev_fmt;
                     ((*recv_vtbl).Disconnect)(receive_pin);
                     return if sp_hr < 0 { sp_hr } else { E_FAIL };
                 }
@@ -1000,7 +1032,7 @@ mod win_impl {
                 // Provisionally record connection so re-entrant ConnectedTo/ConnectionMediaType
                 // calls inside NotifyAllocator succeed cleanly, rolling back if NotifyAllocator fails.
                 com_add_ref(receive_pin);
-                *pin.shared.connection.lock().unwrap() = Some(PinConnection {
+                *lock_unpoison(&pin.shared.connection) = Some(PinConnection {
                     peer_pin: receive_pin as usize,
                     mem_input_pin: mem_in as usize,
                     allocator: alloc as usize,
@@ -1008,18 +1040,18 @@ mod win_impl {
 
                 let na_hr = ((*in_vtbl).NotifyAllocator)(mem_in, alloc, FALSE);
                 if na_hr < 0 {
-                    let _ = pin.shared.connection.lock().unwrap().take();
+                    let _ = lock_unpoison(&pin.shared.connection).take();
                     com_release(receive_pin);
                     com_release(alloc);
                     com_release(mem_in);
-                    *pin.shared.active_format.lock().unwrap() = prev_fmt;
+                    *lock_unpoison(&pin.shared.active_format) = prev_fmt;
                     ((*recv_vtbl).Disconnect)(receive_pin);
                     return na_hr;
                 }
                 return S_OK;
             }
         }
-        *pin.shared.active_format.lock().unwrap() = prev_fmt;
+        *lock_unpoison(&pin.shared.active_format) = prev_fmt;
         VFW_E_NO_ACCEPTABLE_TYPES
     }
 
@@ -1036,7 +1068,7 @@ mod win_impl {
         if pin.shared.filter_state.load(Ordering::Acquire) != STATE_STOPPED {
             return VFW_E_NOT_STOPPED;
         }
-        let conn = pin.shared.connection.lock().unwrap().take();
+        let conn = lock_unpoison(&pin.shared.connection).take();
         if let Some(c) = conn {
             if c.allocator != 0 {
                 com_release(c.allocator as *mut c_void);
@@ -1058,7 +1090,7 @@ mod win_impl {
             return E_POINTER;
         }
         let pin = &*(this as *mut VCamPinCom);
-        if let Some(c) = pin.shared.connection.lock().unwrap().as_ref() {
+        if let Some(c) = lock_unpoison(&pin.shared.connection).as_ref() {
             let p = c.peer_pin as *mut c_void;
             com_add_ref(p);
             *pp_pin = p;
@@ -1077,10 +1109,10 @@ mod win_impl {
             return E_POINTER;
         }
         let pin = &*(this as *mut VCamPinCom);
-        if pin.shared.connection.lock().unwrap().is_none() {
+        if lock_unpoison(&pin.shared.connection).is_none() {
             return VFW_E_NOT_CONNECTED;
         }
-        let fmt = *pin.shared.active_format.lock().unwrap();
+        let fmt = *lock_unpoison(&pin.shared.active_format);
         let vih = CoTaskMemAlloc(std::mem::size_of::<VIDEOINFOHEADER>()) as *mut VIDEOINFOHEADER;
         if vih.is_null() {
             return E_OUTOFMEMORY;
@@ -1102,10 +1134,20 @@ mod win_impl {
             return E_POINTER;
         }
         let pin = &*(this as *mut VCamPinCom);
-        let filter_ptr = pin.shared.parent_filter_com.load(Ordering::Acquire);
-        if !filter_ptr.is_null() {
-            com_add_ref(filter_ptr);
-        }
+        // Safely acquire parent filter only while ref_count > 0 (never resurrect a dying filter).
+        let filter_ptr: *mut c_void = {
+            let guard = lock_unpoison(&pin.shared.parent_filter_com);
+            if *guard != 0 {
+                let flt = *guard as *mut VCamFilterCom;
+                if VCamFilterCom::try_add_ref_impl(flt) {
+                    flt as *mut c_void
+                } else {
+                    std::ptr::null_mut()
+                }
+            } else {
+                std::ptr::null_mut()
+            }
+        };
         let mut name_buf = [0u16; 128];
         let wide = to_wide("Capture");
         let n = wide.len().min(128);
@@ -1154,7 +1196,7 @@ mod win_impl {
             return E_POINTER;
         }
         let pin = &*(this as *mut VCamPinCom);
-        let active = *pin.shared.active_format.lock().unwrap();
+        let active = *lock_unpoison(&pin.shared.active_format);
         *pp_enum = EnumMediaTypesCom::create(build_enum_presets(active), 0) as *mut c_void;
         S_OK
     }
@@ -1223,13 +1265,13 @@ mod win_impl {
             return VFW_E_NOT_STOPPED;
         }
         if pmt.is_null() {
-            *pin.shared.active_format.lock().unwrap() = DEFAULT_FORMAT_PRESET;
+            *lock_unpoison(&pin.shared.active_format) = DEFAULT_FORMAT_PRESET;
             return S_OK;
         }
         let Some(parsed) = parse_video_media_type(pmt) else {
             return VFW_E_TYPE_NOT_ACCEPTED;
         };
-        *pin.shared.active_format.lock().unwrap() = parsed;
+        *lock_unpoison(&pin.shared.active_format) = parsed;
         S_OK
     }
     unsafe extern "system" fn sc_get_format(
@@ -1240,7 +1282,7 @@ mod win_impl {
             return E_POINTER;
         }
         let pin = &*VCamPinCom::from_stream_cfg(this);
-        let fmt = *pin.shared.active_format.lock().unwrap();
+        let fmt = *lock_unpoison(&pin.shared.active_format);
         let mt = alloc_am_media_type_ex(
             fmt.fmt.subtype(),
             fmt.width as i32,
@@ -1659,12 +1701,28 @@ mod win_impl {
                 shared: Arc::clone(&shared),
                 pin,
             }));
-            shared.parent_filter_com.store(raw as *mut c_void, Ordering::Release);
+            *lock_unpoison(&shared.parent_filter_com) = raw as usize;
             raw
         }
 
         unsafe fn from_misc(this: *mut c_void) -> *mut Self {
             (this as *mut u8).sub(std::mem::offset_of!(Self, misc_vtbl)) as *mut Self
+        }
+
+        unsafe fn try_add_ref_impl(this: *mut Self) -> bool {
+            let mut cur = (*this).ref_count.load(Ordering::Acquire);
+            while cur > 0 {
+                match (*this).ref_count.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return true,
+                    Err(actual) => cur = actual,
+                }
+            }
+            false
         }
 
         unsafe fn qi_impl(this: *mut Self, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
@@ -1694,19 +1752,18 @@ mod win_impl {
             let prev = (*this).ref_count.fetch_sub(1, Ordering::AcqRel);
             if prev == 1 {
                 let boxed = Box::from_raw(this);
+                // Detach weak back-pointer immediately under lock so concurrent QueryPinInfo
+                // observes null before teardown begins.
+                *lock_unpoison(&boxed.shared.parent_filter_com) = 0;
                 boxed.shared.stop_streaming();
-                boxed
-                    .shared
-                    .parent_filter_com
-                    .store(std::ptr::null_mut(), Ordering::Release);
                 let _ = pin_disconnect(boxed.pin as *mut c_void);
                 VCamPinCom::release_impl(boxed.pin);
-                let clk = boxed
-                    .shared
-                    .sync_clock_ptr
-                    .swap(std::ptr::null_mut(), Ordering::AcqRel);
-                if !clk.is_null() {
-                    com_release(clk);
+                let old_clk = {
+                    let mut g = lock_unpoison(&boxed.shared.sync_clock);
+                    std::mem::replace(&mut *g, 0)
+                };
+                if old_clk != 0 {
+                    com_release(old_clk as *mut c_void);
                 }
                 drop(boxed);
                 ACTIVE_OBJECTS.fetch_sub(1, Ordering::AcqRel);
@@ -1769,9 +1826,12 @@ mod win_impl {
         if !p_clock.is_null() {
             com_add_ref(p_clock);
         }
-        let old = f.shared.sync_clock_ptr.swap(p_clock, Ordering::AcqRel);
-        if !old.is_null() {
-            com_release(old);
+        let old = {
+            let mut g = lock_unpoison(&f.shared.sync_clock);
+            std::mem::replace(&mut *g, p_clock as usize)
+        };
+        if old != 0 {
+            com_release(old as *mut c_void);
         }
         S_OK
     }
@@ -1783,10 +1843,16 @@ mod win_impl {
             return E_POINTER;
         }
         let f = &*(this as *mut VCamFilterCom);
-        let clk = f.shared.sync_clock_ptr.load(Ordering::Acquire);
-        if !clk.is_null() {
-            com_add_ref(clk);
-        }
+        let clk: *mut c_void = {
+            let g = lock_unpoison(&f.shared.sync_clock);
+            if *g != 0 {
+                let p = *g as *mut c_void;
+                com_add_ref(p);
+                p
+            } else {
+                std::ptr::null_mut()
+            }
+        };
         *pp_clock = clk;
         S_OK
     }
@@ -1829,15 +1895,21 @@ mod win_impl {
             return E_POINTER;
         }
         let f = &*(this as *mut VCamFilterCom);
-        let name = f.shared.filter_name.lock().unwrap().clone();
+        let name = lock_unpoison(&f.shared.filter_name).clone();
         let wide = to_wide(&name);
         let mut buf = [0u16; 128];
         let n = wide.len().min(128);
         buf[..n].copy_from_slice(&wide[..n]);
-        let g = f.shared.graph_ptr.load(Ordering::Acquire);
-        if !g.is_null() {
-            com_add_ref(g);
-        }
+        let g: *mut c_void = {
+            let guard = lock_unpoison(&f.shared.graph_ptr);
+            if *guard != 0 {
+                let p = *guard as *mut c_void;
+                com_add_ref(p);
+                p
+            } else {
+                std::ptr::null_mut()
+            }
+        };
         *p_info = FILTER_INFO {
             achName: buf,
             pGraph: g,
@@ -1851,14 +1923,14 @@ mod win_impl {
     ) -> HRESULT {
         let f = &*(this as *mut VCamFilterCom);
         // Weak reference to graph per DirectShow spec (do NOT AddRef)
-        f.shared.graph_ptr.store(p_graph, Ordering::Release);
+        *lock_unpoison(&f.shared.graph_ptr) = p_graph as usize;
         if !p_name.is_null() {
             let mut len = 0usize;
             while *p_name.add(len) != 0 && len < 127 {
                 len += 1;
             }
             let s = String::from_utf16_lossy(std::slice::from_raw_parts(p_name, len));
-            *f.shared.filter_name.lock().unwrap() = s;
+            *lock_unpoison(&f.shared.filter_name) = s;
         }
         S_OK
     }
@@ -2223,7 +2295,7 @@ mod win_impl {
             CStr::from_ptr(name).to_str().unwrap_or("").to_string()
         };
         let m = SHM_CHANNEL_OVERRIDE.get_or_init(|| Mutex::new(String::new()));
-        *m.lock().unwrap() = s;
+        *lock_unpoison(m) = s;
     }
 
     /// In-process benchmark helper: run a real DirectShow COM FilterGraph (IPin -> IMemInputPin)
@@ -2352,10 +2424,10 @@ mod win_impl {
     ) -> HRESULT {
         let s = &*(this as *mut SimpleSampleCom);
         if !ps.is_null() {
-            *ps = *s.t_start.lock().unwrap();
+            *ps = *lock_unpoison(&s.t_start);
         }
         if !pe.is_null() {
-            *pe = *s.t_end.lock().unwrap();
+            *pe = *lock_unpoison(&s.t_end);
         }
         S_OK
     }
@@ -2366,10 +2438,10 @@ mod win_impl {
     ) -> HRESULT {
         let s = &*(this as *mut SimpleSampleCom);
         if !ps.is_null() {
-            *s.t_start.lock().unwrap() = *ps;
+            *lock_unpoison(&s.t_start) = *ps;
         }
         if !pe.is_null() {
-            *s.t_end.lock().unwrap() = *pe;
+            *lock_unpoison(&s.t_end) = *pe;
         }
         S_OK
     }
@@ -3634,6 +3706,120 @@ mod win_impl {
                     "DirectShow timestamps must be strictly monotonic: {:?}",
                     &*records
                 );
+            }
+        }
+
+        #[test]
+        fn dshow_concurrent_clock_lifecycle_and_pin_resurrection_storm() {
+            let _guard = test_shm_guard();
+            let ch_name = format!("VCamDShowStorm_{}", std::process::id());
+            let mut writer = ShmVideoWriter::create_or_open(&ch_name).expect("create shm writer");
+            let ch_c = CString::new(ch_name).unwrap();
+            let y_len = 640 * 480;
+            let nv12 = vec![160u8; y_len * 3 / 2];
+            writer
+                .write_frame(&nv12, 640, 480, 60, 1, ShmPixelFormat::Nv12, 0, false, 1_000_000)
+                .expect("write prime frame");
+
+            unsafe {
+                vcam_dshow_set_shm_channel(ch_c.as_ptr());
+
+                // Part 1: Rapid Connect -> Run -> Pause -> Run -> Stop -> Disconnect with concurrent SetSyncSource/GetSyncSource/QueryPinInfo
+                let flt = VCamFilterCom::create() as *mut c_void;
+                let flt_vtbl = *(flt as *const *const IBaseFilterVtbl);
+                let mut out_pin: *mut c_void = std::ptr::null_mut();
+                assert_eq!(((*flt_vtbl).FindPin)(flt, to_wide("Capture").as_ptr(), &mut out_pin), S_OK);
+                let pin_vtbl = *(out_pin as *const *const IPinVtbl);
+
+                let stop_clock_storm = Arc::new(AtomicBool::new(false));
+                let stop_c = Arc::clone(&stop_clock_storm);
+                let flt_addr = flt as usize;
+                let pin_addr = out_pin as usize;
+                // Hold extra COM references for the concurrent storm thread
+                com_add_ref(flt);
+                com_add_ref(out_pin);
+                let storm_thread = thread::spawn(move || {
+                    let f = flt_addr as *mut c_void;
+                    let p = pin_addr as *mut c_void;
+                    let fv = *(f as *const *const IBaseFilterVtbl);
+                    let pv = *(p as *const *const IPinVtbl);
+                    let mut iter = 0i64;
+                    while !stop_c.load(Ordering::Acquire) {
+                        let clk = MockClockCom::create(10_000_000 + iter * 1000);
+                        ((*fv).SetSyncSource)(f, clk as *mut c_void);
+                        let mut got_clk: *mut c_void = std::ptr::null_mut();
+                        if ((*fv).GetSyncSource)(f, &mut got_clk) == S_OK && !got_clk.is_null() {
+                            com_release(got_clk);
+                        }
+                        let mut pinfo: PIN_INFO = std::mem::zeroed();
+                        if ((*pv).QueryPinInfo)(p, &mut pinfo) == S_OK && !pinfo.pFilter.is_null() {
+                            com_release(pinfo.pFilter);
+                        }
+                        let mut finfo: FILTER_INFO = std::mem::zeroed();
+                        if ((*fv).QueryFilterInfo)(f, &mut finfo) == S_OK && !finfo.pGraph.is_null() {
+                            com_release(finfo.pGraph);
+                        }
+                        ((*fv).SetSyncSource)(f, std::ptr::null_mut());
+                        com_release(clk as *mut c_void);
+                        iter += 1;
+                    }
+                    com_release(p);
+                    com_release(f);
+                });
+
+                let sink_state = Arc::new(InprocSinkState {
+                    received_count: AtomicU32::new(0),
+                    on_sample: None,
+                    user_ctx: 0,
+                });
+                let sink = InprocSinkPinCom::create(Arc::clone(&sink_state));
+                let mt = alloc_am_media_type(MEDIASUBTYPE_NV12, 640, 480, 60);
+
+                for i in 0..40 {
+                    assert_eq!(((*pin_vtbl).Connect)(out_pin, sink as *mut c_void, mt), S_OK);
+                    assert_eq!(((*flt_vtbl).Run)(flt, 10_000_000), S_OK);
+                    if i % 3 == 0 {
+                        assert_eq!(((*flt_vtbl).Pause)(flt), S_OK);
+                        assert_eq!(((*flt_vtbl).Run)(flt, 10_000_000), S_OK);
+                    }
+                    thread::sleep(Duration::from_millis(8));
+                    assert_eq!(((*flt_vtbl).Stop)(flt), S_OK);
+                    assert_eq!(((*pin_vtbl).Disconnect)(out_pin), S_OK);
+                }
+                free_am_media_type(mt);
+
+                stop_clock_storm.store(true, Ordering::Release);
+                storm_thread.join().expect("clock storm thread panicked");
+
+                com_release(sink as *mut c_void);
+                com_release(out_pin);
+                com_release(flt);
+
+                // Part 2: Concurrent QueryPinInfo vs Filter final Release (S2 resurrection immunity)
+                for _ in 0..80 {
+                    let f = VCamFilterCom::create() as *mut c_void;
+                    let fv = *(f as *const *const IBaseFilterVtbl);
+                    let mut p: *mut c_void = std::ptr::null_mut();
+                    assert_eq!(((*fv).FindPin)(f, to_wide("Capture").as_ptr(), &mut p), S_OK);
+                    let p_addr = p as usize;
+                    let t = thread::spawn(move || {
+                        let pin_ptr = p_addr as *mut c_void;
+                        let pv = *(pin_ptr as *const *const IPinVtbl);
+                        for _ in 0..32 {
+                            let mut info: PIN_INFO = std::mem::zeroed();
+                            if ((*pv).QueryPinInfo)(pin_ptr, &mut info) == S_OK && !info.pFilter.is_null() {
+                                com_release(info.pFilter);
+                            }
+                        }
+                        com_release(pin_ptr);
+                    });
+                    // Release filter concurrently with QueryPinInfo hammer
+                    com_release(f);
+                    t.join().expect("pin resurrection thread panicked");
+                }
+
+                vcam_dshow_set_shm_channel(std::ptr::null());
+                assert_eq!(DllCanUnloadNow(), S_OK, "DirectShow COM refcount leak after storm");
             }
         }
     }
