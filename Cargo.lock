@@ -776,6 +776,7 @@ dependencies = [
  "pyo3",
  "vcam-media-native",
  "vcam-proto",
+ "vcam-vcam-pipewire",
 ]
 
 [[package]]
@@ -812,6 +813,14 @@ name = "vcam-vcam-dshow"
 version = "0.12.1"
 dependencies = [
  "vcam-proto",
+]
+
+[[package]]
+name = "vcam-vcam-pipewire"
+version = "0.12.1"
+dependencies = [
+ "libloading",
+ "thiserror",
 ]
 
 [[package]]

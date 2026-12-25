@@ -1,0 +1,10 @@
+[package]
+name = "vcam-vcam-pipewire"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Rootless, Secure-Boot-safe pure-Rust PipeWire Video/Source virtual camera backend via runtime libpipewire-0.3 loading."
+
+[dependencies]
+libloading = "0.8"
+thiserror = "2.0"

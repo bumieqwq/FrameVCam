@@ -733,6 +733,19 @@ def unregister_vcam_mf_driver(
     return (rc == 0), ("已卸载 Win11 原生驱动。" if rc == 0 else f"regsvr32 卸载失败 (exit={rc})。")
 
 
+def is_linux_pipewire_vcam_supported() -> bool:
+    """Return True on Linux when PipeWire daemon socket and `libpipewire-0.3` are active."""
+    if not sys.platform.startswith("linux"):
+        return False
+    rc = get_rust_core()
+    if rc is not None and hasattr(rc, "pipewire_vcam_supported"):
+        try:
+            return bool(rc.pipewire_vcam_supported())
+        except Exception:
+            return False
+    return False
+
+
 def detect_available_backends() -> list[str]:
     if sys.platform == "win32":
         backends: list[str] = []
@@ -750,13 +763,15 @@ def detect_available_backends() -> list[str]:
         return backends
     if sys.platform == "darwin":
         return ["obs"]
-    return ["v4l2loopback"]
+    if is_linux_pipewire_vcam_supported():
+        return ["pipewire", "v4l2loopback"]
+    return ["v4l2loopback", "pipewire"]
 
 
 def preferred_native_format_for_backend(backend: str | None) -> list[str]:
     """Return ordered pixel format candidates avoiding redundant CPU RGB<->YUV conversion."""
     b = (backend or "").lower()
-    if b in ("vcam", "vcam_mf", "vcam+mf"):
+    if b in ("vcam", "vcam_mf", "vcam+mf", "pipewire"):
         return ["nv12"]
     if sys.platform == "win32" and b in ("obs", ""):
         return ["nv12", "rgb"]
@@ -878,6 +893,7 @@ class VirtualCamOutput:
         self._cam = None
         self._shm_writer = None
         self._mf_shm_writer = None
+        self._pw_cam = None
         self._shm_channel = shm_channel
         self._mf_shm_channel = mf_shm_channel
         self._next_pace_ts = 0.0
@@ -895,6 +911,7 @@ class VirtualCamOutput:
                 self._cam is not None
                 or self._shm_writer is not None
                 or self._mf_shm_writer is not None
+                or self._pw_cam is not None
             )
 
     @property
@@ -968,6 +985,34 @@ class VirtualCamOutput:
         self._next_pace_ts = time.perf_counter()
         return self.device_info
 
+    def _open_pipewire_vcam(
+        self,
+        width: int,
+        height: int,
+        fps: int,
+        *,
+        pixel_format: str = "nv12",
+    ) -> str:
+        rc = get_rust_core()
+        if rc is None or not hasattr(rc, "RustPipeWireVirtualCam"):
+            raise RuntimeError("Rust PipeWire 虚拟摄像头内核 (vcam_core.RustPipeWireVirtualCam) 不可用。")
+        pw = rc.RustPipeWireVirtualCam(
+            int(width),
+            int(height),
+            max(1, int(fps)),
+            pixel_format,
+            VCAM_DEVICE_DISPLAY_NAME,
+        )
+        self._pw_cam = pw
+        self._width = int(width)
+        self._height = int(height)
+        self._fps = max(1, int(fps))
+        self._backend_name = "pipewire"
+        self._device_name = VCAM_DEVICE_DISPLAY_NAME
+        self._pixel_format = str(getattr(pw, "pixel_format", pixel_format))
+        self._next_pace_ts = time.perf_counter()
+        return self.device_info
+
     def open(
         self,
         width: int = 1280,
@@ -983,6 +1028,9 @@ class VirtualCamOutput:
                 return self._open_native_vcam(width, height, fps, use_dshow=True, use_mf=False)
             if pref == "vcam_mf":
                 return self._open_native_vcam(width, height, fps, use_dshow=False, use_mf=True)
+            if pref == "pipewire":
+                fmt = "nv12" if prefer_native_format else "rgb"
+                return self._open_pipewire_vcam(width, height, fps, pixel_format=fmt)
 
             # In auto mode on Windows, feed whichever native FrameVCam drivers are registered (or BOTH simultaneously!).
             if pref == "auto" and sys.platform == "win32":
@@ -993,6 +1041,15 @@ class VirtualCamOutput:
                         return self._open_native_vcam(width, height, fps, use_dshow=has_ds, use_mf=has_mf)
                     except Exception:
                         pass
+
+            # In auto mode on Linux, prefer rootless Secure-Boot-safe PipeWire when daemon is active,
+            # falling back seamlessly to v4l2loopback if PipeWire is unavailable.
+            if pref == "auto" and sys.platform.startswith("linux") and is_linux_pipewire_vcam_supported():
+                try:
+                    fmt = "nv12" if prefer_native_format else "rgb"
+                    return self._open_pipewire_vcam(width, height, fps, pixel_format=fmt)
+                except Exception:
+                    pass
 
             try:
                 import pyvirtualcam
@@ -1010,7 +1067,9 @@ class VirtualCamOutput:
             if pref and pref != "auto":
                 backends = [pref]
             else:
-                backends = [b for b in detect_available_backends() if b not in ("vcam", "vcam_mf")] + [None]
+                backends = [
+                    b for b in detect_available_backends() if b not in ("vcam", "vcam_mf", "pipewire")
+                ] + [None]
 
             last_err: Exception | None = None
             for backend in backends:
@@ -1044,9 +1103,21 @@ class VirtualCamOutput:
         with self._lock:
             shm_w = self._shm_writer
             mf_w = self._mf_shm_writer
+            pw_cam = self._pw_cam
             cam = self._cam
             w, h, fps = self._width, self._height, self._fps
             pix_fmt = self._pixel_format
+
+        if pw_cam is not None:
+            if pix_fmt != "rgb" and frame.ndim == 3 and frame.shape == (h, w, 3):
+                frame = convert_rgb_to_vcam_format(frame, pix_fmt)
+            elif not frame.flags["C_CONTIGUOUS"]:
+                frame = np.ascontiguousarray(frame)
+            flat = frame.reshape(-1)
+            with self._lock:
+                if self._pw_cam is pw_cam:
+                    pw_cam.send_frame(flat)
+            return
 
         if shm_w is not None or mf_w is not None:
             if frame.ndim == 3 and frame.shape == (h, w, 3):
@@ -1091,9 +1162,9 @@ class VirtualCamOutput:
                 self._cam.send(frame)
 
     def set_inactive(self) -> None:
-        """Signal disconnect/idle to native SHM drivers so consumers immediately show standby."""
+        """Signal disconnect/idle to native SHM / PipeWire drivers so consumers immediately show standby."""
         with self._lock:
-            for writer in (self._shm_writer, self._mf_shm_writer):
+            for writer in (self._shm_writer, self._mf_shm_writer, self._pw_cam):
                 if writer is not None:
                     try:
                         writer.set_inactive()
@@ -1102,10 +1173,14 @@ class VirtualCamOutput:
 
     def sleep_until_next_frame(self) -> None:
         with self._lock:
-            use_shm = self._shm_writer is not None or self._mf_shm_writer is not None
+            use_pace = (
+                self._shm_writer is not None
+                or self._mf_shm_writer is not None
+                or self._pw_cam is not None
+            )
             fps = self._fps
             cam = self._cam
-        if use_shm:
+        if use_pace:
             interval = 1.0 / max(1.0, float(fps))
             self._next_pace_ts += interval
             now = time.perf_counter()
@@ -1130,6 +1205,13 @@ class VirtualCamOutput:
                         pass
             self._shm_writer = None
             self._mf_shm_writer = None
+            if self._pw_cam is not None:
+                try:
+                    self._pw_cam.set_inactive()
+                    self._pw_cam.close()
+                except Exception:
+                    pass
+                self._pw_cam = None
             if self._cam is not None:
                 try:
                     self._cam.close()

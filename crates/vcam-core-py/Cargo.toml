@@ -14,3 +14,4 @@ numpy = "0.27"
 pyo3 = { version = "0.27", features = ["extension-module"] }
 vcam-media-native = { path = "../vcam-media-native" }
 vcam-proto = { path = "../vcam-proto" }
+vcam-vcam-pipewire = { path = "../vcam-vcam-pipewire" }

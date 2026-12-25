@@ -80,7 +80,7 @@ jobs:
             mkdir -p target/release
             cp target/x86_64-apple-darwin/release/libvcam_obs.dylib target/release/libvcam_obs.dylib
           else
-            cargo test -p vcam-proto -p vcam-media-native -p vcam-obs-plugin
+            cargo test -p vcam-proto -p vcam-media-native -p vcam-obs-plugin -p vcam-vcam-pipewire
             cargo build --release -p vcam-obs-plugin
           fi
 

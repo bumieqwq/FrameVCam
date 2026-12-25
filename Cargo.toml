@@ -6,6 +6,7 @@ members = [
     "crates/vcam-core-py",
     "crates/vcam-obs-plugin",
     "crates/vcam-vcam-dshow",
+    "crates/vcam-vcam-pipewire",
 ]
 
 [workspace.package]
