@@ -146,6 +146,7 @@ jobs:
             --collect-binaries pyvirtualcam `
             pyinstaller_entry.py
           Copy-Item ..\LICENSE dist\VCamDesktop\LICENSE
+          Copy-Item ..\THIRD_PARTY_NOTICES.md dist\VCamDesktop\THIRD_PARTY_NOTICES.md
 
           # Bundle OBS Studio native SHM plugin (vcam_obs.dll)
           New-Item -ItemType Directory -Force -Path dist\VCamDesktop\plugins | Out-Null
@@ -309,6 +310,7 @@ jobs:
           ditto dist/VCamDesktop.app "$STAGE_DIR/VCamDesktop.app"
           ln -s /Applications "$STAGE_DIR/Applications"
           cp ../LICENSE "$STAGE_DIR/LICENSE"
+          cp ../THIRD_PARTY_NOTICES.md "$STAGE_DIR/THIRD_PARTY_NOTICES.md"
           cat > "$STAGE_DIR/macOS首次打开说明.txt" <<'EOF'
           VCam Desktop (macOS 12.7+ Intel x86_64) 首次打开说明
           ==================================================
