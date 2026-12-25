@@ -32,14 +32,14 @@ An open-source, no-watermark Android virtual webcam for **Windows 10/11** and **
   - **Native OBS Plugin**: Built in Rust for millisecond-level latency, zero extra GPU encoding overhead, and instant clear on disconnect, complete with an interactive OBS directory verification installer.
   - **Plugin-Free Local HTTP Streams**: Built-in local port `19100` server for OBS Media Source or Browser Source, supporting raw pass-through and cropped streams.
   - **Opt-In Clean Feed Window**: Default off; enable on demand for window capture or secondary monitoring.
-- **Live Cropping & Transforms**
-  - Drag to crop in real time, switch between match-input and match-output crop modes, rotate in 90° steps, mirror virtual camera output horizontally, and customize output resolution and FPS.
+- **Live Cropping, Theater Mode & Bilingual UI**
+  - Drag to crop in real time, switch between match-input and match-output crop modes, rotate in 90° steps, mirror virtual camera output horizontally, customize output resolution and FPS, toggle Theater Mode (`F`), and hot-switch Chinese/English live.
 - **High-Performance Rust Core & Multi-Codec Support**
   - Supports **H.264, HEVC, and AV1** with live hot-switching and automatic fallback across **Rust HW, Rust SW, and Compatibility** decode modes.
 - **Wi-Fi QR & USB Wired Plug-and-Play**
   - Offline QR pairing with packet-loss recovery over Wi-Fi, plus bundled official USB tooling with multi-device selection and auto-reconnect.
-- **Android Camera App**
-  - Multi-lens switching, continuous arc zoom dial, high-zoom minimap, torch, rotation lock, automatic high-FPS probing, and live bitrate control up to 40 Mbps.
+- **Fullscreen Immersive Android Camera App**
+  - Edge-to-edge fullscreen viewfinder with collapsed system bars and collapsible clean HUD, compact 2-tab settings panel, orientation-following soft keyboard in landscape, multi-lens switching, continuous arc zoom dial, high-zoom minimap, torch, rotation lock, and live bitrate control up to 40 Mbps.
 - **Open Source & Verifiable**
   - Licensed under GPL-3.0 with no watermarks or subscriptions. Releases are built from source by GitHub Actions with checksums and SLSA provenance attestations.
 

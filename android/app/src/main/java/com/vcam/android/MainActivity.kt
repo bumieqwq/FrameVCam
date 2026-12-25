@@ -672,7 +672,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun rebuildSettingsPills(profile: CameraCapabilityProfile) {
-        binding.llResPills.removeAllViews()
+        binding.llResPills.clearPills()
         for (res in profile.resolutions) {
             val active = (res.width == selectedWidth && res.height == selectedHeight)
             val pill = makePillButton(res.label, active) {
@@ -692,10 +692,10 @@ class MainActivity : AppCompatActivity() {
                 )
                 applyStreamSpecSelection(res.width, res.height, safeFps, nextBr)
             }
-            binding.llResPills.addView(pill)
+            binding.llResPills.addPill(pill)
         }
 
-        binding.llFpsPills.removeAllViews()
+        binding.llFpsPills.clearPills()
         for (fps in profile.fpsForResolution(selectedWidth, selectedHeight)) {
             val active = (fps == selectedFps)
             val pill = makePillButton("$fps FPS", active) {
@@ -709,7 +709,7 @@ class MainActivity : AppCompatActivity() {
                 )
                 applyStreamSpecSelection(selectedWidth, selectedHeight, fps, nextBr)
             }
-            binding.llFpsPills.addView(pill)
+            binding.llFpsPills.addPill(pill)
         }
 
         rebuildBitratePills(profile)
@@ -719,8 +719,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun rebuildCodecPills(profile: CameraCapabilityProfile) {
-        binding.llCodecPills.removeAllViews()
-        binding.llCodecPills.addView(
+        binding.llCodecPills.clearPills()
+        binding.llCodecPills.addPill(
             makePillButton(getString(R.string.codec_auto), codecMode == "auto") {
                 setCodecSelection("auto", selectedCodec)
             },
@@ -733,7 +733,7 @@ class MainActivity : AppCompatActivity() {
                 else -> "H.264"
             }
             val active = (codecMode == "manual" && selectedCodec == c.name)
-            binding.llCodecPills.addView(
+            binding.llCodecPills.addPill(
                 makePillButton(label, active) {
                     setCodecSelection("manual", c.name)
                 },
@@ -742,8 +742,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun rebuildBitratePills(profile: CameraCapabilityProfile) {
-        binding.llBitratePills.removeAllViews()
-        binding.llBitratePills.addView(
+        binding.llBitratePills.clearPills()
+        binding.llBitratePills.addPill(
             makePillButton(getString(R.string.bitrate_auto), bitrateMode == "auto") {
                 setBitrateMode("auto", selectedBitrateKbps)
             },
@@ -754,19 +754,19 @@ class MainActivity : AppCompatActivity() {
             val pill = makePillButton(label, active) {
                 setBitrateMode("manual", br)
             }
-            binding.llBitratePills.addView(pill)
+            binding.llBitratePills.addPill(pill)
         }
     }
 
     private fun rebuildTransportPills() {
-        binding.llTransportPills.removeAllViews()
+        binding.llTransportPills.clearPills()
         val items = listOf(
             "auto" to getString(R.string.transport_auto),
             "udp" to getString(R.string.transport_udp),
             "tcp" to getString(R.string.transport_tcp),
         )
         for ((mode, label) in items) {
-            binding.llTransportPills.addView(
+            binding.llTransportPills.addPill(
                 makePillButton(label, transportMode == mode) {
                     setTransportMode(mode)
                 },
@@ -775,19 +775,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun rebuildRotationPills() {
-        binding.llRotationPills.removeAllViews()
-        binding.llRotationPills.addView(
+        binding.llRotationPills.clearPills()
+        binding.llRotationPills.addPill(
             makePillButton(getString(R.string.rot_auto), rotationMode == "auto") {
                 setRotationMode("auto", manualRotationDeg)
             },
         )
-        binding.llRotationPills.addView(
+        binding.llRotationPills.addPill(
             makePillButton(getString(R.string.rot_manual), rotationMode == "manual") {
                 setRotationMode("manual", effectiveStreamRotation())
             },
         )
         if (rotationMode == "manual") {
-            binding.llRotationPills.addView(
+            binding.llRotationPills.addPill(
                 makePillButton(
                     getString(if (manualUiRotate) R.string.rot_manual_ui_follow else R.string.rot_manual_ui_lock),
                     manualUiRotate,
@@ -799,7 +799,7 @@ class MainActivity : AppCompatActivity() {
                 },
             )
             for (deg in listOf(0, 90, 180, 270)) {
-                binding.llRotationPills.addView(
+                binding.llRotationPills.addPill(
                     makePillButton("${deg}°", manualRotationDeg == deg) {
                         setRotationMode("manual", deg)
                     },
@@ -850,6 +850,14 @@ class MainActivity : AppCompatActivity() {
             ContextCompat.getColor(this, if (isLink) R.color.vcam_text_secondary else R.color.vcam_white),
         )
         binding.drawerScroll.scrollTo(0, 0)
+        binding.drawerScroll.post {
+            binding.llTransportPills.updateScrollHints()
+            binding.llRotationPills.updateScrollHints()
+            binding.llResPills.updateScrollHints()
+            binding.llFpsPills.updateScrollHints()
+            binding.llBitratePills.updateScrollHints()
+            binding.llCodecPills.updateScrollHints()
+        }
         if (!isLink && keyboardEditingActive) {
             exitKeyboardEditingMode(hideIme = true)
         }
@@ -1348,6 +1356,9 @@ class MainActivity : AppCompatActivity() {
             positionStatusPillForOrientation(currentUiIconAngle)
             positionRestoreHudChip(currentUiIconAngle)
         }
+        binding.topBar.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            positionStatusPillForOrientation(currentUiIconAngle)
+        }
         binding.statusPill.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             positionStatusPillForOrientation(currentUiIconAngle)
         }
@@ -1405,7 +1416,7 @@ class MainActivity : AppCompatActivity() {
         val rotatableViews = buildList<View> {
             add(binding.btnTorch)
             add(binding.btnHideHud)
-            add(binding.btnDrawerToggle)
+            add(binding.llSpecText)
             add(binding.btnRotMode)
             add(binding.btnBlackout)
             add(binding.btnScanQr)
@@ -1418,6 +1429,7 @@ class MainActivity : AppCompatActivity() {
         for (view in rotatableViews) {
             animateShortestRotation(view, targetUiAngle)
         }
+        updateDrawerArrowDirection()
         positionStatusPillForOrientation(targetUiAngle)
         positionRestoreHudChip(targetUiAngle)
         binding.zoomArcDial.labelRotationDeg = targetUiAngle
@@ -1441,7 +1453,7 @@ class MainActivity : AppCompatActivity() {
 
         val dp = resources.displayMetrics.density
         val m = 12f * dp
-        val topClear = (safeTopInsetPx + 50f * dp).coerceAtLeast(56f * dp)
+        val topClear = maxOf(binding.topBar.bottom + 6f * dp, safeTopInsetPx + 58f * dp)
         val bottomClear = (safeBottomInsetPx + 126f * dp).coerceAtLeast(130f * dp)
         val deg = ((targetUiAngle.toInt() % 360) + 360) % 360
         val tx: Float
@@ -1967,15 +1979,28 @@ class MainActivity : AppCompatActivity() {
         }
         binding.drawerRotator.visibility = if (expanded) View.VISIBLE else View.GONE
         binding.statusPill.visibility = if (expanded || hudHidden) View.GONE else View.VISIBLE
-        binding.ivDrawerArrow.setImageResource(
-            if (expanded) R.drawable.ic_ms_keyboard_arrow_up else R.drawable.ic_ms_keyboard_arrow_down,
-        )
+        updateDrawerArrowDirection()
+        if (expanded) {
+            binding.drawerScroll.post {
+                binding.llTransportPills.updateScrollHints()
+                binding.llRotationPills.updateScrollHints()
+                binding.llResPills.updateScrollHints()
+                binding.llFpsPills.updateScrollHints()
+                binding.llBitratePills.updateScrollHints()
+                binding.llCodecPills.updateScrollHints()
+            }
+        }
         if (!expanded && !hudHidden) {
             binding.statusPill.post { positionStatusPillForOrientation(currentUiIconAngle) }
         }
         if (expanded && zoomDialOpen) {
             setZoomDialOpen(false)
         }
+    }
+
+    private fun updateDrawerArrowDirection() {
+        val targetRot = UiOrientationPolicy.computeDrawerArrowScreenRotation(drawerExpanded)
+        animateShortestRotation(binding.ivDrawerArrow, targetRot)
     }
 
     private fun updateSpecPillText() {
@@ -1997,33 +2022,46 @@ class MainActivity : AppCompatActivity() {
 
         val dp = resources.displayMetrics.density
         val isLandscapeUi = (currentUiIconAngle.toInt() == 90 || currentUiIconAngle.toInt() == 270)
+        val slotLp = binding.flSpecTextSlot.layoutParams as LinearLayout.LayoutParams
         val tagLp = binding.tvTransportTag.layoutParams as LinearLayout.LayoutParams
         val arrowLp = binding.ivDrawerArrow.layoutParams as LinearLayout.LayoutParams
         if (isLandscapeUi) {
+            // Borderless landscape: compact rotated 2-line spec + inward-facing arrow inside topBar black band
             binding.btnDrawerToggle.orientation = LinearLayout.VERTICAL
-            binding.btnDrawerToggle.setPadding((7 * dp).toInt(), (4 * dp).toInt(), (7 * dp).toInt(), (3 * dp).toInt())
-            binding.tvTransportTag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8f)
+            binding.btnDrawerToggle.setPadding((8 * dp).toInt(), (0 * dp).toInt(), (8 * dp).toInt(), (0 * dp).toInt())
+            binding.llSpecText.orientation = LinearLayout.VERTICAL
+            slotLp.width = (88 * dp).toInt()
+            slotLp.height = (54 * dp).toInt()
+            binding.tvTransportTag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
             tagLp.marginEnd = 0
-            tagLp.bottomMargin = (1 * dp).toInt()
-            binding.tvSpecPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-            binding.tvSpecPill.text = "$label · ${selectedFps}f"
-            arrowLp.marginStart = 0
-            arrowLp.width = (12 * dp).toInt()
-            arrowLp.height = (12 * dp).toInt()
-        } else {
-            binding.btnDrawerToggle.orientation = LinearLayout.HORIZONTAL
-            binding.btnDrawerToggle.setPadding((10 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
-            binding.tvTransportTag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-            tagLp.marginEnd = (6 * dp).toInt()
             tagLp.bottomMargin = 0
-            binding.tvSpecPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-            binding.tvSpecPill.text = "$label · ${selectedFps}f"
-            arrowLp.marginStart = (3 * dp).toInt()
+            binding.tvSpecPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            binding.tvSpecPill.text = "$label·${selectedFps}f"
+            arrowLp.marginStart = 0
+            arrowLp.topMargin = (1 * dp).toInt()
             arrowLp.width = (15 * dp).toInt()
             arrowLp.height = (15 * dp).toInt()
+        } else {
+            // Borderless portrait: crisp horizontal typography + trailing chevron
+            binding.btnDrawerToggle.orientation = LinearLayout.HORIZONTAL
+            binding.btnDrawerToggle.setPadding((12 * dp).toInt(), (6 * dp).toInt(), (12 * dp).toInt(), (6 * dp).toInt())
+            binding.llSpecText.orientation = LinearLayout.HORIZONTAL
+            slotLp.width = LinearLayout.LayoutParams.WRAP_CONTENT
+            slotLp.height = LinearLayout.LayoutParams.WRAP_CONTENT
+            binding.tvTransportTag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+            tagLp.marginEnd = (6 * dp).toInt()
+            tagLp.bottomMargin = 0
+            binding.tvSpecPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            binding.tvSpecPill.text = "$label · ${selectedFps}f"
+            arrowLp.marginStart = (4 * dp).toInt()
+            arrowLp.topMargin = 0
+            arrowLp.width = (16 * dp).toInt()
+            arrowLp.height = (16 * dp).toInt()
         }
+        binding.flSpecTextSlot.layoutParams = slotLp
         binding.tvTransportTag.layoutParams = tagLp
         binding.ivDrawerArrow.layoutParams = arrowLp
+        updateDrawerArrowDirection()
     }
 
     private fun updateTorchUi() {

@@ -87,4 +87,17 @@ object UiOrientationPolicy {
         return maxOf(systemBarInsetPx.coerceAtLeast(0), cutoutInsetPx.coerceAtLeast(0)) +
             basePaddingPx.coerceAtLeast(0)
     }
+
+    /**
+     * Computes the net screen rotation of `ic_ms_keyboard_arrow_down` inside the top HUD bar
+     * so the indicator ALWAYS points inward toward the drawer when collapsed and outward back
+     * toward the bar edge when expanded across all 4 physical orientations:
+     * - Portrait (0 deg): down (0) when collapsed, up (180) when expanded.
+     * - Landscape-Left (topBar on physical left): right into screen (0) when collapsed, left (180) when expanded.
+     * - Landscape-Right (topBar on physical right): left into screen (0) when collapsed, right (180) when expanded.
+     * - Upside-down (180 deg): up into screen (0) when collapsed, down (180) when expanded.
+     */
+    fun computeDrawerArrowScreenRotation(drawerExpanded: Boolean): Float {
+        return if (drawerExpanded) 180f else 0f
+    }
 }
