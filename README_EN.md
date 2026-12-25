@@ -2,9 +2,7 @@
 
 English | [简体中文](README.md)
 
-An open-source, no-watermark Android virtual webcam for **Windows 10/11 (x64)** and **macOS 12.7+ (Intel x86_64)** — a free DroidCam / Iriun alternative featuring **USB / Wi-Fi**, **up to 4K60 / 1080p120**, **live ROI cropping**, **dual standalone Windows virtual camera drivers** (64+32-bit DirectShow + pure-RAM Windows 11 Media Foundation), and a **low-latency Rust OBS Studio plugin**.
-
-> `FrameVCam` is the project display brand and virtual camera device name. For maximum upgrade and tooling compatibility, underlying binaries and identifiers remain `VCamDesktop.exe` / `VCamDesktop.app` / `vcam_obs.dll` / `vcam_virtualcam64.dll` / `vcam_virtualcam32.dll` / `vcam_mf_source64.dll` / `com.vcam.android`.
+An open-source, no-watermark Android virtual webcam for **Windows 10/11** and **macOS 12.7+ Intel** — a free DroidCam / Iriun alternative with **USB & Wi-Fi**, **up to 4K60 / 1080p120**, **live ROI cropping**, **standalone Windows virtual camera drivers**, and a **low-latency Rust OBS Studio plugin**.
 
 [![CI](https://github.com/bumieqwq/FrameVCam/actions/workflows/ci.yml/badge.svg)](https://github.com/bumieqwq/FrameVCam/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/bumieqwq/FrameVCam)](https://github.com/bumieqwq/FrameVCam/releases)
@@ -26,67 +24,61 @@ An open-source, no-watermark Android virtual webcam for **Windows 10/11 (x64)** 
 
 ## Features
 
-- **Dual Standalone Windows Virtual Camera Drivers (Independent or Coexisting)**
-  - **`FrameVCam` (Classic 64+32-bit DirectShow)**: Installs and registers both `vcam_virtualcam64.dll` and WOW64 `vcam_virtualcam32.dll` in a single UAC prompt, supporting `NV12 / YUY2 / I420 / RGB24 / RGB32`, up to 4K60, and portrait `1080×1920` across Chrome / Edge / Firefox, Zoom, Discord, WeChat, QQ, OBS, and legacy 32-bit clients.
-  - **`FrameVCam (MF)` (Windows 11 Native Media Foundation)**: Persistent L2 System virtual camera compatible with Windows 11 Camera UWP, Settings preview, and modern MSIX Teams. Uses **100% pure-RAM cross-session shared memory (`Global\VCamMfShmV1`, 0 bytes SSD write wear)** and displays a broadcast **SMPTE TV "NO SIGNAL" color-bar standby card** on disconnect (shared visually with DirectShow).
-  - **Seamless Coexistence**: In `auto` mode, Desktop feeds both drivers simultaneously with zero runtime admin privileges (plus a one-click short-lived UAC fallback helper if needed).
+- **Dual Standalone Windows Virtual Camera Drivers**
+  - **FrameVCam**: Universal 64-bit & 32-bit virtual camera supporting up to 4K60 and portrait output across Chrome, Edge, Firefox, Zoom, Discord, WeChat, QQ, OBS, and legacy 32-bit apps.
+  - **FrameVCam (MF)**: Windows 11 native virtual camera compatible with Windows 11 Camera UWP and modern Teams.
+  - Both drivers can be installed independently or coexist seamlessly. Frames travel purely in memory with zero disk writes, and a TV color-bar standby card appears automatically when disconnected.
 - **Multi-Channel OBS Studio Integration**
-  - **Native Rust OBS Plugin (`vcam_obs.dll` / `libvcam_obs.dylib`)**: Zero Qt dependencies, reads lock-free triple-buffered shared memory directly (~1–3 ms latency, zero extra GPU encoding overhead, `<1 ms` clear on disconnect), with an interactive OBS directory verification & UAC installer dialog.
-  - **Plugin-Free Local HTTP Streams**: Built-in `127.0.0.1:19100` server providing `/raw.ts` (zero-reencode pass-through), `/cropped.ts` (NVENC / `libx264` MPEG-TS), `/cropped.mjpg`, and `/view` (auto-reconnecting browser source).
-  - **Opt-In Clean Feed Window**: Default OFF, never auto-pops.
-- **Live ROI Cropping & Transform**
-  - Draggable crop canvas with distinct **`match_input`** (auto-sync output res/FPS) and **`match_output`** (maximal inscribed crop) modes, 90° rotation, **virtual-camera-only horizontal mirror toggle**, and custom output resolution/FPS.
-- **High-Performance Rust Core & Multi-Codec Decoding**
-  - Powered by Rust `vcam_core` (SIMD crop/rotate/YUV, Reed-Solomon FEC, MPEG-TS muxer, lock-free shared memory), supporting **H.264 / HEVC / AV1** hardware decoding and **NVIDIA NVDEC silicon crop+resize**.
-  - Automatic 3-tier fallback & live hot-switching: **`rust_native` (Rust HW) → `rust_sw` (Rust SW) → `compat_pyav` (PyAV Compat)**.
-- **Wireless QR & USB Wired Plug-and-Play**
-  - **Wi-Fi**: Offline QR pairing with hybrid TCP control + UDP media & RS-FEC packet-loss recovery.
-  - **USB Wired**: Bundled official SHA256-verified `adb` with auto-reconnection and multi-device selection.
-- **Cinema-Style Android Camera App**
-  - Camera2 + MediaCodec with lens switching, logarithmic arc zoom dial, high-zoom minimap, torch, rotation lock, high-FPS (60/120fps) capability probing, and live bitrate control (up to 40 Mbps).
+  - **Native OBS Plugin**: Built in Rust for millisecond-level latency, zero extra GPU encoding overhead, and instant clear on disconnect, complete with an interactive OBS directory verification installer.
+  - **Plugin-Free Local HTTP Streams**: Built-in local port `19100` server for OBS Media Source or Browser Source, supporting raw pass-through and cropped streams.
+  - **Opt-In Clean Feed Window**: Default off; enable on demand for window capture or secondary monitoring.
+- **Live Cropping & Transforms**
+  - Drag to crop in real time, switch between match-input and match-output crop modes, rotate in 90° steps, mirror virtual camera output horizontally, and customize output resolution and FPS.
+- **High-Performance Rust Core & Multi-Codec Support**
+  - Supports **H.264, HEVC, and AV1** with live hot-switching and automatic fallback across **Rust HW, Rust SW, and Compatibility** decode modes.
+- **Wi-Fi QR & USB Wired Plug-and-Play**
+  - Offline QR pairing with packet-loss recovery over Wi-Fi, plus bundled official USB tooling with multi-device selection and auto-reconnect.
+- **Android Camera App**
+  - Multi-lens switching, continuous arc zoom dial, high-zoom minimap, torch, rotation lock, automatic high-FPS probing, and live bitrate control up to 40 Mbps.
 - **Open Source & Verifiable**
-  - GPL-3.0 licensed, no watermarks or subscriptions. Releases are built from source by GitHub Actions with `SHA256SUMS.txt`, SLSA provenance attestations, `LICENSE`, and `THIRD_PARTY_NOTICES.md`.
+  - Licensed under GPL-3.0 with no watermarks or subscriptions. Releases are built from source by GitHub Actions with checksums and SLSA provenance attestations.
 
-## Output Channel Guide
+## Output Guide
 
-| Use Case | Recommended Channel | Characteristics |
+| Use Case | Recommended Option | Highlights |
 | --- | --- | --- |
-| **Lowest-latency OBS capture** | **Native OBS Plugin (`vcam_obs.dll`)** | **~0.95–2.24 ms** · `0% NVENC` · instant clear |
-| **Browsers / Meeting apps / 32-bit apps** | **`FrameVCam` (DirectShow 64+32-bit)** | **~1.41–3.31 ms** · 4K60 & portrait · zero conflicts |
-| **Windows 11 Camera UWP / modern Teams** | **`FrameVCam (MF)` (Win11 MF Driver)** | Pure-RAM 0-byte SSD wear · System persistent · SMPTE card |
-| **No-plugin OBS Media Source (no crop)** | **HTTP `/raw.ts`** (`0 MB` network buffer) | Zero-reencode pass-through (H.264 / HEVC) |
-| **No-plugin OBS Media/Browser Source (cropped)** | **`/cropped.mjpg` (<=1080p60) or `/cropped.ts`** | Singleflight cache & `libx264` software fallback |
+| **Lowest-latency OBS capture** | **Native OBS Plugin** | 1–3 ms latency, zero extra GPU encode load, instant clear |
+| **Browsers, meeting apps & 32-bit apps** | **FrameVCam Driver** | Broadest compatibility, 4K60 & portrait support |
+| **Windows 11 Camera UWP / modern Teams** | **FrameVCam (MF) Driver** | Native Windows 11 support, pure-RAM zero disk wear, color-bar standby |
+| **Plugin-free OBS capture** | **Local HTTP Stream** | `/raw.ts` pass-through and `/cropped.mjpg` or `/cropped.ts` cropped streams |
 
-## Performance & Stability Reference
+## Performance Reference
 
 | Channel / Metric | 1080p60 | 1080p120 | 4K60 |
 | --- | ---: | ---: | ---: |
-| **Native OBS Plugin** (`vcam_obs.dll`) | **1.02 ms** | **0.95 ms** | **2.24 ms** |
-| **Standalone Virtual Camera** (`FrameVCam`) | **1.41 ms** | **1.37 ms** | **3.31 ms** |
-| **OBS Local Stream** (`/cropped.ts` NVENC) | 38.2 ms | 21.0 ms | 48.3 ms |
-| **Software Fallback** (`/cropped.ts` `libx264`) | 38.3 ms | — | 47.5 ms |
+| **Native OBS Plugin** | **1.02 ms** | **0.95 ms** | **2.24 ms** |
+| **Standalone Virtual Camera** | **1.41 ms** | **1.37 ms** | **3.31 ms** |
+| **OBS Local Stream** (HW encode) | 38.2 ms | 21.0 ms | 48.3 ms |
+| **OBS Local Stream** (SW fallback) | 38.3 ms | — | 47.5 ms |
 | **Decode & Transform CPU (single-core eq.)** | ~10.7% | ~24–27% | ~10–12% |
 
-- **Test Devices**: Windows 11 / AMD Ryzen 9 9955HX / RTX 5070 Ti Laptop GPU; Android phone (Xiaomi 14 Pro) & Android emulator.
-- **Safety Verification (`v0.11.2`)**: C++ MF 200-cycle lifecycle + 4-thread concurrency storm passed with `DllCanUnloadNow == S_OK` (handle delta `0`, private memory delta `0.00 MiB`); kernel `GetProcessIoCounters` verified **0 bytes written to disk** across `20.86 GiB` of 4K pure-RAM dual-driver traffic; 60s 1080p120 & 20s 4K60 4-channel soaks ran with near-zero memory/handle drift.
-- **Disclaimer**: Measurements reflect a single test setup and environment. Actual latency, frame rate, and resource usage vary with hardware, network/USB conditions, driver versions, and output settings.
+- **Test Devices**: Windows 11 / AMD Ryzen 9 9955HX / RTX 5070 Ti Laptop GPU; Xiaomi 14 Pro & Android emulator.
+- **Disclaimer**: Measurements reflect a single test setup and environment. Actual latency, frame rate, and resource usage vary with hardware, network/USB conditions, and output settings.
 
 ## Compatibility Notice
 
-Because FrameVCam is maintained independently with a **limited set of test devices** (primarily Windows 11 x64 + NVIDIA GPU, macOS 12.7+ Intel, and a small number of Android devices/emulators), compatibility may vary across hardware and OS configurations:
+Because FrameVCam is maintained independently with a limited set of test devices (primarily Windows 11 + NVIDIA GPU, macOS 12.7+ Intel, and a small number of Android devices and emulators), behavior may vary across setups:
 
-- **Android OEM Differences**: Camera2 high-FPS modes (60/120fps), physical multi-camera discovery, and HEVC/AV1 hardware encoding vary across vendors and Android versions.
-- **GPU & Driver Differences**: AMD/Intel GPUs or older drivers may behave differently from NVIDIA NVDEC. If you encounter decoding issues or artifacts, switch to **`rust_sw` (software)** or **`compat_pyav` (compatibility mode)** in Desktop.
-- **Windows Security Policies**: Smart App Control or enterprise WDAC policies on Windows 11 may block unsigned native MF drivers (`0x80070005`); in that case, use the classic DirectShow **`FrameVCam`** driver.
-- **Feedback Welcome**: Please open an issue with your OS version, phone model/Android version, GPU model, and symptoms to help improve compatibility.
+- **Android OEM Differences**: High-FPS modes, physical multi-camera discovery, and HEVC / AV1 hardware encoding vary across vendors and Android versions.
+- **GPU & Driver Differences**: AMD/Intel GPUs or older drivers may behave differently from NVIDIA hardware decoding. If you encounter decoding issues, switch to **Rust SW** or **Compatibility** mode in Desktop.
+- **Windows Security Policies**: Smart App Control on Windows 11 may block unsigned native virtual camera drivers; in that case, use the universal **FrameVCam** driver.
+- **Feedback Welcome**: Please open an issue with your OS version, phone model, GPU model, and symptoms to help improve compatibility.
 
 ## Requirements
 
 - **Phone**: Android 7.0 or newer.
 - **Computer**: Windows 10/11 (x64) or macOS 12.7+ (Intel x86_64).
-- **Virtual Camera**:
-  - **Windows**: Built-in one-click **FrameVCam** (64+32-bit DirectShow) and optional **FrameVCam (MF)** (Windows 11) recommended; also compatible with OBS Virtual Camera and UnityCapture.
-  - **macOS**: Install **OBS Studio** and toggle its Virtual Camera once to initialize the system extension.
+- **Virtual Camera**: On Windows, use the built-in one-click **FrameVCam** driver. On macOS, install **OBS Studio** and toggle its Virtual Camera once to initialize the system extension.
 
 ## Quick Start
 
@@ -94,9 +86,9 @@ Because FrameVCam is maintained independently with a **limited set of test devic
 2. Install and open **FrameVCam** on your phone. On Windows, extract and run `VCamDesktop.exe`; on macOS, open the `.dmg` and drag `VCamDesktop.app` into Applications.
    > On macOS, if Gatekeeper reports an unverified developer or damaged app on first launch, run `xattr -cr /Applications/VCamDesktop.app` once in Terminal.
 3. **Connect**:
-   - **Wireless**: Ensure both devices share a LAN → click QR Pair on desktop → scan from phone.
-   - **USB Wired**: Enable USB debugging on your phone → plug in cable → click USB Wired on desktop → enter `127.0.0.1:9000` on phone and tap Play.
-4. Click **Start Virtual Camera** and select **FrameVCam** in your browser/meeting/streaming app (or **FrameVCam (MF)** for Windows 11 Camera UWP). For direct OBS integration, click **Install OBS Plugin** to confirm your OBS directory and enable **Direct Plugin**.
+   - **Wireless**: Ensure both devices share a LAN → click **QR Pair** on desktop → scan from phone.
+   - **USB Wired**: Enable USB debugging on your phone → plug in cable → click **USB Wired** on desktop → connect to `127.0.0.1:9000` on phone and tap Play.
+4. Click **Start Virtual Camera** and select **FrameVCam**. For direct OBS integration, click **Install OBS Plugin** and enable **Direct Plugin**.
 
 ## Documentation & Wiki
 
@@ -115,7 +107,7 @@ gh attestation verify vcam-desktop-windows-x64-v0.11.2.zip --repo bumieqwq/Frame
 ## Build from Source
 
 ```bash
-# Rust tests & native drivers/plugins
+# Rust unit tests
 cargo test -p vcam-proto -p vcam-media-native -p vcam-obs-plugin -p vcam-vcam-dshow
 
 # Desktop (Windows: Python 3.12 / macOS 12.7 Intel: Python 3.11)
