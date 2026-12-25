@@ -3235,15 +3235,23 @@ mod win_impl {
                 assert_eq!(((*flt_vtbl).Run)(flt, 0), S_OK);
                 let y_len = 1280 * 720;
                 let mut nv12 = vec![0u8; y_len * 3 / 2];
-                for i in 0u8..3 {
-                    nv12[..y_len].fill(140 + i * 20);
+                let deadline = Instant::now() + Duration::from_millis(2000);
+                let mut i = 0u64;
+                loop {
+                    let y_val = 140u8 + ((i % 3) as u8) * 20;
+                    nv12[..y_len].fill(y_val);
                     nv12[y_len..].fill(128);
                     writer
-                        .write_frame(&nv12, 1280, 720, 60, 1, ShmPixelFormat::Nv12, 0, false, (i as u64 + 1) * 16_666_666)
+                        .write_frame(&nv12, 1280, 720, 60, 1, ShmPixelFormat::Nv12, 0, false, (i + 1) * 16_666_666)
                         .expect("write");
-                    thread::sleep(Duration::from_millis(25));
+                    i += 1;
+                    let got_now = (*chr_sink).received_frames.load(Ordering::Acquire);
+                    let has_active = (*chr_sink).first_bytes.lock().unwrap().iter().any(|&b| b >= 140);
+                    if (got_now >= 3 && has_active) || Instant::now() >= deadline {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(20));
                 }
-                thread::sleep(Duration::from_millis(80));
                 assert_eq!(((*flt_vtbl).Stop)(flt), S_OK);
                 assert_eq!(((*pin_vtbl).Disconnect)(out_pin), S_OK);
 
@@ -3696,7 +3704,13 @@ mod win_impl {
                 free_am_media_type(mt);
 
                 assert_eq!(((*flt_vtbl).Run)(flt, base_clock), S_OK);
-                thread::sleep(Duration::from_millis(260));
+                let deadline = Instant::now() + Duration::from_millis(2000);
+                while Instant::now() < deadline {
+                    if log.ts_and_y.lock().unwrap().len() >= 4 {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
                 assert_eq!(((*flt_vtbl).Stop)(flt), S_OK);
                 assert_eq!(((*pin_vtbl).Disconnect)(out_pin), S_OK);
 
