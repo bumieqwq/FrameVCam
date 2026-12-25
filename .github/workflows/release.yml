@@ -139,6 +139,7 @@ jobs:
             --add-binary "src\vcam_desktop\vendor\adb\AdbWinUsbApi.dll;vcam_desktop\vendor\adb" `
             --add-data "src\vcam_desktop\vendor\adb\NOTICE.txt;vcam_desktop\vendor\adb" `
             --hidden-import vcam_core `
+            --hidden-import PySide6.QtNetwork `
             --collect-binaries vcam_core `
             --collect-submodules av `
             --collect-binaries av `
@@ -274,6 +275,7 @@ jobs:
             --add-data "src/vcam_desktop/vendor/adb/NOTICE.txt:vcam_desktop/vendor/adb" \
             --add-binary "../target/x86_64-apple-darwin/release/libvcam_obs.dylib:vcam_desktop/vendor/obs_plugin" \
             --hidden-import vcam_core \
+            --hidden-import PySide6.QtNetwork \
             --collect-binaries vcam_core \
             --collect-submodules av \
             --collect-binaries av \

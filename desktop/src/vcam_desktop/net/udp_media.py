@@ -309,11 +309,10 @@ class UdpMediaServer:
     def start(self, host: str, port: int) -> int:
         self.stop()
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        if sys.platform == "win32":
-            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        else:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        # Unicast UDP has no TIME_WAIT state; use SO_EXCLUSIVEADDRUSE on Windows and avoid
+        # SO_REUSEADDR on macOS/BSD so port conflicts fail fast instead of silently sharing ports.
+        if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         try:
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
         except OSError:
