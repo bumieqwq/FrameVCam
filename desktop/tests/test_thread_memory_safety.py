@@ -49,6 +49,7 @@ def test_virtual_cam_output_concurrent_lifecycle_storm(monkeypatch) -> None:
         def RustShmVideoWriter(name, file_path=None, global_lazy=False):
             return _DummyShmWriter(attached=not global_lazy)
 
+    monkeypatch.setattr("vcam_desktop.media.vcam_output.sys.platform", "win32")
     monkeypatch.setattr("vcam_desktop.media.vcam_output.get_rust_core", lambda: _FakeRustCore())
     monkeypatch.setattr("vcam_desktop.media.vcam_output.is_vcam_native_driver_registered", lambda: True)
     monkeypatch.setattr("vcam_desktop.media.vcam_output.is_vcam_mf_driver_registered", lambda: True)
