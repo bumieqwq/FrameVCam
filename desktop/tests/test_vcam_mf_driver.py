@@ -1,4 +1,5 @@
-"""Gate C3 unit tests: Windows 11 Media Foundation virtual camera (vcam_mf_source64.dll) & L2 System coexistence."""
+"""Gate C3/C3.1 unit tests: Windows 11 pure-RAM Global\\ MF virtual camera (0 SSD writes),
+R1+R2 fallback, and broadcast SMPTE multi-color TV standby test card."""
 
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ from vcam_desktop.media.vcam_output import (
     VCAM_DEVICE_DISPLAY_NAME,
     VCAM_DSHOW_CLSID,
     VCAM_MF_DEVICE_DISPLAY_NAME,
+    VCAM_MF_GLOBAL_SHM_CHANNEL,
     VCAM_MF_SOURCE_CLSID,
     VirtualCamOutput,
     backend_resolution_warning,
@@ -79,8 +81,9 @@ def _parse_pe64_exports(dll_path: Path) -> tuple[int, int, list[str]]:
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows 11 Media Foundation DLL test")
-def test_gate_c3_mf_dll_pe64_exports_and_python_to_cpp_file_shm_probe(tmp_path: Path) -> None:
-    """Verify compiled vcam_mf_source64.dll PE64 exports AND real Python/Rust file-backed SHM -> C++ MF source."""
+def test_gate_c3_mf_dll_pe64_exports_and_python_to_cpp_pure_ram_probe() -> None:
+    """Verify compiled vcam_mf_source64.dll PE64 exports, 0-disk-I/O pure-RAM SHM,
+    real Python/Rust -> C++ MF capture, and SMPTE multi-color TV standby test card."""
     dll = find_built_vcam_mf_driver_dll()
     if dll is None:
         pytest.skip("vcam_mf_source64.dll not built yet")
@@ -94,7 +97,7 @@ def test_gate_c3_mf_dll_pe64_exports_and_python_to_cpp_file_shm_probe(tmp_path: 
         "DllGetClassObject",
         "DllRegisterServer",
         "DllUnregisterServer",
-        "vcam_mf_set_shm_path_for_test",
+        "vcam_mf_set_shm_name_for_test",
     ):
         assert req in exports, f"Missing export {req!r} in {exports}"
 
@@ -106,10 +109,18 @@ def test_gate_c3_mf_dll_pe64_exports_and_python_to_cpp_file_shm_probe(tmp_path: 
     if not probe.is_file() or not rust_enabled():
         return
 
+    # 1) Self-contained SMPTE standby + active RAM probe (zero disk files!)
+    res_self = subprocess.run([str(probe), str(dll)], capture_output=True, text=True, timeout=15, check=False)
+    assert res_self.returncode == 0, f"Self probe failed: out={res_self.stdout!r} err={res_self.stderr!r}"
+    assert "SMPTE_OK=1" in res_self.stdout
+    assert "BAR0_Y=180 BAR1_U=44 BAR5_V=212 BAR6_U=212" in res_self.stdout
+
+    # 2) Real Python/Rust pure-RAM SHM -> C++ MF MediaSource cross-process probe
     rc = get_rust_core()
     assert rc is not None
-    shm_file = tmp_path / "gate_c3_py_to_cpp.shm"
-    writer = rc.RustShmVideoWriter("VCamMfTest", str(shm_file))
+    ch = f"Local\\VCamMfPyRam_{os.getpid()}"
+    writer = rc.RustShmVideoWriter(ch, None, True)
+    assert writer.is_attached is True
     try:
         y_len = 1280 * 720
         nv12 = np.empty(y_len * 3 // 2, dtype=np.uint8)
@@ -118,13 +129,13 @@ def test_gate_c3_mf_dll_pe64_exports_and_python_to_cpp_file_shm_probe(tmp_path: 
         writer.write_frame(nv12, 1280, 720, 60, 1, "nv12", 0, False, time.monotonic_ns())
 
         res = subprocess.run(
-            [str(probe), str(dll), str(shm_file)],
+            [str(probe), str(dll), ch],
             capture_output=True,
             text=True,
             timeout=15,
             check=False,
         )
-        assert res.returncode == 0, f"MF inproc probe failed ({res.returncode}): out={res.stdout!r} err={res.stderr!r}"
+        assert res.returncode == 0, f"MF pure-RAM probe failed ({res.returncode}): out={res.stdout!r} err={res.stderr!r}"
         assert "MF_INPROC_PROBE_PASS" in res.stdout
         assert "ACTIVE_Y=205" in res.stdout and "ACTIVE_UV=172" in res.stdout
         assert "HAS4K=1" in res.stdout and "PORTRAIT=1" in res.stdout and "RGB32=1" in res.stdout
@@ -133,12 +144,13 @@ def test_gate_c3_mf_dll_pe64_exports_and_python_to_cpp_file_shm_probe(tmp_path: 
 
 
 @pytest.mark.skipif(not rust_enabled(), reason="Rust vcam_core SHM writer required")
-def test_gate_c3_virtual_cam_output_vcam_mf_and_auto_dual_feed_coexistence(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_gate_c3_virtual_cam_output_pure_ram_vcam_mf_and_auto_dual_feed_coexistence(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify distinct MF identity, standalone vcam_mf output, and auto dual-feed coexistence."""
+    """Verify distinct MF identity, pure-RAM global_lazy vcam_mf output (0 SSD files), and auto dual-feed."""
     assert VCAM_MF_SOURCE_CLSID != VCAM_DSHOW_CLSID
     assert VCAM_MF_DEVICE_DISPLAY_NAME != VCAM_DEVICE_DISPLAY_NAME
+    assert VCAM_MF_GLOBAL_SHM_CHANNEL.startswith("Global\\")
     assert "MF" in VCAM_MF_DEVICE_DISPLAY_NAME
     assert preferred_native_format_for_backend("vcam_mf") == ["nv12"]
     assert backend_resolution_warning("vcam_mf", 3840, 2160) is None
@@ -146,14 +158,14 @@ def test_gate_c3_virtual_cam_output_vcam_mf_and_auto_dual_feed_coexistence(
     rc = get_rust_core()
     assert rc is not None
 
-    # 1) Standalone vcam_mf backend
-    mf_file = tmp_path / "standalone_mf.shm"
-    vcam = VirtualCamOutput(shm_channel=f"VCamMfOnly_{os.getpid()}", mf_shm_file=mf_file)
+    # 1) Standalone pure-RAM vcam_mf backend (uses Local\ channel for zero-UAC test)
+    mf_ch = f"Local\\VCamMfOnlyRam_{os.getpid()}"
+    vcam = VirtualCamOutput(shm_channel=f"VCamDsUnused_{os.getpid()}", mf_shm_channel=mf_ch)
     info = vcam.open(width=1280, height=720, fps=60, preferred_backend="vcam_mf")
     try:
         assert VCAM_MF_DEVICE_DISPLAY_NAME in info and "vcam_mf" in info
-        assert vcam.is_open and vcam.pixel_format == "nv12"
-        reader = rc.RustShmVideoReader("VCamMfOnly", str(mf_file))
+        assert vcam.is_open and vcam.uses_mf_channel and vcam.is_mf_attached and vcam.pixel_format == "nv12"
+        reader = rc.RustShmVideoReader(mf_ch)
         vcam.send(np.full((720, 1280, 3), 160, dtype=np.uint8))
         st, meta, out = reader.wait_next_frame(0, 100)
         assert st == "frame" and meta is not None and out is not None
@@ -164,19 +176,19 @@ def test_gate_c3_virtual_cam_output_vcam_mf_and_auto_dual_feed_coexistence(
     finally:
         vcam.close()
 
-    # 2) Auto dual-feed coexistence when BOTH DirectShow and Win11 MF are registered
+    # 2) Auto dual-feed coexistence when BOTH DirectShow and Win11 MF are registered (pure RAM)
     if sys.platform == "win32":
         monkeypatch.setattr("vcam_desktop.media.vcam_output.is_vcam_native_driver_registered", lambda: True)
         monkeypatch.setattr("vcam_desktop.media.vcam_output.is_vcam_mf_driver_registered", lambda: True)
         ds_ch = f"VCamDualAutoDs_{os.getpid()}"
-        mf_file2 = tmp_path / "dual_auto_mf.shm"
-        dual = VirtualCamOutput(shm_channel=ds_ch, mf_shm_file=mf_file2)
+        mf_ch2 = f"Local\\VCamDualAutoMf_{os.getpid()}"
+        dual = VirtualCamOutput(shm_channel=ds_ch, mf_shm_channel=mf_ch2)
         dual_info = dual.open(width=640, height=480, fps=30, preferred_backend="auto")
         try:
             assert "vcam+mf" in dual_info
             assert VCAM_DEVICE_DISPLAY_NAME in dual_info and VCAM_MF_DEVICE_DISPLAY_NAME in dual_info
             r_ds = rc.RustShmVideoReader(ds_ch)
-            r_mf = rc.RustShmVideoReader(ds_ch, str(mf_file2))
+            r_mf = rc.RustShmVideoReader(mf_ch2)
             dual.send(np.full((480, 640, 3), 190, dtype=np.uint8))
             st_ds, meta_ds, _ = r_ds.wait_next_frame(0, 100)
             st_mf, meta_mf, _ = r_mf.wait_next_frame(0, 100)
@@ -191,12 +203,11 @@ def test_gate_c3_virtual_cam_output_vcam_mf_and_auto_dual_feed_coexistence(
 def test_gate_c3_win10_safe_fallback_sac_diagnostics_and_ui_visibility(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify Win10 safely hides MF, SAC 0x80070005 returns clear guidance, and stale MF paths fail cleanly."""
+    """Verify Win10 safely hides MF, SAC 0x80070005 returns clear guidance, and R2 UAC button stays hidden by default."""
     sac_msg = format_mf_register_error(-2147024891)  # 0x80070005 E_ACCESSDENIED
     assert "0x80070005" in sac_msg and "Smart App Control" in sac_msg and "DirectShow" in sac_msg
     assert "取消" in format_mf_register_error(1223)
 
-    # Stale DLL or missing system marker -> NOT registered
     missing_dll = tmp_path / "missing_mf.dll"
     monkeypatch.setattr("vcam_desktop.media.vcam_output.get_registered_vcam_mf_driver_path", lambda: missing_dll)
     monkeypatch.setattr("vcam_desktop.media.vcam_output._is_vcam_mf_system_marker_set", lambda: True)
@@ -209,7 +220,6 @@ def test_gate_c3_win10_safe_fallback_sac_diagnostics_and_ui_visibility(
     assert is_vcam_mf_driver_registered() is False
 
     if sys.platform == "win32":
-        # Simulate Windows 10 (MFCreateVirtualCamera unavailable)
         monkeypatch.setattr("vcam_desktop.media.vcam_output.is_win11_mf_vcam_supported", lambda: False)
         monkeypatch.setattr("vcam_desktop.media.vcam_output.is_vcam_mf_driver_registered", lambda: False)
         monkeypatch.setattr("vcam_desktop.ui.main_window.is_win11_mf_vcam_supported", lambda: False)
@@ -219,15 +229,16 @@ def test_gate_c3_win10_safe_fallback_sac_diagnostics_and_ui_visibility(
         win10 = MainWindow(config=AppConfig(port=0))
         try:
             assert win10._vcam_mf_reg_btn is None
+            assert win10._vcam_mf_uac_btn is not None and not win10._vcam_mf_uac_btn.isVisible()
         finally:
             win10.close()
 
-        # Simulate Windows 11
         monkeypatch.setattr("vcam_desktop.media.vcam_output.is_win11_mf_vcam_supported", lambda: True)
         monkeypatch.setattr("vcam_desktop.ui.main_window.is_win11_mf_vcam_supported", lambda: True)
         assert "vcam_mf" in detect_available_backends()
         win11 = MainWindow(config=AppConfig(port=0))
         try:
             assert win11._vcam_mf_reg_btn is not None
+            assert win11._vcam_mf_uac_btn is not None and not win11._vcam_mf_uac_btn.isVisible()
         finally:
             win11.close()

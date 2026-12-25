@@ -20,7 +20,10 @@ use std::time::{Duration, Instant};
 
 pub const DEFAULT_SHM_NAME: &str = "VCamVideoShmV1";
 pub const DEFAULT_VCAM_SHM_NAME: &str = "VCamVirtualCamShmV1";
+pub const DEFAULT_MF_GLOBAL_SHM_NAME: &str = "Global\\VCamMfShmV1";
 pub const DEFAULT_MF_SHM_FILENAME: &str = "vcam_mf.shm";
+#[cfg(windows)]
+const MF_GLOBAL_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;LS)(A;;GA;;;BA)(A;;GWGR;;;IU)";
 pub const SHM_MAGIC: [u8; 4] = *b"VCSH";
 pub const SHM_VERSION: u32 = 1;
 pub const SHM_SLOT_COUNT: usize = 3;
@@ -152,7 +155,9 @@ mod os_shm {
     const PAGE_READONLY: u32 = 0x02;
     const PAGE_READWRITE: u32 = 0x04;
     const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
+    const FILE_MAP_WRITE: u32 = 0x0002;
     const FILE_MAP_READ: u32 = 0x0004;
+    const FILE_MAP_RW: u32 = FILE_MAP_WRITE | FILE_MAP_READ;
     const GENERIC_READ: u32 = 0x8000_0000;
     const GENERIC_WRITE: u32 = 0x4000_0000;
     const FILE_SHARE_READ: u32 = 0x0000_0001;
@@ -395,6 +400,83 @@ mod os_shm {
                 return Err(io::Error::last_os_error());
             }
             let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, len) };
+            let Some(ptr) = NonNull::new(view as *mut u8) else {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return Err(err);
+            };
+            Ok(Self {
+                file_handle: std::ptr::null_mut(),
+                handle,
+                ptr,
+                len,
+            })
+        }
+
+        /// Open an existing named pagefile-backed pure-RAM mapping with read+write access.
+        /// Works for non-admin Session-1 processes opening `Global\...` created by `LOCAL SERVICE` or an admin helper.
+        pub fn open_readwrite(name: &str, len: usize) -> io::Result<Self> {
+            let wide = to_wide_local(name);
+            let handle = unsafe { OpenFileMappingW(FILE_MAP_RW, 0, wide.as_ptr()) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let view = unsafe { MapViewOfFile(handle, FILE_MAP_RW, 0, 0, len) };
+            let Some(ptr) = NonNull::new(view as *mut u8) else {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    CloseHandle(handle);
+                }
+                return Err(err);
+            };
+            Ok(Self {
+                file_handle: std::ptr::null_mut(),
+                handle,
+                ptr,
+                len,
+            })
+        }
+
+        /// Create or open a named pagefile-backed pure-RAM mapping with an explicit SDDL DACL.
+        pub fn create_or_open_with_sddl(name: &str, len: usize, sddl: &str) -> io::Result<Self> {
+            let wide = to_wide_local(name);
+            let max_high = ((len as u64) >> 32) as u32;
+            let max_low = (len as u64 & 0xFFFF_FFFF) as u32;
+            let sd_guard = build_sd(sddl);
+            let handle = if let Some(ref sd) = sd_guard {
+                let sa = SecurityAttributes {
+                    n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+                    lp_security_descriptor: sd.0,
+                    b_inherit_handle: 0,
+                };
+                unsafe {
+                    CreateFileMappingW(
+                        INVALID_HANDLE_VALUE,
+                        &sa as *const SecurityAttributes as *const c_void,
+                        PAGE_READWRITE,
+                        max_high,
+                        max_low,
+                        wide.as_ptr(),
+                    )
+                }
+            } else {
+                unsafe {
+                    CreateFileMappingW(
+                        INVALID_HANDLE_VALUE,
+                        std::ptr::null(),
+                        PAGE_READWRITE,
+                        max_high,
+                        max_low,
+                        wide.as_ptr(),
+                    )
+                }
+            };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let view = unsafe { MapViewOfFile(handle, FILE_MAP_RW, 0, 0, len) };
             let Some(ptr) = NonNull::new(view as *mut u8) else {
                 let err = io::Error::last_os_error();
                 unsafe {
@@ -696,6 +778,38 @@ mod os_shm {
             })
         }
 
+        pub fn open_readwrite(name: &str, len: usize) -> io::Result<Self> {
+            let cname = to_posix_name(name)?;
+            let fd = unsafe { shm_open(cname.as_ptr(), O_RDWR, 0u32) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let view = unsafe {
+                mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    PROT_READ | PROT_WRITE,
+                    MAP_SHARED,
+                    fd,
+                    0,
+                )
+            };
+            unsafe {
+                close(fd);
+            }
+            if view == MAP_FAILED || view.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self {
+                ptr: NonNull::new(view as *mut u8).unwrap(),
+                len,
+            })
+        }
+
+        pub fn create_or_open_with_sddl(name: &str, len: usize, _sddl: &str) -> io::Result<Self> {
+            Self::create_or_open(name, len)
+        }
+
         pub fn create_or_open_file_backed(path: &Path, len: usize) -> io::Result<Self> {
             use std::os::unix::io::AsRawFd;
             if let Some(parent) = path.parent() {
@@ -784,19 +898,18 @@ mod os_shm {
 // ---------------------------------------------------------------------------
 pub struct ShmVideoWriter {
     name: String,
-    mapping: os_shm::ShmMapping,
+    mapping: Option<os_shm::ShmMapping>,
+    lazy_global: bool,
     next_seq: u64,
     next_slot: usize,
 }
 
 impl ShmVideoWriter {
-    fn from_mapping(name: String, mapping: os_shm::ShmMapping) -> Self {
+    fn init_mapping_header(mapping: &os_shm::ShmMapping) -> u64 {
         let header = unsafe { &mut *(mapping.as_ptr() as *mut ShmHeader) };
         let existing_seq = if header.magic == SHM_MAGIC && header.version == SHM_VERSION {
             header.write_seq.load(Ordering::Acquire)
         } else {
-            header.magic = SHM_MAGIC;
-            header.version = SHM_VERSION;
             header.state.store(0, Ordering::Release);
             header.active_slot.store(0, Ordering::Release);
             header.write_seq.store(0, Ordering::Release);
@@ -808,13 +921,22 @@ impl ShmVideoWriter {
                 };
                 slot.slot_seq.store(0, Ordering::Release);
             }
+            header.writer_pid.store(std::process::id(), Ordering::Release);
+            header.version = SHM_VERSION;
+            fence(Ordering::Release);
+            header.magic = SHM_MAGIC;
             0
         };
         header.writer_pid.store(std::process::id(), Ordering::Release);
+        existing_seq
+    }
 
+    fn from_mapping(name: String, mapping: os_shm::ShmMapping) -> Self {
+        let existing_seq = Self::init_mapping_header(&mapping);
         Self {
             name,
-            mapping,
+            mapping: Some(mapping),
+            lazy_global: false,
             next_seq: existing_seq,
             next_slot: 0,
         }
@@ -830,9 +952,60 @@ impl ShmVideoWriter {
         Ok(Self::from_mapping(clean.to_string(), mapping))
     }
 
+    /// Pure-RAM cross-session writer for `Global\VCamMfShmV1` (zero SSD writes).
+    /// - If the section already exists (created by FrameServer `LOCAL SERVICE` or R2 UAC helper),
+    ///   attaches immediately via `OpenFileMappingW(FILE_MAP_WRITE | FILE_MAP_READ)`.
+    /// - If running elevated (possesses `SeCreateGlobalPrivilege`), creates it directly in RAM.
+    /// - Otherwise stays lazily detached until FrameServer or R2 creates it, attaching automatically
+    ///   on the very next `write_frame()` / `try_attach()` call (< 5us check).
+    pub fn create_or_attach_global_lazy(name: &str) -> Self {
+        let clean = if name.trim().is_empty() {
+            DEFAULT_MF_GLOBAL_SHM_NAME
+        } else {
+            name.trim()
+        };
+        let mut writer = Self {
+            name: clean.to_string(),
+            mapping: None,
+            lazy_global: true,
+            next_seq: 0,
+            next_slot: 0,
+        };
+        writer.try_attach();
+        writer
+    }
+
     pub fn create_or_open_file(path: &Path) -> io::Result<Self> {
         let mapping = os_shm::ShmMapping::create_or_open_file_backed(path, SHM_TOTAL_BYTES)?;
         Ok(Self::from_mapping(path.to_string_lossy().to_string(), mapping))
+    }
+
+    pub fn try_attach(&mut self) -> bool {
+        if self.mapping.is_some() {
+            return true;
+        }
+        if !self.lazy_global {
+            return false;
+        }
+        if let Ok(m) = os_shm::ShmMapping::open_readwrite(&self.name, SHM_TOTAL_BYTES) {
+            self.next_seq = Self::init_mapping_header(&m);
+            self.mapping = Some(m);
+            return true;
+        }
+        #[cfg(windows)]
+        let created = os_shm::ShmMapping::create_or_open_with_sddl(&self.name, SHM_TOTAL_BYTES, MF_GLOBAL_SDDL);
+        #[cfg(not(windows))]
+        let created = os_shm::ShmMapping::create_or_open_with_sddl(&self.name, SHM_TOTAL_BYTES, "");
+        if let Ok(m) = created {
+            self.next_seq = Self::init_mapping_header(&m);
+            self.mapping = Some(m);
+            return true;
+        }
+        false
+    }
+
+    pub fn is_attached(&self) -> bool {
+        self.mapping.is_some()
     }
 
     pub fn name(&self) -> &str {
@@ -844,14 +1017,19 @@ impl ShmVideoWriter {
     }
 
     pub fn is_active(&self) -> bool {
-        let header = unsafe { &*(self.mapping.as_ptr() as *const ShmHeader) };
+        let Some(ref mapping) = self.mapping else {
+            return false;
+        };
+        let header = unsafe { &*(mapping.as_ptr() as *const ShmHeader) };
         header.state.load(Ordering::Acquire) == 1
     }
 
     /// Mark the channel inactive immediately (on disconnect/stop) so all readers clear/standby.
     pub fn set_inactive(&mut self) {
-        let header = unsafe { &*(self.mapping.as_ptr() as *const ShmHeader) };
-        header.state.store(0, Ordering::Release);
+        if let Some(ref mapping) = self.mapping {
+            let header = unsafe { &*(mapping.as_ptr() as *const ShmHeader) };
+            header.state.store(0, Ordering::Release);
+        }
     }
 
     /// Write one video frame into the next ring slot with lock-free seqlock fencing.
@@ -884,13 +1062,18 @@ impl ShmVideoWriter {
                 format!("Invalid SHM dimensions {}x{}", width, height),
             ));
         }
+        if self.mapping.is_none() && !self.try_attach() {
+            // Waiting for Session-0 FrameServer (R1) or UAC helper (R2) to create the pure-RAM section.
+            return Ok(0);
+        }
+        let mapping = self.mapping.as_ref().unwrap();
 
         let slot_idx = self.next_slot;
         self.next_slot = (self.next_slot + 1) % SHM_SLOT_COUNT;
         self.next_seq = self.next_seq.wrapping_add(1).max(1);
         let frame_seq = self.next_seq;
 
-        let slot_base = unsafe { self.mapping.as_ptr().add(HEADER_SIZE + slot_idx * SLOT_STRIDE) };
+        let slot_base = unsafe { mapping.as_ptr().add(HEADER_SIZE + slot_idx * SLOT_STRIDE) };
         let slot_hdr = unsafe { &mut *(slot_base as *mut ShmSlotHeader) };
         let slot_data = unsafe { slot_base.add(SLOT_HEADER_SIZE) };
 
@@ -920,7 +1103,8 @@ impl ShmVideoWriter {
         let even_s = odd_s.wrapping_add(1);
         slot_hdr.slot_seq.store(even_s, Ordering::Release);
 
-        let header = unsafe { &*(self.mapping.as_ptr() as *const ShmHeader) };
+        let header = unsafe { &*(mapping.as_ptr() as *const ShmHeader) };
+        header.writer_pid.store(std::process::id(), Ordering::Release);
         header.active_slot.store(slot_idx as u32, Ordering::Release);
         header.write_seq.store(frame_seq, Ordering::Release);
         header.state.store(1, Ordering::Release);
@@ -1282,5 +1466,39 @@ mod tests {
             assert_eq!(reader1.try_read_latest(seq, &mut buf1), ShmReadOutcome::Inactive);
         }
         let _ = std::fs::remove_file(&file_path);
+    }
+
+    #[test]
+    fn shm_global_lazy_writer_attaches_pure_ram_and_switches_inactive() {
+        // Simulates R1: consumer/FrameServer creates a blank pure-RAM section first,
+        // then non-admin writer opens it via open_readwrite(), initializes VCSH, writes frames, and disconnects.
+        let ch = format!("VCamPureRamLazy_{}", std::process::id());
+        let blank_section =
+            os_shm::ShmMapping::create_or_open(&ch, SHM_TOTAL_BYTES).expect("create pure-ram section");
+        let mut writer = ShmVideoWriter::create_or_attach_global_lazy(&ch);
+        assert!(writer.is_attached());
+
+        let reader = ShmVideoReader::open(&ch).expect("open reader after lazy attach");
+        let len = ShmPixelFormat::Nv12.expected_bytes(1280, 720);
+        let mut payload = vec![0x77u8; len];
+        payload[0] = 0xCC;
+        let seq = writer
+            .write_frame(&payload, 1280, 720, 60, 1, ShmPixelFormat::Nv12, 0, false, 77777)
+            .expect("write pure-ram frame");
+        assert!(seq >= 1);
+
+        let mut buf = Vec::new();
+        match reader.try_read_latest(0, &mut buf) {
+            ShmReadOutcome::Frame(meta) => {
+                assert_eq!(meta.seq, seq);
+                assert_eq!((meta.width, meta.height), (1280, 720));
+                assert_eq!(buf[0], 0xCC);
+            }
+            other => panic!("expected frame from pure-RAM lazy attach, got {:?}", other),
+        }
+
+        writer.set_inactive();
+        assert_eq!(reader.try_read_latest(seq, &mut buf), ShmReadOutcome::Inactive);
+        drop(blank_section);
     }
 }

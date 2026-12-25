@@ -1007,14 +1007,17 @@ struct PyShmVideoWriter {
 #[pymethods]
 impl PyShmVideoWriter {
     #[new]
-    #[pyo3(signature = (name = DEFAULT_SHM_NAME, file_path = None))]
-    fn new(name: &str, file_path: Option<String>) -> PyResult<Self> {
-        let writer = if let Some(fp) = file_path.filter(|s| !s.trim().is_empty()) {
+    #[pyo3(signature = (name = DEFAULT_SHM_NAME, file_path = None, global_lazy = false))]
+    fn new(name: &str, file_path: Option<String>, global_lazy: bool) -> PyResult<Self> {
+        let writer = if global_lazy {
+            ShmVideoWriter::create_or_attach_global_lazy(name)
+        } else if let Some(fp) = file_path.filter(|s| !s.trim().is_empty()) {
             ShmVideoWriter::create_or_open_file(std::path::Path::new(&fp))
+                .map_err(|e| PyRuntimeError::new_err(format!("SHM writer open failed: {e}")))?
         } else {
             ShmVideoWriter::create_or_open(name)
-        }
-        .map_err(|e| PyRuntimeError::new_err(format!("SHM writer open failed: {e}")))?;
+                .map_err(|e| PyRuntimeError::new_err(format!("SHM writer open failed: {e}")))?
+        };
         Ok(Self {
             inner: Mutex::new(writer),
         })
@@ -1023,6 +1026,15 @@ impl PyShmVideoWriter {
     #[getter]
     fn name(&self) -> String {
         self.inner.lock().unwrap().name().to_string()
+    }
+
+    #[getter]
+    fn is_attached(&self) -> bool {
+        self.inner.lock().unwrap().is_attached()
+    }
+
+    fn try_attach(&self) -> bool {
+        self.inner.lock().unwrap().try_attach()
     }
 
     #[getter]

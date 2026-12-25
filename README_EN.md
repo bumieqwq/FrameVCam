@@ -67,7 +67,7 @@ An open-source, no-watermark Android virtual webcam for Windows & macOS — a fr
 ## Verify Release Artifacts
 
 ```bash
-gh attestation verify vcam-desktop-windows-x64-v0.11.0.zip --repo bumieqwq/FrameVCam
+gh attestation verify vcam-desktop-windows-x64-v0.11.1.zip --repo bumieqwq/FrameVCam
 ```
 
 ## Build from Source

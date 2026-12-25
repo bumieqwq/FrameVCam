@@ -1,4 +1,5 @@
-// Standalone L2 System-lifetime lifecycle CLI & live FrameServer probe for FrameVCam (MF).
+// Standalone L2 System-lifetime lifecycle CLI, R2 pure-RAM Global\ SHM UAC helper,
+// and live FrameServer probe for FrameVCam (MF).
 // Dynamically loads mfsensorgroup.dll so it runs safely on Windows 10 as well as Windows 11.
 
 #include <windows.h>
@@ -6,6 +7,7 @@
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <mfvirtualcamera.h>
+#include <sddl.h>
 #include <wrl/client.h>
 
 #include <cstdio>
@@ -14,6 +16,7 @@
 #include <vector>
 
 #include "guids.h"
+#include "shm_abi.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -45,6 +48,61 @@ int CmdSupported() {
     if (mod) FreeLibrary(mod);
     std::printf("MF_SUPPORTED=%d\n", ok ? 1 : 0);
     return ok ? 0 : 1;
+}
+
+// R2 UAC Fallback: create pure-RAM Global\VCamMfShmV1 (0 SSD bytes), signal ready event so
+// non-admin VCamDesktop.exe opens & holds its own handle, wait for ack event, then exit immediately!
+int CmdCreateGlobalShm(const wchar_t* readyEvtName, const wchar_t* ackEvtName, DWORD timeoutMs) {
+    PSECURITY_DESCRIPTOR pSd = nullptr;
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(SECURITY_ATTRIBUTES);
+    sa.bInheritHandle = FALSE;
+    const BOOL sdOk = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        vcam_mf::kGlobalShmSddl, SDDL_REVISION_1, &pSd, nullptr
+    );
+    if (sdOk && pSd) {
+        sa.lpSecurityDescriptor = pSd;
+    }
+
+    const DWORD maxHigh = static_cast<DWORD>(static_cast<uint64_t>(vcam_mf::kShmTotalBytes) >> 32);
+    const DWORD maxLow = static_cast<DWORD>(static_cast<uint64_t>(vcam_mf::kShmTotalBytes) & 0xFFFFFFFFull);
+    HANDLE hMap = CreateFileMappingW(
+        INVALID_HANDLE_VALUE,
+        (sdOk && pSd) ? &sa : nullptr,
+        PAGE_READWRITE,
+        maxHigh,
+        maxLow,
+        vcam_mf::kDefaultGlobalShmName
+    );
+    if (pSd) {
+        LocalFree(pSd);
+    }
+    if (!hMap) {
+        const DWORD err = GetLastError();
+        std::fprintf(stderr, "ERROR: CreateFileMappingW(Global) failed err=%lu\n", err);
+        return static_cast<int>(err ? err : 1);
+    }
+
+    HANDLE hReady = (readyEvtName && readyEvtName[0])
+        ? OpenEventW(EVENT_MODIFY_STATE, FALSE, readyEvtName)
+        : nullptr;
+    if (hReady) {
+        SetEvent(hReady);
+        CloseHandle(hReady);
+    }
+
+    if (ackEvtName && ackEvtName[0]) {
+        HANDLE hAck = OpenEventW(SYNCHRONIZE, FALSE, ackEvtName);
+        if (hAck) {
+            WaitForSingleObject(hAck, timeoutMs);
+            CloseHandle(hAck);
+        } else {
+            Sleep(500);
+        }
+    }
+    CloseHandle(hMap);
+    std::printf("GLOBAL_SHM_HANDOFF_OK=1\n");
+    return 0;
 }
 
 int CmdRegister(bool isRegister, bool sessionMode = false) {
@@ -101,7 +159,6 @@ int CmdRegister(bool isRegister, bool sessionMode = false) {
                     std::printf("REGISTERED_OK=1\n");
                 }
             }
-            // Release COM object BEFORE MFShutdown / CoUninitialize / FreeLibrary!
             vcam->Shutdown();
         } else {
             hr = vcam->Remove();
@@ -164,7 +221,7 @@ int CmdStatus() {
     return 0;
 }
 
-int CmdProbeLive(const wchar_t* matchName, int wantFrames) {
+int CmdProbeLive(const wchar_t* matchName, int wantFrames, const wchar_t* dumpNv12Path) {
     HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool comInit = SUCCEEDED(hr);
     hr = MFStartup(MF_VERSION, MFSTARTUP_FULL);
@@ -214,7 +271,6 @@ int CmdProbeLive(const wchar_t* matchName, int wantFrames) {
         return 5;
     }
 
-    // Dynamically load mfreadwrite.dll to avoid adding mfreadwrite.lib dependency
     HMODULE hRw = LoadLibraryW(L"mfreadwrite.dll");
     using FnCreateReader = HRESULT(STDAPICALLTYPE*)(IMFMediaSource*, IMFAttributes*, IMFSourceReader**);
     auto fnReader = hRw ? reinterpret_cast<FnCreateReader>(GetProcAddress(hRw, "MFCreateSourceReaderFromMediaSource")) : nullptr;
@@ -246,7 +302,8 @@ int CmdProbeLive(const wchar_t* matchName, int wantFrames) {
     int gotFrames = 0;
     LONGLONG prevTs = -1;
     bool monotonic = true;
-    int firstY = -1, firstUV = -1;
+    int bar0Y = -1, bar1U = -1, bar5V = -1, bar6U = -1;
+    std::vector<uint8_t> lastFrame;
     for (int i = 0; i < wantFrames * 3 && gotFrames < wantFrames; ++i) {
         DWORD streamIdx = 0, flags = 0;
         LONGLONG ts = 0;
@@ -263,9 +320,21 @@ int CmdProbeLive(const wchar_t* matchName, int wantFrames) {
             if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buf)) && buf) {
                 BYTE* p = nullptr;
                 DWORD curLen = 0;
-                if (SUCCEEDED(buf->Lock(&p, nullptr, &curLen)) && p && curLen >= w * h + 2) {
-                    firstY = p[0];
-                    firstUV = p[w * h];
+                const size_t nv12Need = static_cast<size_t>(w) * h * 3u / 2u;
+                if (SUCCEEDED(buf->Lock(&p, nullptr, &curLen)) && p && curLen >= nv12Need && w >= 64 && h >= 64) {
+                    const uint32_t row = 40;
+                    const uint32_t x0 = ((0u * w) / 7u + w / 14u) & ~1u;
+                    const uint32_t x1 = ((1u * w) / 7u + w / 14u) & ~1u;
+                    const uint32_t x5 = ((5u * w) / 7u + w / 14u) & ~1u;
+                    const uint32_t x6 = ((6u * w) / 7u + w / 14u) & ~1u;
+                    const size_t yLen = static_cast<size_t>(w) * h;
+                    bar0Y = p[static_cast<size_t>(row) * w + x0];
+                    bar1U = p[yLen + static_cast<size_t>(row / 2) * w + x1];
+                    bar5V = p[yLen + static_cast<size_t>(row / 2) * w + x5 + 1];
+                    bar6U = p[yLen + static_cast<size_t>(row / 2) * w + x6];
+                    if (dumpNv12Path && dumpNv12Path[0]) {
+                        lastFrame.assign(p, p + nv12Need);
+                    }
                     buf->Unlock();
                 }
             }
@@ -273,8 +342,20 @@ int CmdProbeLive(const wchar_t* matchName, int wantFrames) {
         }
     }
 
+    if (dumpNv12Path && dumpNv12Path[0] && !lastFrame.empty()) {
+        HANDLE hOut = CreateFileW(dumpNv12Path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (hOut != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            WriteFile(hOut, lastFrame.data(), static_cast<DWORD>(lastFrame.size()), &written, nullptr);
+            CloseHandle(hOut);
+        }
+    }
+
     std::wprintf(L"LIVE_MF_DEVICE=%ls\n", foundName.c_str());
-    std::printf("LIVE_MF_RES=%ux%u FRAMES=%d MONOTONIC=%d LAST_Y=%d LAST_UV=%d\n", w, h, gotFrames, monotonic ? 1 : 0, firstY, firstUV);
+    std::printf(
+        "LIVE_MF_RES=%ux%u FRAMES=%d MONOTONIC=%d BAR0_Y=%d BAR1_U=%d BAR5_V=%d BAR6_U=%d\n",
+        w, h, gotFrames, monotonic ? 1 : 0, bar0Y, bar1U, bar5V, bar6U
+    );
 
     reader.Reset();
     src->Shutdown();
@@ -289,7 +370,7 @@ int CmdProbeLive(const wchar_t* matchName, int wantFrames) {
 
 int wmain(int argc, wchar_t** argv) {
     if (argc < 2) {
-        std::fprintf(stderr, "Usage: vcam_mf_ctl <supported|register|unregister|status|probe_live [name] [frames]>\n");
+        std::fprintf(stderr, "Usage: vcam_mf_ctl <supported|register|unregister|status|create_global_shm|probe_live>\n");
         return 1;
     }
     const std::wstring cmd = argv[1];
@@ -298,11 +379,18 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"unregister") return CmdRegister(false, false);
     if (cmd == L"test_session") return CmdRegister(true, true);
     if (cmd == L"status") return CmdStatus();
+    if (cmd == L"create_global_shm") {
+        const wchar_t* readyEvt = (argc >= 3) ? argv[2] : L"";
+        const wchar_t* ackEvt = (argc >= 4) ? argv[3] : L"";
+        const DWORD timeoutMs = (argc >= 5) ? static_cast<DWORD>(_wtoi(argv[4])) : 8000u;
+        return CmdCreateGlobalShm(readyEvt, ackEvt, timeoutMs > 0 ? timeoutMs : 8000u);
+    }
     if (cmd == L"probe_live") {
         const wchar_t* name = (argc >= 3) ? argv[2] : vcam_mf::kFriendlyName;
         int frames = (argc >= 4) ? _wtoi(argv[3]) : 5;
         if (frames < 1) frames = 5;
-        return CmdProbeLive(name, frames);
+        const wchar_t* dumpPath = (argc >= 5) ? argv[4] : nullptr;
+        return CmdProbeLive(name, frames, dumpPath);
     }
     std::fwprintf(stderr, L"Unknown command: %ls\n", cmd.c_str());
     return 1;

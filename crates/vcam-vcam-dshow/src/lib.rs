@@ -7,6 +7,8 @@
 
 #[cfg(windows)]
 pub mod com_defs;
+#[cfg(windows)]
+mod standby_card;
 
 #[cfg(not(windows))]
 pub fn non_windows_stub() -> bool {
@@ -16,6 +18,7 @@ pub fn non_windows_stub() -> bool {
 #[cfg(windows)]
 mod win_impl {
     use super::com_defs::*;
+    use super::standby_card::SmpteStandbyCache;
     use std::ffi::{c_char, c_void, CStr};
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
@@ -247,46 +250,18 @@ mod win_impl {
     }
 
     // -----------------------------------------------------------------------
-    // Pixel Conversion Helpers (NV12 -> NV12 / YUY2 / I420 / BGR24 / BGRA32 + Standby)
+    // Pixel Conversion Helpers (NV12 -> NV12 / YUY2 / I420 / BGR24 / BGRA32 + SMPTE Standby)
     // -----------------------------------------------------------------------
-    fn fill_standby_frame(dst: &mut [u8], w: usize, h: usize, fmt: NegotiatedPixFmt) {
-        match fmt {
-            NegotiatedPixFmt::Nv12 | NegotiatedPixFmt::I420 => {
-                let y_len = w * h;
-                if dst.len() >= y_len + y_len / 2 {
-                    dst[..y_len].fill(28);
-                    dst[y_len..y_len + y_len / 2].fill(128);
-                }
-            }
-            NegotiatedPixFmt::Yuy2 => {
-                let need = w * h * 2;
-                if dst.len() >= need {
-                    for chunk in dst[..need].chunks_exact_mut(4) {
-                        chunk[0] = 28;
-                        chunk[1] = 128;
-                        chunk[2] = 28;
-                        chunk[3] = 128;
-                    }
-                }
-            }
-            NegotiatedPixFmt::Rgb24 => {
-                let need = w * h * 3;
-                if dst.len() >= need {
-                    dst[..need].fill(24);
-                }
-            }
-            NegotiatedPixFmt::Rgb32 => {
-                let need = w * h * 4;
-                if dst.len() >= need {
-                    for px in dst[..need].chunks_exact_mut(4) {
-                        px[0] = 24;
-                        px[1] = 24;
-                        px[2] = 24;
-                        px[3] = 255;
-                    }
-                }
-            }
-        }
+    fn fill_standby_frame(
+        cache: &mut SmpteStandbyCache,
+        dst: &mut [u8],
+        w: usize,
+        h: usize,
+        fmt: NegotiatedPixFmt,
+        top_down: bool,
+    ) -> bool {
+        let card = cache.next_frame_nv12(w, h);
+        write_nv12_to_sample(card, w, h, dst, w, h, fmt, top_down)
     }
 
     fn nv12_to_yuy2(nv12: &[u8], w: usize, h: usize, dst: &mut [u8]) {
@@ -665,6 +640,7 @@ mod win_impl {
                     let w = fmt.width as usize;
                     let h = fmt.height as usize;
                     let sample_bytes = fmt.fmt.sample_size(fmt.width, fmt.height);
+                    let mut standby_cache = SmpteStandbyCache::new();
 
                     while !stop.load(Ordering::Acquire) {
                         if shared.filter_state.load(Ordering::Acquire) != STATE_RUNNING {
@@ -807,12 +783,10 @@ mod win_impl {
                                             fmt.top_down,
                                         )
                                     } else {
-                                        fill_standby_frame(dst_slice, w, h, fmt.fmt);
-                                        true
+                                        fill_standby_frame(&mut standby_cache, dst_slice, w, h, fmt.fmt, fmt.top_down)
                                     }
                                 } else {
-                                    fill_standby_frame(dst_slice, w, h, fmt.fmt);
-                                    true
+                                    fill_standby_frame(&mut standby_cache, dst_slice, w, h, fmt.fmt, fmt.top_down)
                                 };
 
                                 if wrote {
@@ -2964,9 +2938,42 @@ mod win_impl {
 
             let samples = log.samples.lock().unwrap();
             let got_active = samples.iter().any(|&(len, y, uv)| len as usize == y_len * 3 / 2 && y >= 100 && uv >= 140);
-            let got_standby = samples.iter().any(|&(len, y, uv)| len as usize == y_len * 3 / 2 && y == 28 && uv == 128);
+            // SMPTE bar 0 (75% Silver-White) at pixel (0, 0) has Y=180, U=128
+            let got_standby = samples.iter().any(|&(len, y, uv)| len as usize == y_len * 3 / 2 && y == 180 && uv == 128);
             assert!(got_active, "DirectShow sink never received active 4K NV12 frame: {:?}", &*samples);
-            assert!(got_standby, "DirectShow sink did not switch to standby after disconnect: {:?}", &*samples);
+            assert!(got_standby, "DirectShow sink did not switch to SMPTE standby after disconnect: {:?}", &*samples);
+        }
+
+        #[test]
+        fn dshow_smpte_standby_color_bars_all_formats() {
+            let mut cache = SmpteStandbyCache::new();
+            let (w, h) = (1280usize, 720usize);
+            let nv12 = cache.next_frame_nv12(w, h).to_vec();
+            assert_eq!(nv12.len(), w * h * 3 / 2);
+            let y_len = w * h;
+            let row = 40usize;
+            // Sample 7 SMPTE bars across the top region
+            let expected: &[(u8, u8, u8)] = &[
+                (180, 128, 128), // Silver
+                (162, 44, 142),  // Yellow
+                (131, 156, 44),  // Cyan
+                (112, 72, 58),   // Green
+                (84, 184, 198),  // Magenta
+                (65, 100, 212),  // Red
+                (35, 212, 114),  // Blue
+            ];
+            for (idx, &(ey, eu, ev)) in expected.iter().enumerate() {
+                let x = ((idx * w) / 7 + w / 14) & !1;
+                let yv = nv12[row * w + x];
+                let uv_off = y_len + (row / 2) * w + x;
+                assert_eq!((yv, nv12[uv_off], nv12[uv_off + 1]), (ey, eu, ev), "SMPTE bar {idx} mismatch");
+            }
+            // Verify conversion into all 5 DirectShow pixel formats succeeds cleanly
+            for &fmt in ALL_FORMATS {
+                let mut out = vec![0u8; fmt.sample_size(w as u32, h as u32)];
+                assert!(fill_standby_frame(&mut cache, &mut out, w, h, fmt, false));
+                assert!(out.iter().any(|&b| b != 0));
+            }
         }
 
         // -------------------------------------------------------------------

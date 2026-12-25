@@ -27,7 +27,7 @@ target_compile_definitions(vcam_mf_source64 PRIVATE
     NTDDI_VERSION=0x0A00000B
     _WIN32_WINNT=0x0A00
 )
-target_compile_options(vcam_mf_source64 PRIVATE /W4 /EHsc)
+target_compile_options(vcam_mf_source64 PRIVATE /W4 /EHsc /utf-8)
 target_link_libraries(vcam_mf_source64 PRIVATE
     mfplat
     mfuuid
@@ -51,13 +51,14 @@ target_compile_definitions(vcam_mf_ctl PRIVATE
     NTDDI_VERSION=0x0A00000B
     _WIN32_WINNT=0x0A00
 )
-target_compile_options(vcam_mf_ctl PRIVATE /W4 /EHsc)
+target_compile_options(vcam_mf_ctl PRIVATE /W4 /EHsc /utf-8)
 target_link_libraries(vcam_mf_ctl PRIVATE
     mf
     mfplat
     mfuuid
     ole32
     oleaut32
+    advapi32
 )
 
 add_executable(vcam_mf_inproc_probe
@@ -72,7 +73,7 @@ target_compile_definitions(vcam_mf_inproc_probe PRIVATE
     NTDDI_VERSION=0x0A00000B
     _WIN32_WINNT=0x0A00
 )
-target_compile_options(vcam_mf_inproc_probe PRIVATE /W4 /EHsc)
+target_compile_options(vcam_mf_inproc_probe PRIVATE /W4 /EHsc /utf-8)
 target_link_libraries(vcam_mf_inproc_probe PRIVATE
     mf
     mfplat
