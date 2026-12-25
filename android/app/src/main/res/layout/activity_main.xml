@@ -56,14 +56,15 @@
         <FrameLayout
             android:id="@+id/topBarRow"
             android:layout_width="match_parent"
-            android:layout_height="52dp"
+            android:layout_height="wrap_content"
             android:clipChildren="false"
-            android:clipToPadding="false">
+            android:clipToPadding="false"
+            android:minHeight="44dp">
 
             <!-- Left Symmetric Cluster (74dp): Flash + Collapse App HUD -->
             <LinearLayout
                 android:layout_width="wrap_content"
-                android:layout_height="match_parent"
+                android:layout_height="wrap_content"
                 android:layout_gravity="center_vertical|start"
                 android:clipChildren="false"
                 android:gravity="center_vertical"
@@ -91,61 +92,80 @@
                     app:tint="@color/vcam_text_secondary" />
             </LinearLayout>
 
-            <!-- Dead-Center Spec & Settings Drawer Trigger (34dp uniform height, 5dp small radius) -->
+            <!-- Borderless Center Spec & Drawer Trigger (zero box/border clipping; arrow always points inward/outward) -->
             <LinearLayout
                 android:id="@+id/btnDrawerToggle"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_gravity="center"
-                android:background="@drawable/bg_zoom_capsule"
+                android:background="@drawable/bg_hud_text_ripple"
                 android:clickable="true"
+                android:clipChildren="false"
+                android:clipToPadding="false"
                 android:focusable="true"
                 android:gravity="center"
-                android:minHeight="34dp"
+                android:minWidth="104dp"
+                android:minHeight="42dp"
                 android:orientation="horizontal"
                 android:paddingStart="10dp"
                 android:paddingTop="4dp"
-                android:paddingEnd="8dp"
+                android:paddingEnd="10dp"
                 android:paddingBottom="4dp">
 
-                <TextView
-                    android:id="@+id/tvTransportTag"
+                <FrameLayout
+                    android:id="@+id/flSpecTextSlot"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:layout_marginEnd="6dp"
-                    android:fontFamily="monospace"
-                    android:includeFontPadding="false"
-                    android:text="AUTO"
-                    android:textColor="@color/vcam_text_muted"
-                    android:textSize="9.5sp"
-                    android:textStyle="bold" />
+                    android:clipChildren="false"
+                    android:clipToPadding="false">
 
-                <TextView
-                    android:id="@+id/tvSpecPill"
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:gravity="center"
-                    android:includeFontPadding="false"
-                    android:lineSpacingMultiplier="1.0"
-                    android:text="1080p · 30f"
-                    android:textColor="@color/vcam_white"
-                    android:textSize="11sp"
-                    android:textStyle="bold" />
+                    <LinearLayout
+                        android:id="@+id/llSpecText"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:layout_gravity="center"
+                        android:gravity="center"
+                        android:orientation="horizontal">
+
+                        <TextView
+                            android:id="@+id/tvTransportTag"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginEnd="6dp"
+                            android:fontFamily="monospace"
+                            android:text="AUTO"
+                            android:textColor="@color/vcam_text_muted"
+                            android:textSize="10sp"
+                            android:textStyle="bold" />
+
+                        <TextView
+                            android:id="@+id/tvSpecPill"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:gravity="center"
+                            android:maxLines="1"
+                            android:singleLine="true"
+                            android:text="1080p · 30f"
+                            android:textColor="@color/vcam_white"
+                            android:textSize="12sp"
+                            android:textStyle="bold" />
+                    </LinearLayout>
+                </FrameLayout>
 
                 <ImageView
                     android:id="@+id/ivDrawerArrow"
-                    android:layout_width="15dp"
-                    android:layout_height="15dp"
-                    android:layout_marginStart="3dp"
+                    android:layout_width="16dp"
+                    android:layout_height="16dp"
+                    android:layout_marginStart="4dp"
                     android:contentDescription="@null"
                     android:src="@drawable/ic_ms_keyboard_arrow_down"
-                    app:tint="@color/vcam_text_secondary" />
+                    app:tint="@color/vcam_text" />
             </LinearLayout>
 
             <!-- Right Symmetric Cluster (74dp): Orientation Lock + OLED Blackout -->
             <LinearLayout
                 android:layout_width="wrap_content"
-                android:layout_height="match_parent"
+                android:layout_height="wrap_content"
                 android:layout_gravity="center_vertical|end"
                 android:clipChildren="false"
                 android:gravity="center_vertical"
@@ -580,18 +600,11 @@
                             android:textSize="11sp"
                             android:textStyle="bold" />
 
-                        <HorizontalScrollView
+                        <com.vcam.android.ui.ScrollablePillRow
+                            android:id="@+id/llTransportPills"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="5dp"
-                            android:scrollbars="none">
-
-                            <LinearLayout
-                                android:id="@+id/llTransportPills"
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:orientation="horizontal" />
-                        </HorizontalScrollView>
+                            android:layout_marginTop="5dp" />
 
                         <TextView
                             android:layout_width="wrap_content"
@@ -602,18 +615,11 @@
                             android:textSize="11sp"
                             android:textStyle="bold" />
 
-                        <HorizontalScrollView
+                        <com.vcam.android.ui.ScrollablePillRow
+                            android:id="@+id/llRotationPills"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="5dp"
-                            android:scrollbars="none">
-
-                            <LinearLayout
-                                android:id="@+id/llRotationPills"
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:orientation="horizontal" />
-                        </HorizontalScrollView>
+                            android:layout_marginTop="5dp" />
                     </LinearLayout>
 
                     <!-- Tab 2: Video Specs & Codec -->
@@ -632,18 +638,11 @@
                             android:textSize="11sp"
                             android:textStyle="bold" />
 
-                        <HorizontalScrollView
+                        <com.vcam.android.ui.ScrollablePillRow
+                            android:id="@+id/llResPills"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="5dp"
-                            android:scrollbars="none">
-
-                            <LinearLayout
-                                android:id="@+id/llResPills"
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:orientation="horizontal" />
-                        </HorizontalScrollView>
+                            android:layout_marginTop="5dp" />
 
                         <TextView
                             android:layout_width="wrap_content"
@@ -654,18 +653,11 @@
                             android:textSize="11sp"
                             android:textStyle="bold" />
 
-                        <HorizontalScrollView
+                        <com.vcam.android.ui.ScrollablePillRow
+                            android:id="@+id/llFpsPills"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="5dp"
-                            android:scrollbars="none">
-
-                            <LinearLayout
-                                android:id="@+id/llFpsPills"
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:orientation="horizontal" />
-                        </HorizontalScrollView>
+                            android:layout_marginTop="5dp" />
 
                         <TextView
                             android:layout_width="wrap_content"
@@ -676,18 +668,11 @@
                             android:textSize="11sp"
                             android:textStyle="bold" />
 
-                        <HorizontalScrollView
+                        <com.vcam.android.ui.ScrollablePillRow
+                            android:id="@+id/llBitratePills"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="5dp"
-                            android:scrollbars="none">
-
-                            <LinearLayout
-                                android:id="@+id/llBitratePills"
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:orientation="horizontal" />
-                        </HorizontalScrollView>
+                            android:layout_marginTop="5dp" />
 
                         <TextView
                             android:layout_width="wrap_content"
@@ -698,18 +683,11 @@
                             android:textSize="11sp"
                             android:textStyle="bold" />
 
-                        <HorizontalScrollView
+                        <com.vcam.android.ui.ScrollablePillRow
+                            android:id="@+id/llCodecPills"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
-                            android:layout_marginTop="5dp"
-                            android:scrollbars="none">
-
-                            <LinearLayout
-                                android:id="@+id/llCodecPills"
-                                android:layout_width="wrap_content"
-                                android:layout_height="wrap_content"
-                                android:orientation="horizontal" />
-                        </HorizontalScrollView>
+                            android:layout_marginTop="5dp" />
                     </LinearLayout>
                 </FrameLayout>
             </ScrollView>

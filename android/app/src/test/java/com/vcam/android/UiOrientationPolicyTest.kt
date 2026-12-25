@@ -2,6 +2,7 @@ package com.vcam.android
 
 import android.content.pm.ActivityInfo
 import android.view.Surface
+import com.vcam.android.ui.ScrollablePillRow
 import com.vcam.android.ui.UiOrientationPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -122,5 +123,23 @@ class UiOrientationPolicyTest {
         assertEquals(16, UiOrientationPolicy.computeCutoutSafeInset(0, 0, 16))
         // Larger bar wins if ever transiently visible
         assertEquals(136, UiOrientationPolicy.computeCutoutSafeInset(120, 96, 16))
+    }
+
+    @Test
+    fun drawerArrowAlwaysPointsInwardWhenCollapsedAndOutwardWhenExpanded() {
+        assertEquals(0f, UiOrientationPolicy.computeDrawerArrowScreenRotation(drawerExpanded = false), 0.01f)
+        assertEquals(180f, UiOrientationPolicy.computeDrawerArrowScreenRotation(drawerExpanded = true), 0.01f)
+    }
+
+    @Test
+    fun scrollablePillRowHintsShowOnlyWhenOverflowing() {
+        // Fits completely -> no hints
+        assertEquals(false to false, ScrollablePillRow.computeHintVisibility(0, 300, 400, 4))
+        // At start with overflow -> right hint only
+        assertEquals(false to true, ScrollablePillRow.computeHintVisibility(0, 700, 400, 4))
+        // Mid-scroll -> both left and right hints
+        assertEquals(true to true, ScrollablePillRow.computeHintVisibility(150, 700, 400, 4))
+        // Scrolled all the way right -> left hint only
+        assertEquals(true to false, ScrollablePillRow.computeHintVisibility(300, 700, 400, 4))
     }
 }
