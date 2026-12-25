@@ -45,7 +45,7 @@ class ZoomArcDialView @JvmOverloads constructor(
     private val readoutTextPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 18f, resources.displayMetrics)
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(185, 8, 12, 22)
+        color = Color.argb(196, 17, 18, 22)
         style = Paint.Style.FILL
     }
     private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {

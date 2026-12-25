@@ -5,13 +5,23 @@ from __future__ import annotations
 import io
 
 import qrcode
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QGuiApplication, QImage, QPixmap
-from PySide6.QtWidgets import QComboBox, QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+from PySide6.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QVBoxLayout,
+)
 
 from vcam_desktop.net import NetworkInterface, get_network_interfaces
 from vcam_desktop.protocol import build_connect_uri
 from vcam_desktop.ui.icons import icon_size, load_icon
+from vcam_desktop.ui.theme import DARK_STYLESHEET, PALETTE, apply_windows_dark_titlebar
+from vcam_desktop.ui.widgets import repolish
 
 
 class QrConnectDialog(QDialog):
@@ -33,25 +43,28 @@ class QrConnectDialog(QDialog):
 
         self.setWindowTitle("扫码连接手机")
         self.setModal(True)
-        self.setFixedWidth(400)
+        self.setFixedWidth(410)
+        if parent is None:
+            self.setStyleSheet(DARK_STYLESHEET)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 18)
         layout.setSpacing(12)
 
         title = QLabel("选择局域网网卡并使用 FrameVCam 安卓端扫码")
+        title.setObjectName("DialogTitle")
+        title.setWordWrap(True)
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        title.setStyleSheet("font-size: 14px; font-weight: 600; color: #F8FAFC;")
         layout.addWidget(title)
 
         # Manual NIC / IP selector inside QR dialog
         nic_row = QHBoxLayout()
-        nic_row.addWidget(QLabel("网卡:"))
+        nic_row.setSpacing(8)
+        nic_row.addWidget(QLabel("本机网卡"))
         self._nic_combo = QComboBox()
         for iface in self._interfaces:
             self._nic_combo.addItem(iface.display_label, iface.ip)
 
-        # Ensure selected host exists in dropdown
         matched = False
         for i in range(self._nic_combo.count()):
             if self._nic_combo.itemData(i) == self._host:
@@ -66,38 +79,49 @@ class QrConnectDialog(QDialog):
         nic_row.addWidget(self._nic_combo, 1)
         layout.addLayout(nic_row)
 
-        self._qr_label = QLabel()
+        qr_card = QFrame(self)
+        qr_card.setObjectName("QrCard")
+        qr_card_l = QVBoxLayout(qr_card)
+        qr_card_l.setContentsMargins(12, 12, 12, 12)
+        self._qr_label = QLabel(qr_card)
         self._qr_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._qr_label.setStyleSheet("background-color: #FFFFFF; border-radius: 10px; padding: 12px;")
-        layout.addWidget(self._qr_label, alignment=Qt.AlignmentFlag.AlignCenter)
+        qr_card_l.addWidget(self._qr_label)
+        layout.addWidget(qr_card, alignment=Qt.AlignmentFlag.AlignCenter)
 
         self._addr_label = QLabel()
+        self._addr_label.setObjectName("MonoValue")
         self._addr_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._addr_label.setStyleSheet("font-size: 13px; color: #93C5FD; font-family: Consolas, monospace;")
         layout.addWidget(self._addr_label)
 
-        hint = QLabel("请确认选择与手机同一 Wi-Fi 的物理网卡（如 WLAN / Wi-Fi），切勿选择虚拟网卡或 VPN。")
+        hint = QLabel("请选择与手机同一 Wi-Fi 的物理网卡（如 WLAN / Wi-Fi），避免选择虚拟网卡或 VPN。")
         hint.setObjectName("MutedLabel")
         hint.setWordWrap(True)
         hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(hint)
 
         btn_row = QHBoxLayout()
-        copy_btn = QPushButton("复制地址")
-        copy_btn.setIcon(load_icon("content-copy", "#E2E8F0", 18))
-        copy_btn.setIconSize(icon_size(18))
-        copy_btn.clicked.connect(self._copy_address)
+        btn_row.setSpacing(8)
+        self._copy_btn = QPushButton("复制地址")
+        self._copy_btn.setIcon(load_icon("content-copy", PALETTE["text_primary"], 16))
+        self._copy_btn.setIconSize(icon_size(16))
+        self._copy_btn.clicked.connect(self._copy_address)
 
         close_btn = QPushButton("关闭")
-        close_btn.setIcon(load_icon("close", "#E2E8F0", 18))
-        close_btn.setIconSize(icon_size(18))
+        close_btn.setIcon(load_icon("close", PALETTE["text_secondary"], 16))
+        close_btn.setIconSize(icon_size(16))
         close_btn.clicked.connect(self.accept)
 
-        btn_row.addWidget(copy_btn)
-        btn_row.addWidget(close_btn)
+        btn_row.addWidget(self._copy_btn, 1)
+        btn_row.addWidget(close_btn, 1)
         layout.addLayout(btn_row)
 
+        self._copy_reset_timer = QTimer(self)
+        self._copy_reset_timer.setSingleShot(True)
+        self._copy_reset_timer.setInterval(1800)
+        self._copy_reset_timer.timeout.connect(self._restore_copy_button)
+
         self._refresh_qr()
+        apply_windows_dark_titlebar(self)
 
     @property
     def selected_host(self) -> str:
@@ -112,11 +136,20 @@ class QrConnectDialog(QDialog):
 
     def _refresh_qr(self) -> None:
         uri = build_connect_uri(self._host, self._port)
-        self._qr_label.setPixmap(self._render_qr_pixmap(uri, 236))
+        self._qr_label.setPixmap(self._render_qr_pixmap(uri, 224))
         self._addr_label.setText(f"地址：{self._host}:{self._port}")
 
     def _copy_address(self) -> None:
         QGuiApplication.clipboard().setText(f"{self._host}:{self._port}")
+        self._copy_btn.setText("已复制地址")
+        self._copy_btn.setObjectName("SuccessBtn")
+        repolish(self._copy_btn)
+        self._copy_reset_timer.start()
+
+    def _restore_copy_button(self) -> None:
+        self._copy_btn.setText("复制地址")
+        self._copy_btn.setObjectName("")
+        repolish(self._copy_btn)
 
     @staticmethod
     def _render_qr_pixmap(data: str, size: int) -> QPixmap:

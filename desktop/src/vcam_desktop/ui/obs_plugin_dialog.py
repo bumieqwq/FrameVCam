@@ -21,17 +21,19 @@ from PySide6.QtWidgets import (
 
 from vcam_desktop.net.obs_plugin_installer import (
     ObsInstallCandidate,
+    _path_needs_elevation,
     build_manual_install_guide,
     detect_obs_installations,
     find_built_obs_plugin_binary,
+    infer_obs_root,
     install_obs_plugin,
     is_obs_portable_dir,
-    infer_obs_root,
     normalize_obs_plugin_target,
     reveal_plugin_binary,
     uninstall_obs_plugin,
 )
 from vcam_desktop.ui.icons import icon_size, load_icon
+from vcam_desktop.ui.theme import DARK_STYLESHEET, PALETTE, apply_windows_dark_titlebar
 
 
 class ObsPluginDialog(QDialog):
@@ -44,6 +46,8 @@ class ObsPluginDialog(QDialog):
         self.setModal(True)
         self.setMinimumWidth(620)
         self.resize(660, 520)
+        if parent is None:
+            self.setStyleSheet(DARK_STYLESHEET)
 
         self._candidates: list[ObsInstallCandidate] = []
         self._custom_candidates: list[ObsInstallCandidate] = []
@@ -53,12 +57,12 @@ class ObsPluginDialog(QDialog):
         layout.setContentsMargins(18, 16, 18, 16)
         layout.setSpacing(10)
 
-        title = QLabel("请确认以下哪一个是你实际使用的 OBS Studio 安装位置：")
-        title.setStyleSheet("font-size: 14px; font-weight: 600; color: #F8FAFC;")
+        title = QLabel("选择实际使用的 OBS Studio 安装位置")
+        title.setObjectName("DialogTitle")
         layout.addWidget(title)
 
         sub = QLabel(
-            "如果列表中的位置不对，可点击「浏览选择其他 OBS 目录」（支持直接选 OBS 主目录或 bin\\64bit），"
+            "如果自动检测的位置不对，可点击「浏览其他 OBS 目录」（支持选主目录或 bin\\64bit），"
             "或点击「打开插件位置」按下方步骤手动复制。"
         )
         sub.setObjectName("MutedLabel")
@@ -67,33 +71,33 @@ class ObsPluginDialog(QDialog):
 
         self._list = QListWidget()
         self._list.setMinimumHeight(140)
+        self._list.setWordWrap(True)
+        self._list.setSpacing(2)
         self._list.currentRowChanged.connect(self._on_selection_changed)
         layout.addWidget(self._list)
 
         self._target_preview_lbl = QLabel("目标写入路径：-")
+        self._target_preview_lbl.setObjectName("PathPreview")
         self._target_preview_lbl.setWordWrap(True)
-        self._target_preview_lbl.setStyleSheet(
-            "color: #93C5FD; font-family: Consolas, monospace; font-size: 12px;"
-        )
         layout.addWidget(self._target_preview_lbl)
 
         # Browse / Refresh / Reveal plugin row
         util_row = QHBoxLayout()
         util_row.setSpacing(8)
-        self._browse_btn = QPushButton("浏览选择其他 OBS 目录...")
-        self._browse_btn.setIcon(load_icon("tune", "#E2E8F0", 16))
-        self._browse_btn.setIconSize(icon_size(16))
+        self._browse_btn = QPushButton("浏览其他 OBS 目录...")
+        self._browse_btn.setIcon(load_icon("tune", PALETTE["text_secondary"], 15))
+        self._browse_btn.setIconSize(icon_size(15))
         self._browse_btn.clicked.connect(self._on_browse_obs_dir)
 
         self._refresh_btn = QPushButton("重新检测")
-        self._refresh_btn.setIcon(load_icon("refresh", "#E2E8F0", 16))
-        self._refresh_btn.setIconSize(icon_size(16))
+        self._refresh_btn.setIcon(load_icon("refresh", PALETTE["text_secondary"], 15))
+        self._refresh_btn.setIconSize(icon_size(15))
         self._refresh_btn.clicked.connect(self._reload_candidates)
 
-        self._reveal_btn = QPushButton("打开插件所在位置")
+        self._reveal_btn = QPushButton("打开插件位置")
         self._reveal_btn.setToolTip("在系统文件管理器中定位 vcam_obs.dll 供手动安装")
-        self._reveal_btn.setIcon(load_icon("link", "#38BDF8", 16))
-        self._reveal_btn.setIconSize(icon_size(16))
+        self._reveal_btn.setIcon(load_icon("link", PALETTE["accent_subtle_text"], 15))
+        self._reveal_btn.setIconSize(icon_size(15))
         self._reveal_btn.clicked.connect(self._on_reveal_plugin)
 
         util_row.addWidget(self._browse_btn)
@@ -103,7 +107,7 @@ class ObsPluginDialog(QDialog):
         layout.addLayout(util_row)
 
         # Manual guide box
-        guide_lbl = QLabel("手动安装参考步骤（如自动安装不是你的 OBS 或被权限拦截）：")
+        guide_lbl = QLabel("手动安装参考步骤（自动安装受限时可用）：")
         guide_lbl.setObjectName("MutedLabel")
         layout.addWidget(guide_lbl)
 
@@ -117,21 +121,21 @@ class ObsPluginDialog(QDialog):
         act_row = QHBoxLayout()
         act_row.setSpacing(8)
 
-        self._install_btn = QPushButton("确认并安装到此位置")
-        self._install_btn.setObjectName("SuccessBtn")
-        self._install_btn.setIcon(load_icon("play-arrow", "#FFFFFF", 16))
-        self._install_btn.setIconSize(icon_size(16))
+        self._install_btn = QPushButton("确认安装到此位置")
+        self._install_btn.setObjectName("PrimaryBtn")
+        self._install_btn.setIcon(load_icon("play-arrow", "#FFFFFF", 15))
+        self._install_btn.setIconSize(icon_size(15))
         self._install_btn.clicked.connect(self._on_install_clicked)
 
-        self._uninstall_btn = QPushButton("卸载全部已装插件")
+        self._uninstall_btn = QPushButton("卸载已装插件")
         self._uninstall_btn.setObjectName("DangerBtn")
-        self._uninstall_btn.setIcon(load_icon("stop", "#FFFFFF", 16))
-        self._uninstall_btn.setIconSize(icon_size(16))
+        self._uninstall_btn.setIcon(load_icon("stop", "#FFFFFF", 15))
+        self._uninstall_btn.setIconSize(icon_size(15))
         self._uninstall_btn.clicked.connect(self._on_uninstall_clicked)
 
         self._close_btn = QPushButton("关闭")
-        self._close_btn.setIcon(load_icon("close", "#E2E8F0", 16))
-        self._close_btn.setIconSize(icon_size(16))
+        self._close_btn.setIcon(load_icon("close", PALETTE["text_secondary"], 15))
+        self._close_btn.setIconSize(icon_size(15))
         self._close_btn.clicked.connect(self.accept)
 
         act_row.addWidget(self._install_btn, 1)
@@ -140,6 +144,7 @@ class ObsPluginDialog(QDialog):
         layout.addLayout(act_row)
 
         self._reload_candidates()
+        apply_windows_dark_titlebar(self)
 
     @property
     def last_message(self) -> str:
@@ -154,8 +159,8 @@ class ObsPluginDialog(QDialog):
         if cand.is_installed:
             badges.append("已安装")
         if cand.needs_elevation and sys.platform == "win32":
-            badges.append("将弹 UAC 提权")
-        badge_text = (" [" + " | ".join(badges) + "]") if badges else ""
+            badges.append("需 UAC 提权")
+        badge_text = (" [" + " · ".join(badges) + "]") if badges else ""
         return f"{cand.label}{badge_text}\n    来源：{cand.source_hint}"
 
     def _reload_candidates(self) -> None:
@@ -173,7 +178,7 @@ class ObsPluginDialog(QDialog):
                     source_hint=custom.source_hint,
                     is_portable=custom.is_portable,
                     is_running=custom.is_running,
-                    needs_elevation=custom.needs_elevation,
+                    needs_elevation=_path_needs_elevation(custom.plugin_target),
                     is_installed=custom.plugin_target.is_file(),
                 )
                 merged.append(refreshed)
@@ -201,12 +206,36 @@ class ObsPluginDialog(QDialog):
     def _on_selection_changed(self, row: int) -> None:
         if 0 <= row < len(self._candidates):
             cand = self._candidates[row]
-            elev = "（写入受保护目录，点击安装将自动弹出管理员 UAC 授权）" if cand.needs_elevation else ""
-            self._target_preview_lbl.setText(f"目标写入路径：{cand.plugin_target} {elev}")
+            elev = "（受保护目录，安装时将自动弹出 UAC 管理员授权）" if cand.needs_elevation else ""
+            self._target_preview_lbl.setText(f"目标写入路径：{cand.plugin_target} {elev}".strip())
             self._install_btn.setEnabled(True)
         else:
             self._target_preview_lbl.setText("目标写入路径：未选择")
             self._install_btn.setEnabled(False)
+
+    def _add_custom_obs_dir(self, selected: Path) -> ObsInstallCandidate:
+        root = infer_obs_root(selected) or selected
+        target = normalize_obs_plugin_target(selected)
+        portable = is_obs_portable_dir(root)
+        needs_elev = _path_needs_elevation(target)
+        cand = ObsInstallCandidate(
+            kind="portable" if portable else "obs_dir",
+            label=f"手动选择的 OBS 目录：{root}",
+            obs_root=root,
+            plugin_target=target,
+            source_hint="用户手动指定目录",
+            is_portable=portable,
+            is_running=False,
+            needs_elevation=needs_elev,
+            is_installed=target.is_file(),
+        )
+        self._custom_candidates.insert(0, cand)
+        self._reload_candidates()
+        for idx, c in enumerate(self._candidates):
+            if str(c.plugin_target).lower() == str(target).lower():
+                self._list.setCurrentRow(idx)
+                return c
+        return cand
 
     def _on_browse_obs_dir(self) -> None:
         start_dir = str(Path(r"C:\Program Files")) if sys.platform == "win32" else str(Path.home())
@@ -217,28 +246,7 @@ class ObsPluginDialog(QDialog):
         )
         if not chosen:
             return
-        selected = Path(chosen)
-        root = infer_obs_root(selected) or selected
-        target = normalize_obs_plugin_target(selected)
-        portable = is_obs_portable_dir(root)
-        cand = ObsInstallCandidate(
-            kind="portable" if portable else "obs_dir",
-            label=f"手动选择的 OBS 目录: {root}",
-            obs_root=root,
-            plugin_target=target,
-            source_hint="用户手动指定目录",
-            is_portable=portable,
-            is_running=False,
-            needs_elevation=False,
-            is_installed=target.is_file(),
-        )
-        # Re-evaluate elevation lazily by keeping custom entry and selecting it
-        self._custom_candidates.insert(0, cand)
-        self._reload_candidates()
-        for idx, c in enumerate(self._candidates):
-            if str(c.plugin_target).lower() == str(target).lower():
-                self._list.setCurrentRow(idx)
-                break
+        self._add_custom_obs_dir(Path(chosen))
 
     def _on_reveal_plugin(self) -> None:
         src = find_built_obs_plugin_binary()
