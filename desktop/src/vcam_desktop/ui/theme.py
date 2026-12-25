@@ -17,9 +17,11 @@ from functools import lru_cache
 from pathlib import Path
 import sys
 import tempfile
+import weakref
 
 from PySide6.QtCore import Qt
-from PySide6.QtWidgets import QApplication, QProxyStyle, QStyle, QStyleFactory, QWidget
+from PySide6.QtGui import QColor, QPalette
+from PySide6.QtWidgets import QApplication, QComboBox, QMenu, QProxyStyle, QStyle, QStyleFactory, QWidget
 
 PALETTE: dict[str, str] = {
     "bg_canvas": "#090A0D",
@@ -530,6 +532,11 @@ QComboBox::down-arrow:disabled {{
     image: url("{icons['chevron_down_disabled.svg']}");
 }}
 
+QComboBoxPrivateContainer {{
+    background: transparent;
+    border: none;
+}}
+
 QComboBox QAbstractItemView {{
     background-color: {p['bg_surface']};
     color: {p['text_primary']};
@@ -547,6 +554,7 @@ QComboBox QAbstractItemView::item {{
     border-radius: 4px;
 }}
 
+QComboBox QAbstractItemView::item:hover,
 QComboBox QAbstractItemView::item:selected {{
     background-color: {p['bg_hover']};
     color: {p['text_primary']};
@@ -801,9 +809,95 @@ QMenu::item:selected {{
 
 DARK_STYLESHEET = build_dark_stylesheet()
 
+COMBO_POPUP_MAX_WIDTH = 460
+
+
+def build_dark_palette() -> QPalette:
+    """Build a complete Obsidian Minimal QPalette eliminating light system fallbacks."""
+    p = PALETTE
+    pal = QPalette()
+    pal.setColor(QPalette.ColorRole.Window, QColor(p["bg_surface"]))
+    pal.setColor(QPalette.ColorRole.WindowText, QColor(p["text_primary"]))
+    pal.setColor(QPalette.ColorRole.Base, QColor(p["bg_surface"]))
+    pal.setColor(QPalette.ColorRole.AlternateBase, QColor(p["bg_elevated"]))
+    pal.setColor(QPalette.ColorRole.ToolTipBase, QColor(p["bg_elevated"]))
+    pal.setColor(QPalette.ColorRole.ToolTipText, QColor(p["text_primary"]))
+    pal.setColor(QPalette.ColorRole.Text, QColor(p["text_primary"]))
+    pal.setColor(QPalette.ColorRole.PlaceholderText, QColor(p["text_muted"]))
+    pal.setColor(QPalette.ColorRole.Button, QColor(p["bg_elevated"]))
+    pal.setColor(QPalette.ColorRole.ButtonText, QColor(p["text_primary"]))
+    pal.setColor(QPalette.ColorRole.BrightText, QColor("#FFFFFF"))
+    pal.setColor(QPalette.ColorRole.Link, QColor(p["accent_subtle_text"]))
+    pal.setColor(QPalette.ColorRole.Highlight, QColor(p["bg_hover"]))
+    pal.setColor(QPalette.ColorRole.HighlightedText, QColor(p["text_primary"]))
+    pal.setColor(QPalette.ColorRole.Light, QColor(p["border_control"]))
+    pal.setColor(QPalette.ColorRole.Midlight, QColor(p["border_subtle"]))
+    pal.setColor(QPalette.ColorRole.Mid, QColor(p["border_subtle"]))
+    pal.setColor(QPalette.ColorRole.Dark, QColor(p["bg_canvas"]))
+    pal.setColor(QPalette.ColorRole.Shadow, QColor(p["bg_canvas"]))
+    for role in (
+        QPalette.ColorRole.WindowText,
+        QPalette.ColorRole.Text,
+        QPalette.ColorRole.ButtonText,
+        QPalette.ColorRole.HighlightedText,
+    ):
+        pal.setColor(QPalette.ColorGroup.Disabled, role, QColor(p["text_disabled"]))
+    return pal
+
+
+def sync_combo_popup_width(combo: QComboBox, *, max_width: int = COMBO_POPUP_MAX_WIDTH) -> int:
+    """Size a QComboBox popup view to fit its widest item cleanly without truncation."""
+    try:
+        view = combo.view()
+        if view is None:
+            return 0
+        fm = view.fontMetrics()
+        count = combo.count()
+        widest = max((fm.horizontalAdvance(combo.itemText(i)) for i in range(count)), default=0)
+        scrollbar_pad = 12 if count > combo.maxVisibleItems() else 0
+        target = min(widest + 34 + scrollbar_pad, max_width) if widest > 0 else 0
+        view.setMinimumWidth(max(0, target))
+        return view.minimumWidth()
+    except RuntimeError:
+        return 0
+
+
+def _configure_translucent_popup(widget: QWidget) -> None:
+    """Enable clean anti-aliased rounded corners on popup frames without white/grey halo."""
+    if widget.isVisible() or widget.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground):
+        return
+    widget.setWindowFlags(
+        widget.windowFlags()
+        | Qt.WindowType.FramelessWindowHint
+        | Qt.WindowType.NoDropShadowWindowHint
+    )
+    widget.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+
+def _install_combo_popup_autowidth(combo: QComboBox) -> None:
+    """Keep combo dropdown width synchronized as items are populated or retranslated."""
+    if combo.property("_vcam_popup_auto_width_hooked"):
+        sync_combo_popup_width(combo)
+        return
+    combo.setProperty("_vcam_popup_auto_width_hooked", True)
+    combo_ref = weakref.ref(combo)
+
+    def _on_model_changed(*_args) -> None:
+        cb = combo_ref()
+        if cb is not None:
+            sync_combo_popup_width(cb)
+
+    model = combo.model()
+    if model is not None:
+        model.rowsInserted.connect(_on_model_changed)
+        model.rowsRemoved.connect(_on_model_changed)
+        model.dataChanged.connect(_on_model_changed)
+        model.modelReset.connect(_on_model_changed)
+    sync_combo_popup_width(combo)
+
 
 class StudioProxyStyle(QProxyStyle):
-    """Cross-platform Fusion proxy style removing noisy dotted focus rects."""
+    """Cross-platform Fusion proxy style with clean dark dropdown popups and no focus dots."""
 
     def __init__(self, base_style: QStyle | str | None = None) -> None:
         if base_style is None:
@@ -815,10 +909,30 @@ class StudioProxyStyle(QProxyStyle):
             return
         super().drawPrimitive(element, option, painter, widget)
 
+    def styleHint(self, hint, option=None, widget=None, returnData=None) -> int:
+        # Disable Fusion's legacy menu-overlay QComboMenuDelegate mode so dropdowns open cleanly
+        # below the control with zero 4px top/bottom scroller gaps and full QSS item styling.
+        if hint == QStyle.StyleHint.SH_ComboBox_Popup:
+            return 0
+        return super().styleHint(hint, option, widget, returnData)
+
+    def polish(self, arg) -> None:
+        super().polish(arg)
+        if not isinstance(arg, QWidget):
+            return
+        cls_name = arg.metaObject().className()
+        if cls_name == "QComboBoxPrivateContainer" or isinstance(arg, QMenu):
+            _configure_translucent_popup(arg)
+        elif isinstance(arg, QComboBox):
+            _install_combo_popup_autowidth(arg)
+
 
 def apply_studio_theme(app: QApplication) -> None:
-    """Install StudioProxyStyle (Fusion base) and Obsidian Minimal stylesheet on QApplication."""
+    """Install Obsidian Minimal dark palette, StudioProxyStyle, and stylesheet on QApplication."""
+    # Disable legacy Win32 scroll-slide combo animation that clips translucent popup first frames
+    app.setEffectEnabled(Qt.UIEffect.UI_AnimateCombo, False)
     app.setStyle(StudioProxyStyle())
+    app.setPalette(build_dark_palette())
     app.setStyleSheet(DARK_STYLESHEET)
 
 
