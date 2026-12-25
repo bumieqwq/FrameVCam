@@ -80,6 +80,10 @@ def default_log_dir() -> Path:
     env_dir = os.environ.get("VCAM_LOG_DIR", "").strip()
     if env_dir:
         return Path(env_dir)
+    if sys.platform.startswith("linux"):
+        xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
+        base = Path(xdg_state) if xdg_state else (Path.home() / ".local" / "state")
+        return base / "FrameVCam" / "logs"
     if getattr(sys, "frozen", False):
         return Path(sys.executable).resolve().parent / "logs"
     return Path.cwd() / "logs"

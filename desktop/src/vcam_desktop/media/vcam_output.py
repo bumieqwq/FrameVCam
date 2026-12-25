@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
 import hashlib
 import os
 from pathlib import Path
@@ -13,6 +12,11 @@ import sys
 import threading
 import time
 from typing import Callable
+
+if sys.platform == "win32":
+    from ctypes import wintypes
+else:  # pragma: no cover - Windows-only types
+    wintypes = None  # type: ignore[assignment]
 
 import numpy as np
 
@@ -572,7 +576,7 @@ def ensure_mf_global_shm_via_uac(
     """R2 UAC fallback: launch short-lived elevated `vcam_mf_ctl.exe create_global_shm` to create
     pure-RAM `Global\\VCamMfShmV1` (0 SSD writes), hand off to non-admin Desktop via `on_ready()`,
     then immediately exit the elevated helper."""
-    if sys.platform != "win32":
+    if sys.platform != "win32" or wintypes is None or not hasattr(ctypes, "windll"):
         return False, "仅 Windows 11 支持 Global 纯内存通道。"
     persisted_ctl = installed_vcam_driver_dir() / "vcam_mf_ctl.exe"
     ctl = ctl_path or (persisted_ctl if persisted_ctl.is_file() else None) or find_built_vcam_mf_ctl_exe()
@@ -772,6 +776,67 @@ def backend_resolution_warning(backend: str | None, width: int, height: int) -> 
     return None
 
 
+def diagnose_linux_v4l2loopback(
+    *,
+    sys_module_dir: Path = Path("/sys/module/v4l2loopback"),
+    dev_dir: Path = Path("/dev"),
+    can_write: Callable[[Path], bool] | None = None,
+) -> tuple[str, str]:
+    """Inspect Linux v4l2loopback kernel module & `/dev/video*` readiness without spawning root commands.
+
+    Returns `(code, human_hint)` where `code` is one of:
+      - `"ready"`
+      - `"module_missing"`
+      - `"no_video_device"`
+      - `"permission_denied"`
+      - `"exclusive_caps_off"`
+    """
+    if not sys_module_dir.is_dir():
+        return (
+            "module_missing",
+            "未检测到已加载的 v4l2loopback 内核模块。\n"
+            "请先安装并加载（若开启了 UEFI Secure Boot，外部内核模块需签名注册 MOK）：\n"
+            "  Ubuntu/Debian: sudo apt install v4l2loopback-dkms v4l-utils\n"
+            "  Fedora (RPM Fusion): sudo dnf install v4l2loopback\n"
+            "  Arch Linux: sudo pacman -S v4l2loopback-dkms linux-headers\n"
+            '  加载命令: sudo modprobe v4l2loopback devices=1 exclusive_caps=1 card_label="FrameVCam"',
+        )
+
+    video_nodes = sorted(
+        p for p in dev_dir.glob("video*") if p.name[5:].isdigit()
+    ) if dev_dir.is_dir() else []
+    if not video_nodes:
+        return (
+            "no_video_device",
+            "v4l2loopback 模块已加载，但未发现 /dev/video* 设备节点。\n"
+            '请重新加载模块：sudo modprobe -r v4l2loopback && sudo modprobe v4l2loopback devices=1 exclusive_caps=1 card_label="FrameVCam"',
+        )
+
+    write_check = can_write or (lambda p: os.access(p, os.R_OK | os.W_OK))
+    if not any(write_check(node) for node in video_nodes):
+        return (
+            "permission_denied",
+            "检测到 /dev/video* 设备，但当前用户缺少读写权限。\n"
+            "请将当前用户加入 video 组后重新登录：sudo usermod -aG video $USER",
+        )
+
+    excl_param = sys_module_dir / "parameters" / "exclusive_caps"
+    if excl_param.is_file():
+        try:
+            raw = excl_param.read_text(encoding="utf-8", errors="ignore").strip()
+            tokens = [t.strip().upper() for t in raw.split(",") if t.strip()]
+            if tokens and all(t in ("0", "N", "FALSE") for t in tokens):
+                return (
+                    "exclusive_caps_off",
+                    "v4l2loopback 已加载，但未启用 exclusive_caps=1（Chrome / Firefox / Zoom 可能无法识别虚拟摄像头）。\n"
+                    '建议重载：sudo modprobe -r v4l2loopback && sudo modprobe v4l2loopback devices=1 exclusive_caps=1 card_label="FrameVCam"',
+                )
+        except OSError:
+            pass
+
+    return ("ready", "v4l2loopback 虚拟摄像头设备已就绪。")
+
+
 def build_missing_driver_help() -> str:
     if sys.platform == "darwin":
         dal_exists = MACOS_DAL_PLUGIN_PATH.exists()
@@ -791,7 +856,13 @@ def build_missing_driver_help() -> str:
             "可点击「注册 FrameVCam 独立驱动」安装自带的 FrameVCam 虚拟摄像头（推荐，免装 OBS 且零冲突），"
             "或安装 OBS Studio / UnityCapture 驱动后重试。"
         )
-    return "未检测到可用的虚拟摄像头驱动（Linux 请加载 v4l2loopback 内核模块）。"
+    code, hint = diagnose_linux_v4l2loopback()
+    if code == "ready":
+        return (
+            "Linux v4l2loopback 设备已加载但打开失败（可能正被其他应用占用或当前分辨率不受支持）。\n"
+            '可尝试关闭占用程序，或重新加载：sudo modprobe -r v4l2loopback && sudo modprobe v4l2loopback devices=1 exclusive_caps=1 card_label="FrameVCam"'
+        )
+    return hint
 
 
 class VirtualCamOutput:

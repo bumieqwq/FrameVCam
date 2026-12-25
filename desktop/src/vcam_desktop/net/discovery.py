@@ -73,6 +73,14 @@ _STRONG_VIRTUAL_KEYWORDS = (
     "vbox",
     "wsl",
     "docker",
+    "podman",
+    "virbr",
+    "waydroid",
+    "lxcbr",
+    "incusbr",
+    "cni",
+    "flannel",
+    "cilium",
     "clash",
     "mihomo",
     "meta tunnel",
@@ -106,6 +114,7 @@ _BRIDGE_VIRTUAL_KEYWORDS = (
     "bridge",
     "网桥",
     "multiplexor",
+    "br-",
 )
 
 _PHYSICAL_NAME_KEYWORDS = (
@@ -113,6 +122,12 @@ _PHYSICAL_NAME_KEYWORDS = (
     "wi-fi",
     "wifi",
     "en0",
+    "wlp",
+    "wlo",
+    "enp",
+    "ens",
+    "eno",
+    "eth",
     "无线局域网",
     "ethernet",
     "以太网",
@@ -154,6 +169,9 @@ def _classify_adapter(
         return ("virtual", True)
 
     if any(k in combined for k in _STRONG_VIRTUAL_KEYWORDS):
+        return ("virtual", True)
+
+    if low_name.startswith("veth") and not low_name.startswith("vethernet"):
         return ("virtual", True)
 
     # Exact token match for short virtual tokens ("meta", "tun", "tap") to avoid false positives
@@ -373,6 +391,63 @@ def parse_macos_ifconfig(output: str, *, include_link_local: bool = False) -> li
                     category=cat,
                 )
             )
+    return results
+
+
+def parse_linux_ip_route_default_ifaces(route_output: str) -> set[str]:
+    """Extract interface names carrying an IPv4 default route from `ip -4 route show default`."""
+    devs: set[str] = set()
+    for line in route_output.splitlines():
+        s = line.strip()
+        if not s.startswith("default "):
+            continue
+        m = re.search(r"\bdev\s+([^\s]+)", s)
+        if m:
+            devs.add(m.group(1).strip())
+    return devs
+
+
+def parse_linux_ip_addr(
+    addr_output: str,
+    *,
+    route_output: str = "",
+    include_link_local: bool = False,
+) -> list[NetworkInterface]:
+    """Parse Linux `ip -4 -o addr show up` + optional `ip -4 route show default` output."""
+    gw_ifaces = parse_linux_ip_route_default_ifaces(route_output)
+    results: list[NetworkInterface] = []
+    line_re = re.compile(r"^\d+:\s+([^\s:@]+)(?:@[^\s]+)?\s+inet\s+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)/\d+")
+    for raw in addr_output.splitlines():
+        m = line_re.match(raw.strip())
+        if not m:
+            continue
+        iface_name = m.group(1).strip()
+        ip = m.group(2).strip()
+        try:
+            ipaddress.IPv4Address(ip)
+        except ipaddress.AddressValueError:
+            continue
+        if ip.startswith("127.") or iface_name == "lo":
+            continue
+        if ip.startswith("169.254.") and not include_link_local:
+            continue
+        has_gw = iface_name in gw_ifaces
+        is_p2p = " peer " in raw
+        cat, is_virt = _classify_adapter(
+            iface_name,
+            ip,
+            has_gateway=has_gw,
+            is_tunnel_or_p2p=is_p2p,
+        )
+        results.append(
+            NetworkInterface(
+                name=iface_name,
+                ip=ip,
+                is_virtual=is_virt,
+                category=cat,
+                has_gateway=has_gw,
+            )
+        )
     return results
 
 
@@ -614,6 +689,34 @@ def _probe_os_interfaces() -> list[NetworkInterface]:
         try:
             proc = subprocess.run(["ifconfig"], capture_output=True, text=True, timeout=3.0)
             cli_ifaces = parse_macos_ifconfig(proc.stdout, include_link_local=True)
+        except Exception:
+            cli_ifaces = []
+    elif sys.platform.startswith("linux"):
+        try:
+            addr_proc = subprocess.run(
+                ["ip", "-4", "-o", "addr", "show", "up"],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+            )
+            route_out = ""
+            try:
+                rt_proc = subprocess.run(
+                    ["ip", "-4", "route", "show", "default"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3.0,
+                )
+                if rt_proc.returncode == 0:
+                    route_out = rt_proc.stdout
+            except Exception:
+                route_out = ""
+            if addr_proc.returncode == 0:
+                cli_ifaces = parse_linux_ip_addr(
+                    addr_proc.stdout,
+                    route_output=route_out,
+                    include_link_local=True,
+                )
         except Exception:
             cli_ifaces = []
     return _merge_interface_sources(qt_ifaces, cli_ifaces)

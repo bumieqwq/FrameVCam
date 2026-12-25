@@ -94,25 +94,37 @@ pub struct FfmpegApi {
 unsafe impl Send for FfmpegApi {}
 unsafe impl Sync for FfmpegApi {}
 
+#[cfg(any(test, all(not(target_os = "windows"), not(target_os = "macos"))))]
+fn matches_lib_filename_linux(name_lower: &str, stem: &str) -> bool {
+    name_lower == format!("lib{stem}.so")
+        || name_lower.starts_with(&format!("lib{stem}.so."))
+        || (name_lower.starts_with(&format!("lib{stem}-")) && name_lower.contains(".so"))
+}
+
 fn match_lib_in_dir(dir: &Path, stem: &str) -> Option<PathBuf> {
     let entries = std::fs::read_dir(dir).ok()?;
+    let mut matched: Vec<PathBuf> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_file() {
             continue;
         }
-        let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+        let Some(fname) = path.file_name() else {
+            continue;
+        };
+        let name = fname.to_string_lossy().to_ascii_lowercase();
         #[cfg(target_os = "windows")]
-        let matches = name.starts_with(&format!("{stem}-")) && name.ends_with(".dll");
+        let is_match = name.starts_with(&format!("{stem}-")) && name.ends_with(".dll");
         #[cfg(target_os = "macos")]
-        let matches = name.starts_with(&format!("lib{stem}.")) && name.ends_with(".dylib");
+        let is_match = name.starts_with(&format!("lib{stem}.")) && name.ends_with(".dylib");
         #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-        let matches = name.starts_with(&format!("lib{stem}.so"));
-        if matches {
-            return Some(path);
+        let is_match = matches_lib_filename_linux(&name, stem);
+        if is_match {
+            matched.push(path);
         }
     }
-    None
+    matched.sort();
+    matched.into_iter().next()
 }
 
 /// Locate bundled `(avutil, avcodec)` shared libraries given optional hint directories.
@@ -125,11 +137,13 @@ pub fn discover_ffmpeg_libs(hint_dirs: &[PathBuf]) -> Option<(PathBuf, PathBuf)>
     }
     dirs.extend(hint_dirs.iter().cloned());
 
-    // Also inspect executable directory & sibling av.libs / av/.dylibs (PyInstaller + venv layouts)
+    // Also inspect executable directory & sibling av.libs / _internal / av/.dylibs (PyInstaller + venv layouts)
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
             dirs.push(parent.to_path_buf());
             dirs.push(parent.join("av.libs"));
+            dirs.push(parent.join("_internal"));
+            dirs.push(parent.join("_internal").join("av.libs"));
             dirs.push(parent.join("av").join(".dylibs"));
         }
     }
@@ -137,6 +151,30 @@ pub fn discover_ffmpeg_libs(hint_dirs: &[PathBuf]) -> Option<(PathBuf, PathBuf)>
         for base in [cwd.clone(), cwd.parent().map(Path::to_path_buf).unwrap_or(cwd)] {
             dirs.push(base.join("desktop").join(".venv").join("Lib").join("site-packages").join("av.libs"));
             dirs.push(base.join(".venv").join("Lib").join("site-packages").join("av.libs"));
+            for venv_root in [base.join("desktop").join(".venv"), base.join(".venv")] {
+                let lib_dir = venv_root.join("lib");
+                if let Ok(entries) = std::fs::read_dir(&lib_dir) {
+                    for ent in entries.flatten() {
+                        let p = ent.path();
+                        if p.is_dir() {
+                            dirs.push(p.join("site-packages").join("av.libs"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        for sys_dir in [
+            "/usr/lib/x86_64-linux-gnu",
+            "/usr/lib/aarch64-linux-gnu",
+            "/usr/lib64",
+            "/usr/lib",
+            "/usr/local/lib",
+        ] {
+            dirs.push(PathBuf::from(sys_dir));
         }
     }
 
@@ -167,11 +205,38 @@ impl FfmpegApi {
         if let Some(existing) = GLOBAL_FFMPEG.get() {
             return Ok(Arc::clone(existing));
         }
-        let (avutil_path, avcodec_path) =
-            discover_ffmpeg_libs(hint_dirs).ok_or(FfmpegLoadError::NotFound)?;
-        let api = Arc::new(Self::load_from_paths(&avutil_path, &avcodec_path)?);
+        let loaded = if let Some((avutil_path, avcodec_path)) = discover_ffmpeg_libs(hint_dirs) {
+            Self::load_from_paths(&avutil_path, &avcodec_path)?
+        } else {
+            #[cfg(target_os = "linux")]
+            {
+                Self::load_from_linux_soname_fallback()?
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                return Err(FfmpegLoadError::NotFound);
+            }
+        };
+        let api = Arc::new(loaded);
         let _ = GLOBAL_FFMPEG.set(Arc::clone(&api));
         Ok(GLOBAL_FFMPEG.get().map(Arc::clone).unwrap_or(api))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn load_from_linux_soname_fallback() -> Result<Self, FfmpegLoadError> {
+        const PAIRS: &[(&str, &str)] = &[
+            ("libavutil.so.60", "libavcodec.so.62"),
+            ("libavutil.so.59", "libavcodec.so.61"),
+            ("libavutil.so.58", "libavcodec.so.60"),
+            ("libavutil.so.57", "libavcodec.so.59"),
+            ("libavutil.so", "libavcodec.so"),
+        ];
+        for (u, c) in PAIRS {
+            if let Ok(api) = Self::load_from_paths(Path::new(u), Path::new(c)) {
+                return Ok(api);
+            }
+        }
+        Err(FfmpegLoadError::NotFound)
     }
 
     pub fn load_from_paths(avutil_path: &Path, avcodec_path: &Path) -> Result<Self, FfmpegLoadError> {
@@ -248,5 +313,52 @@ impl FfmpegApi {
                 av_parser_close,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_filename_matcher_accepts_standard_and_auditwheel_hashed_sonames() {
+        assert!(matches_lib_filename_linux("libavcodec.so", "avcodec"));
+        assert!(matches_lib_filename_linux("libavcodec.so.61", "avcodec"));
+        assert!(matches_lib_filename_linux("libavcodec.so.61.19.101", "avcodec"));
+        assert!(matches_lib_filename_linux(
+            "libavcodec-a1b2c3d4.so.61.19.101",
+            "avcodec"
+        ));
+        assert!(matches_lib_filename_linux(
+            "libavutil-9f8e7d6c.so.59.39.100",
+            "avutil"
+        ));
+        assert!(!matches_lib_filename_linux("libavformat-a1b2c3d4.so.61", "avcodec"));
+        assert!(!matches_lib_filename_linux("libavcodec.a", "avcodec"));
+        assert!(!matches_lib_filename_linux("avcodec-61.dll", "avcodec"));
+    }
+
+    #[test]
+    fn discover_ffmpeg_libs_finds_pair_in_hint_dir() {
+        let dir = std::env::temp_dir().join(format!("vcam_ffmpeg_dyn_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        #[cfg(target_os = "windows")]
+        let (u_name, c_name) = ("avutil-59.dll", "avcodec-61.dll");
+        #[cfg(target_os = "macos")]
+        let (u_name, c_name) = ("libavutil.59.dylib", "libavcodec.61.dylib");
+        #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+        let (u_name, c_name) = ("libavutil-deadbeef.so.59.39.100", "libavcodec-cafebabe.so.61.19.101");
+
+        std::fs::write(dir.join(u_name), b"stub").unwrap();
+        std::fs::write(dir.join(c_name), b"stub").unwrap();
+
+        let found = discover_ffmpeg_libs(std::slice::from_ref(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (u_path, c_path) = found.expect("should discover stub avutil+avcodec pair");
+        assert_eq!(u_path.file_name().unwrap().to_string_lossy(), u_name);
+        assert_eq!(c_path.file_name().unwrap().to_string_lossy(), c_name);
     }
 }

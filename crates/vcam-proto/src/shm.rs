@@ -662,8 +662,12 @@ mod os_shm {
     const MAP_SHARED: c_int = 1;
     const MAP_FAILED: *mut c_void = (-1isize) as *mut c_void;
 
+    #[cfg_attr(target_os = "linux", link(name = "rt"))]
     extern "C" {
         fn shm_open(name: *const c_char, oflag: c_int, ...) -> c_int;
+    }
+
+    extern "C" {
         fn ftruncate(fd: c_int, length: i64) -> c_int;
         fn mmap(
             addr: *mut c_void,

@@ -66,6 +66,8 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("FrameVCam")
     app.setOrganizationName("FrameVCam")
+    if sys.platform.startswith("linux"):
+        app.setDesktopFileName("io.github.bumieqwq.FrameVCam")
     apply_studio_theme(app)
 
     window = MainWindow(telemetry_recorder=recorder)
