@@ -8,6 +8,7 @@ from PySide6.QtGui import QCloseEvent, QColor, QImage, QMouseEvent, QPainter
 from PySide6.QtWidgets import QWidget
 
 from vcam_desktop.ui.icons import load_icon
+from vcam_desktop.ui.theme import PALETTE, apply_windows_dark_titlebar
 
 
 class CleanFeedWindow(QWidget):
@@ -20,11 +21,12 @@ class CleanFeedWindow(QWidget):
 
     def __init__(self, width: int = 1280, height: int = 720, parent=None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("FrameVCam Clean Feed")
-        self.setWindowIcon(load_icon("videocam-outline", "#38BDF8", 24))
+        self.setWindowTitle("FrameVCam - 纯净输出窗口 (Clean Feed)")
+        self.setWindowIcon(load_icon("videocam-outline", PALETTE["accent"], 24))
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setMinimumSize(320, 180)
         self.resize(max(320, min(1280, width)), max(180, min(720, height)))
+        apply_windows_dark_titlebar(self)
 
         self._frame_rgb: np.ndarray | None = None
         self._qimage: QImage | None = None
@@ -54,7 +56,7 @@ class CleanFeedWindow(QWidget):
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#000000"))
+        painter.fillRect(self.rect(), QColor(PALETTE["bg_canvas"]))
         if self._qimage is not None and not self._qimage.isNull():
             iw = float(self._qimage.width())
             ih = float(self._qimage.height())

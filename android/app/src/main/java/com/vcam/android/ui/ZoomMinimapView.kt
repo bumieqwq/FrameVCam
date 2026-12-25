@@ -120,7 +120,7 @@ class ZoomMinimapView @JvmOverloads constructor(
 
     init {
         setWillNotDraw(false)
-        setBackgroundColor(Color.parseColor("#FF0F172A"))
+        setBackgroundColor(Color.parseColor("#FF111216"))
         addView(liveTextureView)
 
         liveTextureView.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
@@ -301,7 +301,6 @@ class ZoomMinimapView @JvmOverloads constructor(
         canvas.drawRect(halfStroke, halfStroke, w - halfStroke, h - halfStroke, borderPaint)
 
         val stripH = 18f * dp
-        canvas.drawRect(0f, h - stripH, w, h, shadePaint)
         val caption = when {
             isPeeking -> "1x 定位中"
             System.currentTimeMillis() < refreshHintUntilMs -> "已刷新重置"
@@ -309,6 +308,37 @@ class ZoomMinimapView @JvmOverloads constructor(
             outOfBounds -> "双击刷新1x"
             else -> "${ZoomArcDialView.formatZoomText(currentZoom)} · 双击刷新"
         }
-        canvas.drawText(caption, w * 0.5f, h - 5f * dp, labelPaint)
+        val rotNorm = (((badgeRotationDeg.toInt() % 360) + 360) % 360)
+        val textCenterOffset = (labelPaint.descent() + labelPaint.ascent()) * 0.5f
+        when (rotNorm) {
+            90 -> {
+                canvas.drawRect(0f, 0f, stripH, h, shadePaint)
+                canvas.save()
+                canvas.translate(stripH * 0.5f, h * 0.5f)
+                canvas.rotate(90f)
+                canvas.drawText(caption, 0f, -textCenterOffset, labelPaint)
+                canvas.restore()
+            }
+            270 -> {
+                canvas.drawRect(w - stripH, 0f, w, h, shadePaint)
+                canvas.save()
+                canvas.translate(w - stripH * 0.5f, h * 0.5f)
+                canvas.rotate(270f)
+                canvas.drawText(caption, 0f, -textCenterOffset, labelPaint)
+                canvas.restore()
+            }
+            180 -> {
+                canvas.drawRect(0f, 0f, w, stripH, shadePaint)
+                canvas.save()
+                canvas.translate(w * 0.5f, stripH * 0.5f)
+                canvas.rotate(180f)
+                canvas.drawText(caption, 0f, -textCenterOffset, labelPaint)
+                canvas.restore()
+            }
+            else -> {
+                canvas.drawRect(0f, h - stripH, w, h, shadePaint)
+                canvas.drawText(caption, w * 0.5f, h - stripH * 0.5f - textCenterOffset, labelPaint)
+            }
+        }
     }
 }

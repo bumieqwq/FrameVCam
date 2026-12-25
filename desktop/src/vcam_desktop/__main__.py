@@ -16,6 +16,7 @@ from vcam_desktop.media.codec_probe import probe_desktop_codecs
 from vcam_desktop.net.usb_adb import find_adb_binary
 from vcam_desktop.rust_bridge import get_rust_core, rust_enabled
 from vcam_desktop.ui.main_window import MainWindow
+from vcam_desktop.ui.theme import apply_studio_theme
 
 logger = logging.getLogger(__name__)
 
@@ -63,8 +64,9 @@ def main() -> int:
         )
 
     app = QApplication(sys.argv)
-    app.setApplicationName("VCam Desktop")
-    app.setOrganizationName("VCam")
+    app.setApplicationName("FrameVCam")
+    app.setOrganizationName("FrameVCam")
+    apply_studio_theme(app)
 
     window = MainWindow(telemetry_recorder=recorder)
     if args.smoke_test:
