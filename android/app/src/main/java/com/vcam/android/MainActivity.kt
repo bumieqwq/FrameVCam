@@ -2,8 +2,11 @@ package com.vcam.android
 
 import android.Manifest
 import android.content.Context
+import android.content.pm.ActivityInfo
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.SurfaceTexture
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -19,9 +22,13 @@ import android.view.GestureDetector
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
+import android.view.Surface
 import android.view.TextureView
 import android.view.View
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -29,7 +36,9 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import com.vcam.android.camera.Camera2StreamEngine
@@ -43,6 +52,7 @@ import com.vcam.android.databinding.ActivityMainBinding
 import com.vcam.android.net.AdaptiveBitrateController
 import com.vcam.android.net.StreamClient
 import com.vcam.android.protocol.VcamProtocol
+import com.vcam.android.ui.UiOrientationPolicy
 import com.vcam.android.ui.ZoomArcDialView
 import org.json.JSONObject
 import java.util.concurrent.atomic.AtomicInteger
@@ -74,6 +84,8 @@ class MainActivity : AppCompatActivity() {
     private var isStreaming = false
     private var cameraPreempted = false
     private var drawerExpanded = true
+    private var activeDrawerTab = 0 // 0 = Link, 1 = Video
+    private var hudHidden = false
     private var zoomDialOpen = false
     private var minimapIsLive = false
 
@@ -91,6 +103,17 @@ class MainActivity : AppCompatActivity() {
     private var manualRotationDeg = 0
     private var manualUiRotate = false
     private var currentUiIconAngle = 0f
+    private var currentDisplayRotationDeg = 0
+
+    // Keyboard orientation follow & cutout-safe inset state
+    private var keyboardEditingActive = false
+    private var imeWasShownDuringEdit = false
+    private var pendingShowImeTarget: EditText? = null
+    private var currentImeBottomPx = 0
+    private var safeTopInsetPx = 0
+    private var safeBottomInsetPx = 0
+    private var safeLeftInsetPx = 0
+    private var safeRightInsetPx = 0
 
     private var lastZoomSyncMs = 0L
     private var lastWideSnapshotMs = 0L
@@ -104,6 +127,12 @@ class MainActivity : AppCompatActivity() {
     private val autoCollapseDialRunnable = Runnable {
         if (zoomDialOpen) {
             setZoomDialOpen(false)
+        }
+    }
+
+    private val imeDismissRestoreRunnable = Runnable {
+        if (keyboardEditingActive && currentImeBottomPx == 0) {
+            exitKeyboardEditingMode(hideIme = false)
         }
     }
 
@@ -153,7 +182,12 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 val brStr = String.format("%.1fM", activeBitrateKbps / 1000.0)
-                binding.tvTelemetry.text = if (cameraPreempted) "待机" else String.format("%.1f FPS · %s", fps, brStr)
+                binding.tvTelemetry.text = if (cameraPreempted) {
+                    getString(R.string.status_standby)
+                } else {
+                    String.format("%.1f FPS · %s", fps, brStr)
+                }
+                binding.tvTelemetry.visibility = View.VISIBLE
                 positionStatusPillForOrientation(currentUiIconAngle)
                 pushStatusToPc(fps)
                 telemetryTickCount += 1
@@ -185,7 +219,7 @@ class MainActivity : AppCompatActivity() {
         val raw = result.contents ?: return@registerForActivityResult
         val parsed = VcamProtocol.parseConnectUri(raw)
         if (parsed == null) {
-            Toast.makeText(this, "无法识别二维码地址: $raw", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, getString(R.string.toast_qr_invalid, raw), Toast.LENGTH_SHORT).show()
             return@registerForActivityResult
         }
         val (host, port) = parsed
@@ -193,20 +227,23 @@ class MainActivity : AppCompatActivity() {
         binding.etPort.setText(port.toString())
         prefs.host = host
         prefs.port = port
-        Toast.makeText(this, "已扫码填入 $host:$port", Toast.LENGTH_SHORT).show()
+        Toast.makeText(this, getString(R.string.toast_qr_filled, host, port), Toast.LENGTH_SHORT).show()
         mainHandler.postDelayed({ startStreaming() }, 250L)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+        applyImmersiveSystemBars()
 
         prefs = PrefsRepository(this)
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         gyroSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+        currentDisplayRotationDeg = readCurrentDisplayRotationDeg()
 
         selectedWidth = prefs.streamWidth
         selectedHeight = prefs.streamHeight
@@ -261,6 +298,7 @@ class MainActivity : AppCompatActivity() {
             onPreviewSizeChanged = { chosenSize ->
                 runOnUiThread {
                     binding.previewSurface.setSensorOrientation(cameraEngine.sensorOrientation)
+                    binding.previewSurface.setDisplayRotation(currentDisplayRotationDeg)
                     binding.previewSurface.setBufferSize(chosenSize.width, chosenSize.height)
                 }
             },
@@ -289,7 +327,7 @@ class MainActivity : AppCompatActivity() {
                     updateSpecPillText()
                     Toast.makeText(
                         this,
-                        "该镜头系统驱动拒绝第三方高速模式，已自动切换至 ${fallbackFps} FPS 稳定推流",
+                        getString(R.string.toast_high_speed_fallback, fallbackFps),
                         Toast.LENGTH_LONG,
                     ).show()
                     if (isStreaming && !cameraPreempted && !cameraReopening) {
@@ -327,6 +365,8 @@ class MainActivity : AppCompatActivity() {
         setupListeners()
         setupMinimap()
         setupTextureView()
+        selectDrawerTab(0)
+        setStatusUi(getString(R.string.status_idle), R.color.vcam_text_muted)
         updateRotationModeUi()
         updateSpecPillText()
         setDrawerExpanded(true)
@@ -335,10 +375,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        applyImmersiveSystemBars()
         orientationTracker.enable()
         updateGyroTrackingState()
         if (cameraPreempted && hasCameraPermission()) {
-            // Auto-attempt smooth recovery when returning to foreground
             cameraEngine.reacquireCamera()
         }
     }
@@ -347,6 +387,205 @@ class MainActivity : AppCompatActivity() {
         super.onPause()
         orientationTracker.disable()
         stopGyroTracking()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            applyImmersiveSystemBars()
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        currentDisplayRotationDeg = readCurrentDisplayRotationDeg()
+        syncPreviewAspectForDisplayRotation()
+        applyCurrentUiRotation()
+        applyImmersiveSystemBars()
+
+        if (keyboardEditingActive) {
+            val target = pendingShowImeTarget
+                ?: (if (binding.etPort.hasFocus()) binding.etPort else binding.etHost)
+            pendingShowImeTarget = null
+            target.postDelayed(
+                {
+                    if (keyboardEditingActive && drawerExpanded) {
+                        target.requestFocus()
+                        showSoftKeyboard(target)
+                    }
+                },
+                70L,
+            )
+        }
+    }
+
+    // ------------------------------------------------------------------ Permanent Immersive System Bars
+    private fun applyImmersiveSystemBars() {
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+    }
+
+    private fun readCurrentDisplayRotationDeg(): Int {
+        val rot = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display?.rotation ?: Surface.ROTATION_0
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay?.rotation ?: Surface.ROTATION_0
+        }
+        return UiOrientationPolicy.surfaceRotationToDegrees(rot)
+    }
+
+    private fun syncPreviewAspectForDisplayRotation() {
+        binding.previewSurface.setDisplayRotation(currentDisplayRotationDeg)
+        if (UiOrientationPolicy.isLandscapeDisplayRotation(currentDisplayRotationDeg)) {
+            binding.previewSurface.setAspectRatio(selectedWidth, selectedHeight)
+        } else {
+            binding.previewSurface.setAspectRatio(selectedHeight, selectedWidth)
+        }
+    }
+
+    // ------------------------------------------------------------------ Keyboard Orientation Follow
+    private fun enterKeyboardEditingMode(target: EditText) {
+        if (isStreaming) return
+        mainHandler.removeCallbacks(imeDismissRestoreRunnable)
+        keyboardEditingActive = true
+        val desired = UiOrientationPolicy.resolveRequestedOrientation(
+            isStreaming = isStreaming,
+            keyboardEditingActive = true,
+            shouldRotateUi = shouldRotateUi(),
+            deviceTiltDeg = orientationTracker.deviceTiltDeg,
+        )
+        if (requestedOrientation != desired) {
+            imeWasShownDuringEdit = false
+            pendingShowImeTarget = target
+            hideSoftKeyboard()
+            requestedOrientation = desired
+        }
+    }
+
+    private fun syncActivityOrientationForKeyboard() {
+        val desired = UiOrientationPolicy.resolveRequestedOrientation(
+            isStreaming = isStreaming,
+            keyboardEditingActive = keyboardEditingActive,
+            shouldRotateUi = shouldRotateUi(),
+            deviceTiltDeg = orientationTracker.deviceTiltDeg,
+        )
+        if (requestedOrientation != desired) {
+            if (keyboardEditingActive) {
+                pendingShowImeTarget = if (binding.etPort.hasFocus()) binding.etPort else binding.etHost
+            }
+            requestedOrientation = desired
+        }
+    }
+
+    private fun exitKeyboardEditingMode(hideIme: Boolean) {
+        mainHandler.removeCallbacks(imeDismissRestoreRunnable)
+        val wasActive = keyboardEditingActive
+        keyboardEditingActive = false
+        imeWasShownDuringEdit = false
+        pendingShowImeTarget = null
+
+        if (binding.etHost.hasFocus()) binding.etHost.clearFocus()
+        if (binding.etPort.hasFocus()) binding.etPort.clearFocus()
+        if (hideIme) {
+            hideSoftKeyboard()
+        }
+        if (requestedOrientation != ActivityInfo.SCREEN_ORIENTATION_PORTRAIT) {
+            requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        } else if (wasActive) {
+            applyCurrentUiRotation()
+        }
+        mainHandler.post { applyImmersiveSystemBars() }
+    }
+
+    private fun showSoftKeyboard(view: View) {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
+    }
+
+    private fun hideSoftKeyboard() {
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(binding.root.windowToken, 0)
+    }
+
+    // ------------------------------------------------------------------ Collapsible App HUD (Clean Viewfinder)
+    private fun setHudHidden(hidden: Boolean) {
+        if (hidden == hudHidden) return
+        hudHidden = hidden
+        if (hidden) {
+            if (drawerExpanded) setDrawerExpanded(false)
+            if (zoomDialOpen) setZoomDialOpen(false)
+            animateFadeOut(binding.topBar)
+            animateFadeOut(binding.statusPill)
+            animateFadeOut(binding.bottomHudContainer)
+            binding.btnRestoreHud.visibility = View.VISIBLE
+            binding.btnRestoreHud.alpha = 0f
+            binding.btnRestoreHud.post { positionRestoreHudChip(currentUiIconAngle) }
+            binding.btnRestoreHud.animate().alpha(0.65f).setDuration(180L).start()
+        } else {
+            animateFadeOut(binding.btnRestoreHud)
+            animateFadeIn(binding.topBar)
+            animateFadeIn(binding.bottomHudContainer)
+            if (!drawerExpanded) {
+                animateFadeIn(binding.statusPill)
+                binding.statusPill.post { positionStatusPillForOrientation(currentUiIconAngle) }
+            }
+        }
+    }
+
+    private fun animateFadeOut(view: View) {
+        view.animate().cancel()
+        if (view.visibility != View.VISIBLE) return
+        view.animate().alpha(0f).setDuration(160L).withEndAction {
+            view.visibility = View.GONE
+            view.alpha = 1f
+        }.start()
+    }
+
+    private fun animateFadeIn(view: View) {
+        view.animate().cancel()
+        view.alpha = 0f
+        view.visibility = View.VISIBLE
+        view.animate().alpha(1f).setDuration(180L).start()
+    }
+
+    private fun positionRestoreHudChip(targetUiAngle: Float) {
+        val dp = resources.displayMetrics.density
+        val pw = binding.btnRestoreHud.width.toFloat()
+        val ph = binding.btnRestoreHud.height.toFloat()
+        val rootW = binding.rootContainer.width.toFloat()
+        val rootH = binding.rootContainer.height.toFloat()
+        if (pw <= 0f || ph <= 0f || rootW <= 0f || rootH <= 0f) return
+
+        val m = 10f * dp
+        val deg = ((targetUiAngle.toInt() % 360) + 360) % 360
+        val tx: Float
+        val ty: Float
+        when (deg) {
+            90 -> {
+                tx = rootW - safeRightInsetPx.coerceAtLeast(m.toInt()) - (pw + ph) * 0.5f
+                ty = safeTopInsetPx + (pw - ph) * 0.5f
+            }
+            270 -> {
+                tx = safeLeftInsetPx.coerceAtLeast(m.toInt()) + (ph - pw) * 0.5f
+                ty = rootH - safeBottomInsetPx - (pw + ph) * 0.5f
+            }
+            180 -> {
+                tx = rootW - safeRightInsetPx - pw
+                ty = rootH - safeBottomInsetPx - ph
+            }
+            else -> {
+                tx = safeLeftInsetPx.toFloat().coerceAtLeast(m)
+                ty = safeTopInsetPx.toFloat().coerceAtLeast(m)
+            }
+        }
+        binding.btnRestoreHud.pivotX = pw * 0.5f
+        binding.btnRestoreHud.pivotY = ph * 0.5f
+        binding.btnRestoreHud.translationX = tx
+        binding.btnRestoreHud.translationY = ty
+        animateShortestRotation(binding.btnRestoreHud, deg.toFloat())
     }
 
     // ------------------------------------------------------------------ Camera Preemption Recovery
@@ -362,8 +601,9 @@ class MainActivity : AppCompatActivity() {
         binding.preemptedCard.rotation = currentUiIconAngle
 
         if (isStreaming) {
-            setStatusUi(getString(R.string.status_preempted), R.drawable.ic_ms_videocam_off_outline, R.color.vcam_warn)
-            binding.tvTelemetry.text = "待机"
+            setStatusUi(getString(R.string.status_preempted), R.color.vcam_warn)
+            binding.tvTelemetry.text = getString(R.string.status_standby)
+            binding.tvTelemetry.visibility = View.VISIBLE
             pushStatusToPc(0.0)
         }
     }
@@ -372,7 +612,7 @@ class MainActivity : AppCompatActivity() {
         cameraPreempted = false
         binding.cameraPreemptedOverlay.visibility = View.GONE
         if (isStreaming) {
-            setStatusUi(getString(R.string.status_streaming), R.drawable.ic_ms_wifi, R.color.vcam_success)
+            setStatusUi(getString(R.string.status_streaming), R.color.vcam_success)
             hotReconfigureStream(selectedWidth, selectedHeight, selectedFps, activeBitrateKbps)
         }
     }
@@ -382,7 +622,7 @@ class MainActivity : AppCompatActivity() {
             ensureCameraPermission()
             return
         }
-        binding.tvPreemptedAction.text = "正在重新获取摄像头..."
+        binding.tvPreemptedAction.text = getString(R.string.preempted_reacquiring)
         cameraEngine.reacquireCamera()
     }
 
@@ -415,7 +655,7 @@ class MainActivity : AppCompatActivity() {
         )
 
         binding.previewSurface.setSensorOrientation(cameraEngine.sensorOrientation)
-        binding.previewSurface.setAspectRatio(selectedHeight, selectedWidth)
+        syncPreviewAspectForDisplayRotation()
         binding.zoomArcDial.configure(profile.zoomMin, profile.zoomMax, cameraEngine.currentZoom)
 
         rebuildSettingsPills(profile)
@@ -488,9 +728,9 @@ class MainActivity : AppCompatActivity() {
         for (c in profile.codecs) {
             if (!c.hwEncode || c.name in rejectedCodecs) continue
             val label = when (c.name) {
-                "hevc" -> "H.265 (HEVC)"
+                "hevc" -> "H.265"
                 "av1" -> "AV1"
-                else -> "H.264 (AVC)"
+                else -> "H.264"
             }
             val active = (codecMode == "manual" && selectedCodec == c.name)
             binding.llCodecPills.addView(
@@ -580,17 +820,38 @@ class MainActivity : AppCompatActivity() {
                 ),
             )
             setBackgroundResource(if (selected) R.drawable.bg_pill_selected else R.drawable.bg_pill_unselected)
-            setPadding((14 * dp).toInt(), (7 * dp).toInt(), (14 * dp).toInt(), (7 * dp).toInt())
+            setPadding((12 * dp).toInt(), (6 * dp).toInt(), (12 * dp).toInt(), (6 * dp).toInt())
             gravity = Gravity.CENTER
+            minHeight = (32 * dp).toInt()
             isClickable = true
             isFocusable = true
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply {
-                marginEnd = (8 * dp).toInt()
+                marginEnd = (6 * dp).toInt()
             }
             setOnClickListener { onClick() }
+        }
+    }
+
+    private fun selectDrawerTab(index: Int) {
+        activeDrawerTab = if (index == 1) 1 else 0
+        val isLink = activeDrawerTab == 0
+        binding.tabLinkContent.visibility = if (isLink) View.VISIBLE else View.GONE
+        binding.tabVideoContent.visibility = if (isLink) View.GONE else View.VISIBLE
+
+        binding.tabBtnLink.setBackgroundResource(if (isLink) R.drawable.bg_tab_active else 0)
+        binding.tabBtnLink.setTextColor(
+            ContextCompat.getColor(this, if (isLink) R.color.vcam_white else R.color.vcam_text_secondary),
+        )
+        binding.tabBtnVideo.setBackgroundResource(if (isLink) 0 else R.drawable.bg_tab_active)
+        binding.tabBtnVideo.setTextColor(
+            ContextCompat.getColor(this, if (isLink) R.color.vcam_text_secondary else R.color.vcam_white),
+        )
+        binding.drawerScroll.scrollTo(0, 0)
+        if (!isLink && keyboardEditingActive) {
+            exitKeyboardEditingMode(hideIme = true)
         }
     }
 
@@ -599,22 +860,23 @@ class MainActivity : AppCompatActivity() {
         binding.zoomCapsule.removeAllViews()
         zoomChipViews.clear()
         val dp = resources.displayMetrics.density
-        val minSizePx = (36 * dp).toInt()
+        val chipH = (30 * dp).toInt()
+        val chipMinW = (32 * dp).toInt()
 
         for (preset in profile.zoomPresets) {
             val tv = TextView(this).apply {
                 tag = preset
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                 gravity = Gravity.CENTER
-                minWidth = minSizePx
+                minWidth = chipMinW
                 setPadding((4 * dp).toInt(), 0, (4 * dp).toInt(), 0)
                 rotation = currentUiIconAngle
                 layoutParams = LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT,
-                    minSizePx,
+                    chipH,
                 ).apply {
-                    marginStart = (3 * dp).toInt()
-                    marginEnd = (3 * dp).toInt()
+                    marginStart = (2 * dp).toInt()
+                    marginEnd = (2 * dp).toInt()
                 }
                 setOnClickListener {
                     if (isSelectedZoom(preset)) {
@@ -637,7 +899,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshZoomCapsuleHighlight() {
         val activeColor = ContextCompat.getColor(this, R.color.vcam_accent)
-        val normalColor = ContextCompat.getColor(this, R.color.vcam_text)
+        val normalColor = ContextCompat.getColor(this, R.color.vcam_text_secondary)
         val cur = cameraEngine.currentZoom
 
         for (tv in zoomChipViews) {
@@ -812,22 +1074,57 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // ------------------------------------------------------------------ Cutout-Safe Edge & IME Insets
     private fun setupWindowInsets() {
         val dp = resources.displayMetrics.density
         ViewCompat.setOnApplyWindowInsetsListener(binding.root) { _, insets ->
+            val cutout = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
             val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-            binding.topBar.setPadding(
-                (12 * dp).toInt(),
-                bars.top + (6 * dp).toInt(),
-                (12 * dp).toInt(),
-                (6 * dp).toInt(),
-            )
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+            val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
+
+            // Honor display cutout always; also clear transient side nav bar when landscape IME is active
+            val leftBar = if (imeVisible) bars.left else 0
+            val rightBar = if (imeVisible) bars.right else 0
+            val topEdge = UiOrientationPolicy.computeCutoutSafeInset(0, cutout.top, (6 * dp).toInt())
+            val bottomEdge = UiOrientationPolicy.computeCutoutSafeInset(0, cutout.bottom, (14 * dp).toInt())
+            val leftEdge = UiOrientationPolicy.computeCutoutSafeInset(leftBar, cutout.left, (10 * dp).toInt())
+            val rightEdge = UiOrientationPolicy.computeCutoutSafeInset(rightBar, cutout.right, (10 * dp).toInt())
+
+            safeTopInsetPx = topEdge
+            safeBottomInsetPx = bottomEdge
+            safeLeftInsetPx = leftEdge
+            safeRightInsetPx = rightEdge
+            currentImeBottomPx = if (imeVisible) ime.bottom else 0
+
+            binding.topBar.setPadding(leftEdge, topEdge, rightEdge, (10 * dp).toInt())
             binding.bottomBar.setPadding(
-                (32 * dp).toInt(),
-                (14 * dp).toInt(),
-                (32 * dp).toInt(),
-                bars.bottom + (16 * dp).toInt(),
+                maxOf((32 * dp).toInt(), leftEdge + (12 * dp).toInt()),
+                (2 * dp).toInt(),
+                maxOf((32 * dp).toInt(), rightEdge + (12 * dp).toInt()),
+                bottomEdge,
             )
+
+            val drawerTop = topEdge + (54 * dp).toInt()
+            binding.drawerRotator.setInsets(drawerTop, currentImeBottomPx)
+
+            positionStatusPillForOrientation(currentUiIconAngle)
+            positionRestoreHudChip(currentUiIconAngle)
+
+            if (imeVisible) {
+                mainHandler.removeCallbacks(imeDismissRestoreRunnable)
+                if (keyboardEditingActive) {
+                    imeWasShownDuringEdit = true
+                }
+            } else {
+                if (keyboardEditingActive && imeWasShownDuringEdit) {
+                    mainHandler.removeCallbacks(imeDismissRestoreRunnable)
+                    mainHandler.postDelayed(imeDismissRestoreRunnable, 220L)
+                }
+                if (bars.top > 0 || bars.bottom > 0) {
+                    mainHandler.post { applyImmersiveSystemBars() }
+                }
+            }
             insets
         }
     }
@@ -836,7 +1133,7 @@ class MainActivity : AppCompatActivity() {
     private fun setupListeners() {
         binding.btnStreamToggle.setOnClickListener {
             if (isStreaming || streamClient.isConnected) {
-                stopStreaming("已手动断开")
+                stopStreaming(getString(R.string.status_disconnected_manual))
             } else {
                 startStreaming()
             }
@@ -846,8 +1143,46 @@ class MainActivity : AppCompatActivity() {
             setDrawerExpanded(!drawerExpanded)
         }
 
+        binding.btnHideHud.setOnClickListener {
+            setHudHidden(true)
+        }
+
+        binding.btnRestoreHud.setOnClickListener {
+            setHudHidden(false)
+        }
+
+        binding.tabBtnLink.setOnClickListener { selectDrawerTab(0) }
+        binding.tabBtnVideo.setOnClickListener { selectDrawerTab(1) }
+
+        val focusListener = View.OnFocusChangeListener { v, hasFocus ->
+            if (hasFocus && v is EditText) {
+                enterKeyboardEditingMode(v)
+            }
+        }
+        binding.etHost.onFocusChangeListener = focusListener
+        binding.etPort.onFocusChangeListener = focusListener
+        binding.etHost.setOnClickListener { enterKeyboardEditingMode(binding.etHost) }
+        binding.etPort.setOnClickListener { enterKeyboardEditingMode(binding.etPort) }
+
+        binding.etPort.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                val host = binding.etHost.text.toString().trim()
+                val port = binding.etPort.text.toString().trim().toIntOrNull()
+                if (host.isNotEmpty()) prefs.host = host
+                if (port != null && port in 1..65535) prefs.port = port
+                exitKeyboardEditingMode(hideIme = true)
+                true
+            } else {
+                false
+            }
+        }
+
         binding.drawerRotator.onOutsideTap = {
-            if (drawerExpanded) setDrawerExpanded(false)
+            if (keyboardEditingActive) {
+                exitKeyboardEditingMode(hideIme = true)
+            } else if (drawerExpanded) {
+                setDrawerExpanded(false)
+            }
         }
 
         binding.cameraPreemptedOverlay.setOnClickListener {
@@ -867,8 +1202,9 @@ class MainActivity : AppCompatActivity() {
                 ensureCameraPermission()
                 return@setOnClickListener
             }
+            exitKeyboardEditingMode(hideIme = true)
             if (isStreaming) {
-                stopStreaming("切换至扫码")
+                stopStreaming(getString(R.string.status_switched_qr))
             }
             val options = ScanOptions().apply {
                 setCaptureActivity(QrScanActivity::class.java)
@@ -895,7 +1231,7 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnTorch.setOnClickListener {
             if (!cameraEngine.hasFlash) {
-                Toast.makeText(this, "当前镜头不支持闪光灯", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, R.string.toast_no_flash, Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
             cameraEngine.setTorch(!cameraEngine.torchEnabled)
@@ -906,10 +1242,10 @@ class MainActivity : AppCompatActivity() {
         binding.btnRotMode.setOnClickListener {
             if (rotationMode == "auto") {
                 setRotationMode("manual", effectiveStreamRotation())
-                Toast.makeText(this, "方向已切换为手动挡 (${manualRotationDeg}°)", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, getString(R.string.toast_rot_manual, manualRotationDeg), Toast.LENGTH_SHORT).show()
             } else {
                 setRotationMode("auto", manualRotationDeg)
-                Toast.makeText(this, "方向已切换为自动挡 (跟随手机转动)", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, R.string.toast_rot_auto, Toast.LENGTH_SHORT).show()
             }
         }
 
@@ -945,12 +1281,17 @@ class MainActivity : AppCompatActivity() {
             },
         )
 
-        val tapDetector = GestureDetector(
+        val swipeThresholdPx = 68f * resources.displayMetrics.density
+        val tapAndSwipeDetector = GestureDetector(
             this,
             object : GestureDetector.SimpleOnGestureListener() {
                 override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
                     if (cameraPreempted) {
                         triggerReacquireCamera()
+                        return true
+                    }
+                    if (hudHidden) {
+                        setHudHidden(false)
                         return true
                     }
                     if (drawerExpanded) {
@@ -969,21 +1310,43 @@ class MainActivity : AppCompatActivity() {
                     cameraEngine.triggerTapFocus(nx, ny)
                     return true
                 }
+
+                override fun onFling(
+                    e1: MotionEvent?,
+                    e2: MotionEvent,
+                    velocityX: Float,
+                    velocityY: Float,
+                ): Boolean {
+                    if (e1 == null || drawerExpanded || zoomDialOpen || cameraPreempted) return false
+                    val dx = e2.x - e1.x
+                    val dy = e2.y - e1.y
+                    if (abs(dy) > swipeThresholdPx && abs(dy) > abs(dx) * 1.8f && abs(velocityY) > 500f) {
+                        if (dy < 0f && !hudHidden) {
+                            setHudHidden(true)
+                            return true
+                        } else if (dy > 0f && hudHidden) {
+                            setHudHidden(false)
+                            return true
+                        }
+                    }
+                    return false
+                }
             },
         )
 
         binding.previewSurface.setOnTouchListener { _, ev ->
             scaleDetector.onTouchEvent(ev)
             if (!scaleDetector.isInProgress) {
-                tapDetector.onTouchEvent(ev)
+                tapAndSwipeDetector.onTouchEvent(ev)
             }
             true
         }
     }
 
     private fun setupTextureView() {
-        binding.viewfinderHost.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+        binding.rootContainer.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             positionStatusPillForOrientation(currentUiIconAngle)
+            positionRestoreHudChip(currentUiIconAngle)
         }
         binding.statusPill.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             positionStatusPillForOrientation(currentUiIconAngle)
@@ -1012,7 +1375,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                stopStreaming("界面已切换")
+                stopStreaming(getString(R.string.status_surface_closed))
                 cameraEngine.detachPreview()
                 return true
             }
@@ -1027,11 +1390,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun applyCurrentUiRotation() {
-        val targetUiAngle = if (shouldRotateUi()) {
-            DeviceOrientationTracker.computeUiIconRotation(orientationTracker.deviceTiltDeg)
-        } else {
-            0f
-        }
+        syncActivityOrientationForKeyboard()
+
+        val targetUiAngle = UiOrientationPolicy.computeResidualUiAngle(
+            deviceTiltDeg = orientationTracker.deviceTiltDeg,
+            displayRotationDeg = currentDisplayRotationDeg,
+            shouldRotateUi = shouldRotateUi(),
+        )
         currentUiIconAngle = targetUiAngle
 
         binding.drawerRotator.setRotationAngle(targetUiAngle.toInt())
@@ -1039,7 +1404,7 @@ class MainActivity : AppCompatActivity() {
 
         val rotatableViews = buildList<View> {
             add(binding.btnTorch)
-            add(binding.llLinkMetrics)
+            add(binding.btnHideHud)
             add(binding.btnDrawerToggle)
             add(binding.btnRotMode)
             add(binding.btnBlackout)
@@ -1054,6 +1419,7 @@ class MainActivity : AppCompatActivity() {
             animateShortestRotation(view, targetUiAngle)
         }
         positionStatusPillForOrientation(targetUiAngle)
+        positionRestoreHudChip(targetUiAngle)
         binding.zoomArcDial.labelRotationDeg = targetUiAngle
         binding.zoomMinimap.setBadgeRotation(targetUiAngle)
 
@@ -1063,38 +1429,39 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Rotates the entire statusPill and anchors it cleanly to the physical top-left corner
-     * of the user's current viewing orientation with sub-pixel precision (zero clipping).
+     * Positions the unified flat obsidian telemetry strip cleanly beneath topBar in portrait
+     * and anchors it to the physical top-left of landscape orientations with cutout-safe margins.
      */
     private fun positionStatusPillForOrientation(targetUiAngle: Float) {
-        val hostW = binding.viewfinderHost.width.toFloat()
-        val hostH = binding.viewfinderHost.height.toFloat()
+        val hostW = binding.rootContainer.width.toFloat()
+        val hostH = binding.rootContainer.height.toFloat()
         val pw = binding.statusPill.width.toFloat()
         val ph = binding.statusPill.height.toFloat()
         if (hostW <= 0f || hostH <= 0f || pw <= 0f || ph <= 0f) return
 
-        val m = 12f * resources.displayMetrics.density
+        val dp = resources.displayMetrics.density
+        val m = 12f * dp
+        val topClear = (safeTopInsetPx + 50f * dp).coerceAtLeast(56f * dp)
+        val bottomClear = (safeBottomInsetPx + 126f * dp).coerceAtLeast(130f * dp)
         val deg = ((targetUiAngle.toInt() % 360) + 360) % 360
         val tx: Float
         val ty: Float
         when (deg) {
             90 -> {
-                // Physical top-left in CCW landscape is portrait top-right corner
-                tx = hostW - m - (pw + ph) * 0.5f
-                ty = m + (pw - ph) * 0.5f
+                tx = hostW - maxOf(m, safeRightInsetPx.toFloat()) - (pw + ph) * 0.5f
+                ty = topClear + (pw - ph) * 0.5f
             }
             270 -> {
-                // Physical top-left in CW landscape is portrait bottom-left corner
-                tx = m + (ph - pw) * 0.5f
-                ty = hostH - m - (pw + ph) * 0.5f
+                tx = maxOf(m, safeLeftInsetPx.toFloat()) + (ph - pw) * 0.5f
+                ty = hostH - bottomClear - (pw + ph) * 0.5f
             }
             180 -> {
-                tx = hostW - m - pw
-                ty = hostH - m - ph
+                tx = (hostW - pw) * 0.5f
+                ty = hostH - bottomClear - ph
             }
             else -> {
-                tx = m
-                ty = m
+                tx = (hostW - pw) * 0.5f
+                ty = topClear
             }
         }
         binding.statusPill.pivotX = pw * 0.5f
@@ -1235,7 +1602,7 @@ class MainActivity : AppCompatActivity() {
             resetCurrent = true,
         )
 
-        binding.previewSurface.setAspectRatio(height, width)
+        syncPreviewAspectForDisplayRotation()
         currentProfile?.let { rebuildSettingsPills(it) }
         updateSpecPillText()
 
@@ -1281,7 +1648,7 @@ class MainActivity : AppCompatActivity() {
                 currentProfile?.let { rebuildCodecPills(it) }
                 Toast.makeText(
                     this,
-                    "编码器 ${failed.uppercase()} 初始化失败，已自动回退至 H.264 稳定推流",
+                    getString(R.string.toast_codec_fallback, failed.uppercase()),
                     Toast.LENGTH_LONG,
                 ).show()
                 try {
@@ -1297,9 +1664,13 @@ class MainActivity : AppCompatActivity() {
                 } catch (_: Exception) {
                 }
             }
-            Toast.makeText(this, "切换规格失败: ${e.message}", Toast.LENGTH_LONG).show()
+            Toast.makeText(
+                this,
+                getString(R.string.toast_spec_switch_failed, e.message ?: ""),
+                Toast.LENGTH_LONG,
+            ).show()
             oldEncoder?.stop()
-            stopStreaming("编码器重配失败")
+            stopStreaming(getString(R.string.status_encoder_reconfig_failed))
         }
     }
 
@@ -1376,18 +1747,22 @@ class MainActivity : AppCompatActivity() {
             ensureCameraPermission()
             return
         }
+        exitKeyboardEditingMode(hideIme = true)
+
         val host = binding.etHost.text.toString().trim()
         val port = binding.etPort.text.toString().trim().toIntOrNull()
         if (host.isEmpty() || port == null || port !in 1..65535) {
+            if (hudHidden) setHudHidden(false)
+            selectDrawerTab(0)
             setDrawerExpanded(true)
-            Toast.makeText(this, "请输入正确的电脑 IP 和端口", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, R.string.toast_invalid_target, Toast.LENGTH_SHORT).show()
             return
         }
 
         prefs.host = host
         prefs.port = port
 
-        setStatusUi(getString(R.string.status_connecting), R.drawable.ic_ms_wifi, R.color.vcam_warn)
+        setStatusUi(getString(R.string.status_connecting), R.color.vcam_warn)
         setStreamButtonState(StreamBtnState.CONNECTING)
         binding.etHost.isEnabled = false
         binding.etPort.isEnabled = false
@@ -1406,11 +1781,12 @@ class MainActivity : AppCompatActivity() {
                 }
                 val encSurface = enc.start()
                 cameraEngine.reconfigureStreaming(selectedWidth, selectedHeight, selectedFps, encSurface)
-                setStatusUi(getString(R.string.status_streaming), R.drawable.ic_ms_wifi, R.color.vcam_success)
+                setStatusUi(getString(R.string.status_streaming), R.color.vcam_success)
             } else {
-                setStatusUi(getString(R.string.status_preempted), R.drawable.ic_ms_videocam_off_outline, R.color.vcam_warn)
+                setStatusUi(getString(R.string.status_preempted), R.color.vcam_warn)
             }
             isStreaming = true
+            exitKeyboardEditingMode(hideIme = true)
             sentFrameCounter.set(0)
             telemetryTickCount = 0
             Log.i(
@@ -1420,14 +1796,15 @@ class MainActivity : AppCompatActivity() {
             )
             setStreamButtonState(StreamBtnState.STREAMING)
             setDrawerExpanded(false)
-            binding.llLinkMetrics.visibility = View.VISIBLE
+            binding.tvLatency.visibility = View.VISIBLE
+            binding.tvLoss.visibility = View.VISIBLE
             updateLinkMetricsUi(streamClient.latestRttMs, streamClient.latestLossPct)
             updateSpecPillText()
             pushStatusToPc(0.0)
             mainHandler.removeCallbacks(telemetryRunnable)
             mainHandler.postDelayed(telemetryRunnable, 1000L)
         } catch (e: Exception) {
-            stopStreaming("启动硬件编码器失败: ${e.message}")
+            stopStreaming(getString(R.string.status_encoder_start_failed, e.message ?: ""))
         }
     }
 
@@ -1451,9 +1828,11 @@ class MainActivity : AppCompatActivity() {
         setStreamButtonState(StreamBtnState.IDLE)
         binding.etHost.isEnabled = true
         binding.etPort.isEnabled = true
-        setStatusUi(reason ?: getString(R.string.status_idle), R.drawable.ic_ms_wifi_off, R.color.vcam_text_muted)
+        setStatusUi(reason ?: getString(R.string.status_idle), R.color.vcam_text_muted)
         binding.tvTelemetry.text = ""
-        binding.llLinkMetrics.visibility = View.INVISIBLE
+        binding.tvTelemetry.visibility = View.GONE
+        binding.tvLatency.visibility = View.GONE
+        binding.tvLoss.visibility = View.GONE
         updateSpecPillText()
     }
 
@@ -1484,6 +1863,7 @@ class MainActivity : AppCompatActivity() {
             binding.tvLoss.text = "--%"
             binding.tvLoss.setTextColor(ContextCompat.getColor(this, R.color.vcam_text_muted))
         }
+        positionStatusPillForOrientation(currentUiIconAngle)
     }
 
     // ------------------------------------------------------------------ PC Remote Control Commands
@@ -1582,12 +1962,15 @@ class MainActivity : AppCompatActivity() {
 
     private fun setDrawerExpanded(expanded: Boolean) {
         drawerExpanded = expanded
+        if (!expanded && keyboardEditingActive) {
+            exitKeyboardEditingMode(hideIme = true)
+        }
         binding.drawerRotator.visibility = if (expanded) View.VISIBLE else View.GONE
-        binding.statusPill.visibility = if (expanded) View.GONE else View.VISIBLE
+        binding.statusPill.visibility = if (expanded || hudHidden) View.GONE else View.VISIBLE
         binding.ivDrawerArrow.setImageResource(
             if (expanded) R.drawable.ic_ms_keyboard_arrow_up else R.drawable.ic_ms_keyboard_arrow_down,
         )
-        if (!expanded) {
+        if (!expanded && !hudHidden) {
             binding.statusPill.post { positionStatusPillForOrientation(currentUiIconAngle) }
         }
         if (expanded && zoomDialOpen) {
@@ -1617,14 +2000,13 @@ class MainActivity : AppCompatActivity() {
         val tagLp = binding.tvTransportTag.layoutParams as LinearLayout.LayoutParams
         val arrowLp = binding.ivDrawerArrow.layoutParams as LinearLayout.LayoutParams
         if (isLandscapeUi) {
-            // Compact vertical Cinema HUD micro-badge (fits completely inside 56dp fixed topBarRow with zero text clipping)
             binding.btnDrawerToggle.orientation = LinearLayout.VERTICAL
-            binding.btnDrawerToggle.setPadding((8 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (3 * dp).toInt())
-            binding.tvTransportTag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.5f)
+            binding.btnDrawerToggle.setPadding((7 * dp).toInt(), (4 * dp).toInt(), (7 * dp).toInt(), (3 * dp).toInt())
+            binding.tvTransportTag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 8f)
             tagLp.marginEnd = 0
             tagLp.bottomMargin = (1 * dp).toInt()
             binding.tvSpecPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-            binding.tvSpecPill.text = "$label\n${selectedFps}f"
+            binding.tvSpecPill.text = "$label · ${selectedFps}f"
             arrowLp.marginStart = 0
             arrowLp.width = (12 * dp).toInt()
             arrowLp.height = (12 * dp).toInt()
@@ -1632,13 +2014,13 @@ class MainActivity : AppCompatActivity() {
             binding.btnDrawerToggle.orientation = LinearLayout.HORIZONTAL
             binding.btnDrawerToggle.setPadding((10 * dp).toInt(), (4 * dp).toInt(), (8 * dp).toInt(), (4 * dp).toInt())
             binding.tvTransportTag.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-            tagLp.marginEnd = (5 * dp).toInt()
+            tagLp.marginEnd = (6 * dp).toInt()
             tagLp.bottomMargin = 0
             binding.tvSpecPill.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             binding.tvSpecPill.text = "$label · ${selectedFps}f"
-            arrowLp.marginStart = (2 * dp).toInt()
-            arrowLp.width = (16 * dp).toInt()
-            arrowLp.height = (16 * dp).toInt()
+            arrowLp.marginStart = (3 * dp).toInt()
+            arrowLp.width = (15 * dp).toInt()
+            arrowLp.height = (15 * dp).toInt()
         }
         binding.tvTransportTag.layoutParams = tagLp
         binding.ivDrawerArrow.layoutParams = arrowLp
@@ -1657,14 +2039,16 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun setStatusUi(text: String, iconRes: Int, tintRes: Int) {
+    private fun setStatusUi(text: String, dotColorRes: Int) {
         binding.tvStatus.text = text
-        binding.ivStatusIcon.setImageResource(iconRes)
-        binding.ivStatusIcon.setColorFilter(ContextCompat.getColor(this, tintRes))
+        val tint = ColorStateList.valueOf(ContextCompat.getColor(this, dotColorRes))
+        binding.vStatusDot.backgroundTintList = tint
+        binding.vRestoreDot.backgroundTintList = tint
         binding.statusPill.post { positionStatusPillForOrientation(currentUiIconAngle) }
     }
 
     private fun enterBlackoutMode() {
+        exitKeyboardEditingMode(hideIme = true)
         val lp = window.attributes
         savedBrightness = lp.screenBrightness
         lp.screenBrightness = 0.01f
@@ -1677,6 +2061,7 @@ class MainActivity : AppCompatActivity() {
         lp.screenBrightness = savedBrightness
         window.attributes = lp
         binding.blackoutOverlay.visibility = View.GONE
+        applyImmersiveSystemBars()
     }
 
     private fun hasCameraPermission(): Boolean {
@@ -1700,6 +2085,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        mainHandler.removeCallbacksAndMessages(null)
         orientationTracker.disable()
         stopGyroTracking()
         stopStreaming()
