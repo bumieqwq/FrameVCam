@@ -141,7 +141,7 @@ fn spawn_shm_worker(
     stop: Arc<AtomicBool>,
     last_width: Arc<AtomicU32>,
     last_height: Arc<AtomicU32>,
-) -> JoinHandle<()> {
+) -> Option<JoinHandle<()>> {
     thread::Builder::new()
         .name("vcam-obs-shm-reader".to_string())
         .spawn(move || {
@@ -160,7 +160,7 @@ fn spawn_shm_worker(
 
             while !stop.load(Ordering::Acquire) {
                 if channel_dirty.swap(false, Ordering::AcqRel) || reader.is_none() {
-                    let wanted = channel.lock().unwrap().clone();
+                    let wanted = channel.lock().unwrap_or_else(|e| e.into_inner()).clone();
                     if wanted != active_channel || reader.is_none() {
                         active_channel = wanted;
                         last_seq = 0;
@@ -215,7 +215,7 @@ fn spawn_shm_worker(
                 }
             }
         })
-        .expect("spawn vcam-obs shm reader thread")
+        .ok()
 }
 
 // ---------------------------------------------------------------------------
@@ -288,7 +288,7 @@ unsafe extern "C" fn vcam_source_create(
         stop,
         last_width,
         last_height,
-        worker: Some(worker),
+        worker,
     });
     Box::into_raw(ctx) as *mut c_void
 }
@@ -299,7 +299,7 @@ unsafe extern "C" fn vcam_source_update(data: *mut c_void, settings: *mut c_void
     }
     let ctx = &mut *(data as *mut VcamSourceContext);
     let new_ch = read_channel_from_settings(settings);
-    let mut guard = ctx.channel.lock().unwrap();
+    let mut guard = ctx.channel.lock().unwrap_or_else(|e| e.into_inner());
     if *guard != new_ch {
         *guard = new_ch;
         ctx.channel_dirty.store(true, Ordering::Release);
@@ -576,6 +576,35 @@ mod tests {
         // 5. Clean shutdown (must join thread cleanly without deadlock)
         unsafe {
             destroy_fn(ctx);
+        }
+
+        // 6. 50-cycle rapid create -> concurrent channel update -> destroy storm (zero panics / thread leaks)
+        let update_fn = {
+            let st = MOCK_STATE.get().unwrap().lock().unwrap();
+            st.registered_info.as_ref().unwrap().update.unwrap()
+        };
+        let mut frame720 = vec![0x66u8; 1280 * 720 * 3 / 2];
+        for i in 0..50u64 {
+            frame720[0] = ((i * 11 + 3) & 0xFF) as u8;
+            let _ = writer.write_frame(
+                &frame720,
+                1280,
+                720,
+                60,
+                1,
+                ShmPixelFormat::Nv12,
+                0,
+                false,
+                (i + 10) * 16_666_666,
+            );
+            let c = unsafe { create_fn(dummy_settings, dummy_source) };
+            assert!(!c.is_null());
+            unsafe {
+                update_fn(c, dummy_settings);
+                let _ = get_w(c);
+                let _ = get_h(c);
+                destroy_fn(c);
+            }
         }
     }
 }

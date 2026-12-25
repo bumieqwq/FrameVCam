@@ -11,11 +11,22 @@
 #include <wrl/implements.h>
 
 #include <atomic>
+#include <memory>
 #include <mutex>
 
 #include "media_stream.h"
 
 namespace vcam_mf {
+
+class FrameVCamMediaSource;
+
+// Thread-safe lifetime gate preventing FrameVCamMediaStream::GetMediaSource from
+// resurrecting a dying FrameVCamMediaSource whose COM refcount has already reached 0.
+struct SourceLifetimeGate {
+    std::mutex mutex;
+    FrameVCamMediaSource* source = nullptr;
+    bool alive = false;
+};
 
 class FrameVCamMediaSource final
     : public Microsoft::WRL::RuntimeClass<
@@ -25,8 +36,17 @@ class FrameVCamMediaSource final
           IKsControl,
           IMFSampleAllocatorControl> {
 public:
+    using BaseClass = Microsoft::WRL::RuntimeClass<
+        Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+        Microsoft::WRL::ChainInterfaces<IMFMediaSourceEx, IMFMediaSource, IMFMediaEventGenerator>,
+        IMFGetService,
+        IKsControl,
+        IMFSampleAllocatorControl>;
+
     FrameVCamMediaSource();
     ~FrameVCamMediaSource() override;
+
+    STDMETHOD_(ULONG, Release)() override;
 
     HRESULT Initialize(IMFAttributes* pActivatorAttrs);
 
@@ -63,6 +83,7 @@ public:
 
 private:
     std::mutex m_lock;
+    std::shared_ptr<SourceLifetimeGate> m_lifeGate;
     std::atomic<bool> m_shutdown{ false };
     bool m_streamSelected = false;
     bool m_hasProvidedAllocator = false;
