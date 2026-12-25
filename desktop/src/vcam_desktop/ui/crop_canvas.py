@@ -8,6 +8,7 @@ from PySide6.QtGui import QBrush, QColor, QFont, QImage, QMouseEvent, QPainter, 
 from PySide6.QtWidgets import QWidget
 
 from vcam_desktop.media.pipeline import MIN_CROP_FRACTION, CropRect
+from vcam_desktop.ui.i18n import normalize_lang, tr
 from vcam_desktop.ui.icons import load_pixmap
 from vcam_desktop.ui.theme import PALETTE, RADIUS
 
@@ -46,6 +47,7 @@ class CropCanvas(QWidget):
         self._pending_maximize_crop: bool = False
 
         # Optional minimal Theater Mode HUD overlay (top-right inside canvas)
+        self._lang: str = "zh"
         self._hud_visible: bool = False
         self._hud_text: str = ""
         self._hud_level: str = "idle"
@@ -115,6 +117,10 @@ class CropCanvas(QWidget):
         self._preview_output_only = enabled
         self._drag_mode = None
         self.setCursor(Qt.CursorShape.ArrowCursor)
+        self.update()
+
+    def set_language(self, lang: str) -> None:
+        self._lang = normalize_lang(lang)
         self.update()
 
     def set_hud_overlay(self, visible: bool, text: str = "", level: str = "idle") -> None:
@@ -403,7 +409,12 @@ class CropCanvas(QWidget):
                 self._last_badge_rect = self._paint_badge(
                     painter,
                     QPointF(self._image_rect.left() + 8, self._image_rect.top() + 8),
-                    f"输出预览 {self._out_target_size[0]}x{self._out_target_size[1]}",
+                    tr(
+                        "canvas.badge_output",
+                        self._lang,
+                        w=self._out_target_size[0],
+                        h=self._out_target_size[1],
+                    ),
                     bg=QColor(PALETTE["live_bg"]),
                     border=QColor(PALETTE["live_border"]),
                     fg=QColor(PALETTE["live_text"]),
@@ -458,7 +469,7 @@ class CropCanvas(QWidget):
         painter.drawText(
             QRectF(20, cy + 4, self.width() - 40, 26),
             Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
-            "等待手机画面接入",
+            tr("canvas.empty_title", self._lang),
         )
 
         painter.setPen(QColor(PALETTE["text_muted"]))
@@ -468,7 +479,7 @@ class CropCanvas(QWidget):
         painter.drawText(
             QRectF(20, cy + 32, self.width() - 40, 44),
             Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
-            "点击顶部「启动监听」，在手机端输入地址或扫码连接\n也可在右侧「高级」页点击「本地模拟推流」测试裁剪框",
+            tr("canvas.empty_sub", self._lang),
         )
 
     def _paint_crop_overlay(self, painter: QPainter, img_rect: QRectF) -> None:
@@ -511,7 +522,7 @@ class CropCanvas(QWidget):
             x0, y0, x1, y1 = self._crop.to_pixel_box(src_w, src_h)
             cw, ch = x1 - x0, y1 - y0
             low_res = cw < self._out_target_size[0] * 0.5 or ch < self._out_target_size[1] * 0.5
-            label = f"选框 {cw}x{ch}px" + (" · 偏小" if low_res else "")
+            label = tr("canvas.badge_crop_small" if low_res else "canvas.badge_crop", self._lang, w=cw, h=ch)
             if low_res:
                 bg = QColor(PALETTE["warn_bg"])
                 bd = QColor(PALETTE["warn_border"])

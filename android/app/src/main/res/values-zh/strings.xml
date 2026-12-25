@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">FrameVCam</string>
+    <string name="hint_ip">电脑 IP，如 192.168.1.10</string>
+    <string name="hint_port">端口</string>
+    <string name="status_idle">未连接</string>
+    <string name="status_connecting">连接中...</string>
+    <string name="status_streaming">推流中</string>
+    <string name="status_preempted">摄像头被占用</string>
+    <string name="scan_prompt">对准电脑端 FrameVCam 二维码</string>
+    <string name="blackout_hint">黑屏省电推流中，双击退出</string>
+    <string name="perm_camera_required">需要摄像头权限以采集画面和扫码</string>
+    <string name="label_resolution">分辨率</string>
+    <string name="label_fps">帧率</string>
+    <string name="label_bitrate">码率</string>
+    <string name="label_transport">协议</string>
+    <string name="label_codec">编码</string>
+    <string name="label_rotation">方向</string>
+    <string name="label_connection">连接</string>
+    <string name="codec_auto">自动</string>
+    <string name="rot_auto">自动</string>
+    <string name="rot_manual">手动</string>
+    <string name="rot_manual_ui_follow">UI 跟随 · 开</string>
+    <string name="rot_manual_ui_lock">UI 跟随 · 关</string>
+    <string name="transport_auto">自动</string>
+    <string name="transport_udp">UDP</string>
+    <string name="transport_tcp">TCP</string>
+    <string name="bitrate_auto">自动</string>
+    <string name="preempted_title">摄像头被其他应用占用</string>
+    <string name="preempted_subtitle">保持连接并输出待机画面</string>
+    <string name="preempted_action">轻触重新获取摄像头</string>
+</resources>
