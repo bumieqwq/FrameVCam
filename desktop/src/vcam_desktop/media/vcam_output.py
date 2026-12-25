@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -55,6 +56,27 @@ def find_built_vcam_driver_dll() -> Path | None:
     return None
 
 
+def find_built_vcam_driver_dll_32() -> Path | None:
+    """Locate compiled 32-bit WOW64 `vcam_virtualcam32.dll` in bundled or Cargo build directories."""
+    if sys.platform != "win32":
+        return None
+    rel_paths = [
+        Path("vcam_desktop") / "vendor" / "vcam_driver" / "vcam_virtualcam32.dll",
+        Path("vendor") / "vcam_driver" / "vcam_virtualcam32.dll",
+        Path("drivers") / "vcam_virtualcam32.dll",
+        Path("target") / "release" / "vcam_virtualcam32.dll",
+        Path("target") / "i686-pc-windows-msvc" / "release" / "vcam_virtualcam64.dll",
+        Path("target") / "debug" / "vcam_virtualcam32.dll",
+        Path("target") / "i686-pc-windows-msvc" / "debug" / "vcam_virtualcam64.dll",
+    ]
+    for root in _repo_root_candidates():
+        for rel in rel_paths:
+            cand = root / rel
+            if cand.is_file():
+                return cand
+    return None
+
+
 def installed_vcam_driver_dir() -> Path:
     """Return persistent system-readable driver directory (`%ProgramData%\\FrameVCam\\drivers`)."""
     prog_data = Path(os.environ.get("ProgramData", r"C:\ProgramData"))
@@ -62,7 +84,7 @@ def installed_vcam_driver_dir() -> Path:
 
 
 def get_registered_vcam_driver_path() -> Path | None:
-    """Return the registered `InprocServer32` DLL path for FrameVCam DirectShow driver, or None."""
+    """Return the registered 64-bit `InprocServer32` DLL path for FrameVCam DirectShow driver, or None."""
     if sys.platform != "win32":
         return None
     try:
@@ -80,66 +102,178 @@ def get_registered_vcam_driver_path() -> Path | None:
     return None
 
 
+def get_registered_vcam_driver_path_32() -> Path | None:
+    """Return the registered 32-bit WOW64 `InprocServer32` DLL path for FrameVCam DirectShow driver, or None."""
+    if sys.platform != "win32":
+        return None
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_LOCAL_MACHINE,
+            rf"SOFTWARE\Classes\WOW6432Node\CLSID\{VCAM_DSHOW_CLSID}\InprocServer32",
+        ) as key:
+            val, _ = winreg.QueryValueEx(key, "")
+            if isinstance(val, str) and val.strip():
+                return Path(val.strip().strip('"'))
+    except OSError:
+        return None
+    return None
+
+
 def is_vcam_native_driver_registered() -> bool:
-    """Return True if FrameVCam DirectShow CLSID is registered AND its backing DLL exists on disk."""
+    """Return True if FrameVCam 64-bit DirectShow CLSID is registered AND its backing DLL exists on disk."""
     if sys.platform != "win32":
         return False
     reg_path = get_registered_vcam_driver_path()
     return reg_path is not None and reg_path.is_file()
 
 
+def is_vcam_native_driver_32_registered() -> bool:
+    """Return True if FrameVCam 32-bit WOW64 DirectShow CLSID is registered AND its backing DLL exists."""
+    if sys.platform != "win32":
+        return False
+    reg_path = get_registered_vcam_driver_path_32()
+    return reg_path is not None and reg_path.is_file()
+
+
+def _system_regsvr32(arch: str) -> str:
+    windir = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+    if arch == "32":
+        cand = windir / "SysWOW64" / "regsvr32.exe"
+        if cand.is_file():
+            return str(cand)
+    cand64 = windir / "System32" / "regsvr32.exe"
+    return str(cand64) if cand64.is_file() else "regsvr32.exe"
+
+
+def _file_sha256_bytes(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(262144):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _stage_dll_file(src: Path, dst: Path) -> None:
+    """Copy a driver DLL into place, tolerating in-use Windows DLL locks via in-place rename."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    for old in dst.parent.glob(f"{dst.name}.old.*"):
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    if dst.is_file():
+        if _file_sha256_bytes(src) == _file_sha256_bytes(dst):
+            return
+        try:
+            shutil.copy2(src, dst)
+            return
+        except OSError:
+            backup = dst.with_name(f"{dst.name}.old.{time.time_ns()}")
+            dst.rename(backup)
+    shutil.copy2(src, dst)
+
+
+_PS_STAGE_DLL_HELPER = """\
+function Stage-Dll([string]$src, [string]$dst) {
+    $dir = Split-Path -Parent $dst
+    $leaf = Split-Path -Leaf $dst
+    Get-ChildItem -LiteralPath $dir -Filter ($leaf + '.old.*') -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    if (Test-Path -LiteralPath $dst) {
+        $hSrc = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash
+        $hDst = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash
+        if ($hSrc -eq $hDst) { return }
+        try {
+            Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop
+            Unblock-File -LiteralPath $dst -ErrorAction SilentlyContinue
+            return
+        } catch {
+            $bak = "$dst.old.$([DateTime]::UtcNow.Ticks)"
+            Move-Item -LiteralPath $dst -Destination $bak -Force -ErrorAction Stop
+        }
+    }
+    Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop
+    Unblock-File -LiteralPath $dst -ErrorAction SilentlyContinue
+}"""
+
+
 def register_vcam_native_driver(
     dll_path: Path | None = None,
     *,
+    dll_path_32: Path | None = None,
     elevated: bool = True,
     persist_to_programdata: bool = True,
 ) -> tuple[bool, str]:
-    """Deploy `vcam_virtualcam64.dll` to `%ProgramData%\\FrameVCam\\drivers` and register via `regsvr32`."""
+    """Deploy `vcam_virtualcam64.dll` (and 32-bit WOW64 `vcam_virtualcam32.dll` if present)
+    to `%ProgramData%\\FrameVCam\\drivers` and register both via `regsvr32` in a single UAC prompt."""
     if sys.platform != "win32":
         return False, "独立 DirectShow 虚拟摄像头驱动仅支持 Windows 平台。"
-    dll = dll_path or find_built_vcam_driver_dll()
-    if dll is None or not dll.is_file():
+    dll64 = dll_path or find_built_vcam_driver_dll()
+    if dll64 is None or not dll64.is_file():
         return False, "未找到 vcam_virtualcam64.dll，请先构建 crates/vcam-vcam-dshow。"
+    dll32 = dll_path_32 if dll_path_32 is not None else find_built_vcam_driver_dll_32()
+    if dll32 is not None and not dll32.is_file():
+        dll32 = None
 
-    target_dll = (installed_vcam_driver_dir() / dll.name) if persist_to_programdata else dll
+    drv_dir = installed_vcam_driver_dir()
+    target64 = (drv_dir / "vcam_virtualcam64.dll") if persist_to_programdata else dll64
+    target32 = ((drv_dir / "vcam_virtualcam32.dll") if persist_to_programdata else dll32) if dll32 else None
+    reg64 = _system_regsvr32("64")
+    reg32 = _system_regsvr32("32")
+
     if elevated:
-        copy_block = ""
-        if target_dll.resolve() != dll.resolve():
-            copy_block = (
-                f"New-Item -ItemType Directory -Force -Path {_ps_quote(str(target_dll.parent))} | Out-Null; "
-                f"Copy-Item -LiteralPath {_ps_quote(str(dll))} -Destination {_ps_quote(str(target_dll))} -Force; "
-                f"Unblock-File -LiteralPath {_ps_quote(str(target_dll))} -ErrorAction SilentlyContinue; "
-                f"icacls {_ps_quote(str(target_dll.parent))} /grant '*S-1-5-19:(OI)(CI)RX' '*S-1-5-32-545:(OI)(CI)RX' '*S-1-15-2-1:(OI)(CI)RX' /Q | Out-Null; "
+        steps = ["$ErrorActionPreference = 'Stop'", _PS_STAGE_DLL_HELPER]
+        if persist_to_programdata:
+            steps.append(f"New-Item -ItemType Directory -Force -Path {_ps_quote(str(drv_dir))} | Out-Null")
+        if target64.resolve() != dll64.resolve():
+            steps.append(f"Stage-Dll {_ps_quote(str(dll64))} {_ps_quote(str(target64))}")
+        if dll32 is not None and target32 is not None and target32.resolve() != dll32.resolve():
+            steps.append(f"Stage-Dll {_ps_quote(str(dll32))} {_ps_quote(str(target32))}")
+        if persist_to_programdata:
+            steps.append(
+                f"icacls {_ps_quote(str(drv_dir))} /grant '*S-1-5-19:(OI)(CI)RX' '*S-1-5-32-545:(OI)(CI)RX' '*S-1-15-2-1:(OI)(CI)RX' /Q | Out-Null"
             )
-        ps = (
-            "$ErrorActionPreference = 'Stop'; "
-            f"{copy_block}"
-            f"$p = Start-Process -FilePath 'regsvr32.exe' -ArgumentList @('/s', {_ps_quote(str(target_dll))}) -Wait -PassThru; "
-            "exit $p.ExitCode"
+        steps.append(
+            f"$p64 = Start-Process -FilePath {_ps_quote(reg64)} -ArgumentList @('/s', {_ps_quote(str(target64))}) -Wait -PassThru"
         )
-        ok, code = _run_elevated_powershell(ps)
+        steps.append("if ($p64.ExitCode -ne 0) { exit $p64.ExitCode }")
+        if target32 is not None:
+            steps.append(
+                f"$p32 = Start-Process -FilePath {_ps_quote(reg32)} -ArgumentList @('/s', {_ps_quote(str(target32))}) -Wait -PassThru"
+            )
+            steps.append("if ($p32.ExitCode -ne 0) { exit $p32.ExitCode }")
+        steps.append("exit 0")
+
+        ok, code = _run_elevated_powershell("\n".join(steps))
         if ok and is_vcam_native_driver_registered():
+            arch_note = "64 位 + 32 位双架构" if (target32 is not None and is_vcam_native_driver_32_registered()) else "64 位"
             return (
                 True,
-                f"已成功注册 FrameVCam 独立虚拟摄像头驱动（{target_dll}）。\n"
+                f"已成功注册 FrameVCam 独立虚拟摄像头驱动（{arch_note}，位于 {target64.parent}）。\n"
                 "现在可在浏览器（Chrome/Edge）、微信、QQ、会议软件与 OBS 中选择「FrameVCam」。",
             )
         return (
             False,
-            f"管理员注册未完成（退出码 {code}，可能取消了 UAC 或旧驱动正被其他软件占用）。\n"
-            f"请关闭正在使用虚拟摄像头的软件后重试，或以管理员身份运行 regsvr32 \"{dll}\"。",
+            f"管理员注册未完成（退出码 {code}，可能取消了 UAC 或系统策略拦截）。\n"
+            f"请重试或以管理员身份运行 regsvr32 \"{dll64}\"。",
         )
 
-    if target_dll.resolve() != dll.resolve():
+    if target64.resolve() != dll64.resolve():
         try:
-            target_dll.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(dll, target_dll)
+            _stage_dll_file(dll64, target64)
+            if dll32 is not None and target32 is not None:
+                _stage_dll_file(dll32, target32)
         except OSError as exc:
-            return False, f"复制驱动到 {target_dll} 失败：{exc}"
-    proc = subprocess.run(["regsvr32.exe", "/s", str(target_dll)], check=False)
-    if proc.returncode == 0:
-        return True, f"已注册 {VCAM_DEVICE_DISPLAY_NAME} 虚拟摄像头驱动 ({target_dll})。"
-    return False, f"regsvr32 注册失败 (exit={proc.returncode})，需要管理员权限。"
+            return False, f"复制驱动到 {target64.parent} 失败：{exc}"
+    proc64 = subprocess.run([reg64, "/s", str(target64)], check=False)
+    if proc64.returncode != 0:
+        return False, f"64 位 regsvr32 注册失败 (exit={proc64.returncode})，需要管理员权限。"
+    if target32 is not None:
+        proc32 = subprocess.run([reg32, "/s", str(target32)], check=False)
+        if proc32.returncode != 0:
+            return False, f"32 位 WOW64 regsvr32 注册失败 (exit={proc32.returncode})。"
+    return True, f"已注册 {VCAM_DEVICE_DISPLAY_NAME} 虚拟摄像头驱动 ({target64})。"
 
 
 def unregister_vcam_native_driver(
@@ -147,38 +281,64 @@ def unregister_vcam_native_driver(
     *,
     elevated: bool = True,
 ) -> tuple[bool, str]:
-    """Unregister `vcam_virtualcam64.dll` via `regsvr32 /u` and clean up `%ProgramData%\\FrameVCam\\drivers`."""
+    """Unregister both 64-bit and 32-bit WOW64 `FrameVCam` drivers and clean up `%ProgramData%\\FrameVCam\\drivers`."""
     if sys.platform != "win32":
         return False, "独立 DirectShow 虚拟摄像头驱动仅支持 Windows 平台。"
-    reg_dll = get_registered_vcam_driver_path()
-    dll = dll_path or (reg_dll if reg_dll is not None and reg_dll.is_file() else None) or find_built_vcam_driver_dll()
-    if dll is None or not dll.is_file():
-        return False, "未找到已注册的 vcam_virtualcam64.dll。"
+    reg64_path = get_registered_vcam_driver_path()
+    reg32_path = get_registered_vcam_driver_path_32()
+    dll64 = dll_path or (reg64_path if reg64_path is not None and reg64_path.is_file() else None) or find_built_vcam_driver_dll()
+    dll32 = (reg32_path if reg32_path is not None and reg32_path.is_file() else None) or find_built_vcam_driver_dll_32()
+    if (dll64 is None or not dll64.is_file()) and (dll32 is None or not dll32.is_file()):
+        return False, "未找到已注册的 vcam_virtualcam64.dll / vcam_virtualcam32.dll。"
 
     persisted_dir = installed_vcam_driver_dir()
-    persisted_dll = persisted_dir / "vcam_virtualcam64.dll"
+    persisted64 = persisted_dir / "vcam_virtualcam64.dll"
+    persisted32 = persisted_dir / "vcam_virtualcam32.dll"
+    reg64 = _system_regsvr32("64")
+    reg32 = _system_regsvr32("32")
+
     if elevated:
-        ps = (
-            "$ErrorActionPreference = 'Continue'; "
-            f"$p = Start-Process -FilePath 'regsvr32.exe' -ArgumentList @('/u', '/s', {_ps_quote(str(dll))}) -Wait -PassThru; "
-            f"if (Test-Path -LiteralPath {_ps_quote(str(persisted_dll))}) {{ Remove-Item -LiteralPath {_ps_quote(str(persisted_dll))} -Force -ErrorAction SilentlyContinue }}; "
-            f"if ((Test-Path -LiteralPath {_ps_quote(str(persisted_dir))}) -and @(Get-ChildItem -LiteralPath {_ps_quote(str(persisted_dir))} -ErrorAction SilentlyContinue).Count -eq 0) {{ Remove-Item -LiteralPath {_ps_quote(str(persisted_dir))} -Force -ErrorAction SilentlyContinue }}; "
-            "exit $p.ExitCode"
+        steps = ["$ErrorActionPreference = 'Continue'", "$rc = 0"]
+        if dll64 is not None and dll64.is_file():
+            steps.append(
+                f"$p64 = Start-Process -FilePath {_ps_quote(reg64)} -ArgumentList @('/u', '/s', {_ps_quote(str(dll64))}) -Wait -PassThru; if ($p64.ExitCode -ne 0) {{ $rc = $p64.ExitCode }}"
+            )
+        if dll32 is not None and dll32.is_file():
+            steps.append(
+                f"$p32 = Start-Process -FilePath {_ps_quote(reg32)} -ArgumentList @('/u', '/s', {_ps_quote(str(dll32))}) -Wait -PassThru; if ($p32.ExitCode -ne 0 -and $rc -eq 0) {{ $rc = $p32.ExitCode }}"
+            )
+        for p in (persisted64, persisted32):
+            steps.append(
+                f"if (Test-Path -LiteralPath {_ps_quote(str(p))}) {{ Remove-Item -LiteralPath {_ps_quote(str(p))} -Force -ErrorAction SilentlyContinue }}"
+            )
+            steps.append(
+                f"Get-ChildItem -LiteralPath {_ps_quote(str(persisted_dir))} -Filter {_ps_quote(p.name + '.old.*')} -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue"
+            )
+        steps.append(
+            f"if ((Test-Path -LiteralPath {_ps_quote(str(persisted_dir))}) -and @(Get-ChildItem -LiteralPath {_ps_quote(str(persisted_dir))} -ErrorAction SilentlyContinue).Count -eq 0) {{ Remove-Item -LiteralPath {_ps_quote(str(persisted_dir))} -Force -ErrorAction SilentlyContinue }}"
         )
-        ok, code = _run_elevated_powershell(ps)
-        if ok and not is_vcam_native_driver_registered():
-            return True, "已卸载 FrameVCam 独立虚拟摄像头驱动并清理持久化文件。"
+        steps.append("exit $rc")
+        ok, code = _run_elevated_powershell("; ".join(steps))
+        if ok and not is_vcam_native_driver_registered() and not is_vcam_native_driver_32_registered():
+            return True, "已卸载 FrameVCam 独立虚拟摄像头驱动（64/32 位）并清理持久化文件。"
         return False, f"卸载未完成（退出码 {code}，请先关闭占用虚拟摄像头的软件后重试）。"
 
-    proc = subprocess.run(["regsvr32.exe", "/u", "/s", str(dll)], check=False)
-    if proc.returncode == 0:
-        try:
-            if persisted_dll.is_file():
-                persisted_dll.unlink()
-        except OSError:
-            pass
+    rc = 0
+    if dll64 is not None and dll64.is_file():
+        rc = subprocess.run([reg64, "/u", "/s", str(dll64)], check=False).returncode
+    if dll32 is not None and dll32.is_file():
+        rc32 = subprocess.run([reg32, "/u", "/s", str(dll32)], check=False).returncode
+        if rc == 0:
+            rc = rc32
+    if rc == 0:
+        for p in (persisted64, persisted32):
+            try:
+                if p.is_file():
+                    p.unlink()
+            except OSError:
+                pass
         return True, f"已卸载 {VCAM_DEVICE_DISPLAY_NAME} 虚拟摄像头驱动。"
-    return False, f"regsvr32 卸载失败 (exit={proc.returncode})。"
+    return False, f"regsvr32 卸载失败 (exit={rc})。"
 
 
 def detect_available_backends() -> list[str]:

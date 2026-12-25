@@ -40,7 +40,7 @@ jobs:
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ runner.os == 'macOS' && 'x86_64-apple-darwin' || '' }}
+          targets: ${{ runner.os == 'macOS' && 'x86_64-apple-darwin' || (runner.os == 'Windows' && 'i686-pc-windows-msvc' || '') }}
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
@@ -52,7 +52,10 @@ jobs:
         run: |
           if [ "${{ runner.os }}" = "Windows" ]; then
             cargo test -p vcam-proto -p vcam-media-native -p vcam-obs-plugin -p vcam-vcam-dshow
+            cargo test --target i686-pc-windows-msvc -p vcam-proto -p vcam-vcam-dshow
             cargo build --release -p vcam-obs-plugin -p vcam-vcam-dshow
+            cargo build --release --target i686-pc-windows-msvc -p vcam-vcam-dshow --lib --example dshow_cross_arch_probe
+            cp target/i686-pc-windows-msvc/release/vcam_virtualcam64.dll target/release/vcam_virtualcam32.dll
           else
             cargo test -p vcam-proto -p vcam-media-native -p vcam-obs-plugin
             cargo build --release --target x86_64-apple-darwin -p vcam-obs-plugin

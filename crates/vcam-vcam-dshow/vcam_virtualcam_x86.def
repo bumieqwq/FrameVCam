@@ -1,0 +1,7 @@
+EXPORTS
+    DllCanUnloadNow     PRIVATE
+    DllGetClassObject   PRIVATE
+    DllRegisterServer   PRIVATE
+    DllUnregisterServer PRIVATE
+    vcam_dshow_set_shm_channel
+    vcam_dshow_inproc_benchmark_run

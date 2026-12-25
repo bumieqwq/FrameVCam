@@ -4,7 +4,7 @@
 
 开源免费无水印的安卓手机虚拟摄像头，支持 Windows / macOS、USB / Wi-Fi、4K60 / 1080p120、实时自由裁剪、独立 DirectShow 驱动、Rust 低延迟 OBS 原生插件，DroidCam / Iriun 开源替代。
 
-> `FrameVCam` 为项目与虚拟摄像头设备展示名；为保持最大升级与脚本兼容性，可执行程序、安装包与底层组件沿用 `VCamDesktop.exe` / `VCamDesktop.app` / `vcam_obs.dll` / `vcam_virtualcam64.dll` / `com.vcam.android` 命名。
+> `FrameVCam` 为项目与虚拟摄像头设备展示名；为保持最大升级与脚本兼容性，可执行程序、安装包与底层组件沿用 `VCamDesktop.exe` / `VCamDesktop.app` / `vcam_obs.dll` / `vcam_virtualcam64.dll` / `vcam_virtualcam32.dll` / `com.vcam.android` 命名。
 
 [![CI](https://github.com/bumieqwq/FrameVCam/actions/workflows/ci.yml/badge.svg)](https://github.com/bumieqwq/FrameVCam/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/bumieqwq/FrameVCam)](https://github.com/bumieqwq/FrameVCam/releases)
@@ -27,7 +27,7 @@
 
 - **开源免费 · 无水印无订阅**：基于 GPL-3.0 协议完全开源，所有 Release 均由 GitHub Actions 从源码自动构建并附带校验与溯源证明。
 - **OBS 原生插件直连**：轻量级纯 Rust 插件（`vcam_obs.dll` / `libvcam_obs.dylib`）直接读取共享内存画面，毫秒级延迟、零额外 GPU 编码占用、断流自动清画，内置智能路径确认与 UAC 安装向导。
-- **独立虚拟摄像头驱动 (`FrameVCam`)**：Windows 内置 `FrameVCam` 独立 DirectShow 驱动，原生支持 `NV12 / YUY2 / I420 / RGB24 / RGB32`、4K60 与竖屏输出，全面兼容 Chrome / Edge / Firefox、微信、QQ、腾讯会议、Zoom、Discord 与 OBS，无需依赖 OBS 虚拟摄像头。
+- **独立虚拟摄像头驱动 (`FrameVCam`)**：Windows 内置 **64 位 + 32 位 (WOW64) 双架构** `FrameVCam` 独立 DirectShow 驱动，原生支持 `NV12 / YUY2 / I420 / RGB24 / RGB32`、4K60 与竖屏输出，全面兼容 Chrome / Edge / Firefox、微信、QQ、腾讯会议、Zoom、Discord 与 OBS（含旧版 32 位客户端），无需依赖 OBS 虚拟摄像头。
 - **无线 & USB 即插即用**：支持局域网扫码一键连接与 USB 有线直连，内置官方 `adb`，弱网自动回落与抗丢包恢复。
 - **实时裁剪与多编码硬解**：自由框选输出区域，支持跟随输入/跟随输出、仅虚拟摄像头水平镜像、H.264 / HEVC / AV1 硬解切换与高性能 Rust 内核。
 
@@ -67,7 +67,7 @@
 ## 校验构建产物
 
 ```bash
-gh attestation verify vcam-desktop-windows-x64-v0.10.1.zip --repo bumieqwq/FrameVCam
+gh attestation verify vcam-desktop-windows-x64-v0.10.2.zip --repo bumieqwq/FrameVCam
 ```
 
 ## 从源码运行

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import ctypes
 import os
+from pathlib import Path
+import struct
+import subprocess
 import sys
 import threading
 import time
@@ -22,6 +25,8 @@ from vcam_desktop.media.vcam_output import (
     backend_resolution_warning,
     detect_available_backends,
     find_built_vcam_driver_dll,
+    find_built_vcam_driver_dll_32,
+    is_vcam_native_driver_32_registered,
     is_vcam_native_driver_registered,
     preferred_native_format_for_backend,
 )
@@ -469,3 +474,158 @@ def test_gate_c1_compiled_dll_chromium_sink_no_allocator_and_five_formats_sample
         assert ghr == 0 and buf_sz.value > 0, f"SampleGrabber got no frame for {fmt_name}: hr=0x{ghr & 0xffffffff:08x}"
         for ptr in (mc, isg, nr, sg, src, cap, graph):
             _release(ptr)
+
+
+def _parse_pe_machine_and_exports(dll_path: Path) -> tuple[int, int, list[str]]:
+    """Minimal zero-dependency PE32/PE32+ header & export-name parser."""
+    data = dll_path.read_bytes()
+    assert data[:2] == b"MZ", f"Invalid DOS header in {dll_path}"
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    assert data[pe_off : pe_off + 4] == b"PE\x00\x00", f"Invalid PE signature in {dll_path}"
+
+    machine, num_sections, _, _, _, opt_size, _ = struct.unpack_from("<HHIIIHH", data, pe_off + 4)
+    opt_off = pe_off + 24
+    opt_magic = struct.unpack_from("<H", data, opt_off)[0]
+    # Export DataDirectory entry 0 is at opt_off + 96 (PE32) or opt_off + 112 (PE32+)
+    dd_off = opt_off + (96 if opt_magic == 0x10B else 112)
+    export_rva, export_size = struct.unpack_from("<II", data, dd_off)
+    if export_rva == 0 or export_size == 0:
+        return machine, opt_magic, []
+
+    sec_off = opt_off + opt_size
+    sections: list[tuple[int, int, int]] = []
+    for i in range(num_sections):
+        off = sec_off + i * 40
+        vsize, vaddr, rsize, rptr = struct.unpack_from("<IIII", data, off + 8)
+        sections.append((vaddr, max(vsize, rsize), rptr))
+
+    def _rva_to_off(rva: int) -> int:
+        for vaddr, span, rptr in sections:
+            if vaddr <= rva < vaddr + span:
+                return rptr + (rva - vaddr)
+        raise AssertionError(f"RVA 0x{rva:x} not mapped in any section")
+
+    exp_off = _rva_to_off(export_rva)
+    num_names = struct.unpack_from("<I", data, exp_off + 24)[0]
+    names_rva = struct.unpack_from("<I", data, exp_off + 32)[0]
+    names_off = _rva_to_off(names_rva)
+    exports: list[str] = []
+    for i in range(num_names):
+        name_rva = struct.unpack_from("<I", data, names_off + i * 4)[0]
+        str_off = _rva_to_off(name_rva)
+        end = data.index(b"\x00", str_off)
+        exports.append(data[str_off:end].decode("ascii"))
+    return machine, opt_magic, exports
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows 32-bit WOW64 DirectShow driver test")
+def test_gate_c2_compiled_32bit_dll_pe_exports_and_cross_arch_64_to_32_shm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Gate C2: verify 32-bit WOW64 stale-path detection, PE32 undecorated COM exports,
+    and real 64-bit Python -> 32-bit x86 DLL shared-memory DirectShow capture."""
+    # 1) Stale WOW64 InprocServer32 path check
+    missing_32 = tmp_path / "deleted_portable" / "vcam_virtualcam32.dll"
+    monkeypatch.setattr(
+        "vcam_desktop.media.vcam_output.get_registered_vcam_driver_path_32",
+        lambda: missing_32,
+    )
+    assert is_vcam_native_driver_32_registered() is False
+
+    existing_32 = tmp_path / "vcam_virtualcam32.dll"
+    existing_32.write_bytes(b"MZ")
+    monkeypatch.setattr(
+        "vcam_desktop.media.vcam_output.get_registered_vcam_driver_path_32",
+        lambda: existing_32,
+    )
+    assert is_vcam_native_driver_32_registered() is True
+
+    # 2) PE32 machine type (0x014C x86) + unique undecorated COM export table
+    dll32 = find_built_vcam_driver_dll_32()
+    if dll32 is None:
+        pytest.skip("vcam_virtualcam32.dll not built yet")
+
+    machine, opt_magic, exports = _parse_pe_machine_and_exports(dll32)
+    assert machine == 0x014C, f"Expected x86 PE32 machine 0x014C, got 0x{machine:04x}"
+    assert opt_magic == 0x010B, f"Expected PE32 optional header 0x010B, got 0x{opt_magic:04x}"
+    assert len(exports) == len(set(exports)), f"Duplicate exports detected in {dll32}: {exports}"
+    for req in (
+        "DllCanUnloadNow",
+        "DllGetClassObject",
+        "DllRegisterServer",
+        "DllUnregisterServer",
+        "vcam_dshow_set_shm_channel",
+        "vcam_dshow_inproc_benchmark_run",
+    ):
+        assert req in exports, f"Missing undecorated COM export {req!r} in {exports}"
+    assert not any("@" in sym for sym in exports), f"Unexpected stdcall-decorated exports: {exports}"
+
+    # 3) Real 64-bit RustShmVideoWriter -> 32-bit x86 probe loading vcam_virtualcam32.dll
+    repo_root = Path(__file__).resolve().parents[2]
+    probe32 = repo_root / "target" / "i686-pc-windows-msvc" / "release" / "examples" / "dshow_cross_arch_probe.exe"
+    if not probe32.is_file() or not rust_enabled():
+        return
+
+    rc = get_rust_core()
+    assert rc is not None
+    ch = f"VCamPyX86Cross_{os.getpid()}"
+    writer = rc.RustShmVideoWriter(ch)
+    y_len = 1280 * 720
+    nv12 = np.empty(y_len * 3 // 2, dtype=np.uint8)
+    nv12[:y_len] = 195
+    nv12[y_len:] = 176
+    writer.write_frame(nv12, 1280, 720, 60, 1, "nv12", 0, False, time.monotonic_ns())
+
+    proc = subprocess.Popen(
+        [str(probe32), str(dll32), ch, "450"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        for i in range(10):
+            nv12[:y_len] = 195 + (i % 10)
+            nv12[y_len:] = 176 + (i % 8)
+            writer.write_frame(nv12, 1280, 720, 60, 1, "nv12", 0, False, time.monotonic_ns())
+            time.sleep(0.03)
+        writer.set_inactive()
+        out, err = proc.communicate(timeout=10)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+    assert proc.returncode == 0, f"32-bit cross-arch probe failed ({proc.returncode}): stdout={out!r} stderr={err!r}"
+    assert "ARCH_BITS=32" in out, f"Expected 32-bit probe output, got: {out!r}"
+    assert "LAST_Y=20" in out or "LAST_Y=19" in out, f"Unexpected Y pixel from 64->32 SHM: {out!r}"
+
+
+def test_stage_dll_file_handles_locked_target_via_rename(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify DLL upgrade succeeds even when an active app (QQ/Chrome/OBS) locks the destination file."""
+    import shutil
+    from vcam_desktop.media.vcam_output import _stage_dll_file
+
+    src = tmp_path / "src.dll"
+    dst = tmp_path / "drivers" / "vcam_virtualcam64.dll"
+    src.write_bytes(b"NEW_DLL_V2")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    dst.write_bytes(b"OLD_DLL_V1")
+
+    real_copy2 = shutil.copy2
+    calls = {"n": 0}
+
+    def _flaky_copy2(s, d, *args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise PermissionError("simulated in-use DLL lock by QQ/Chrome")
+        return real_copy2(s, d, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "copy2", _flaky_copy2)
+    _stage_dll_file(src, dst)
+    assert dst.read_bytes() == b"NEW_DLL_V2"
+    backups = list(dst.parent.glob("vcam_virtualcam64.dll.old.*"))
+    assert len(backups) == 1 and backups[0].read_bytes() == b"OLD_DLL_V1"
+
+    # Identical SHA256 skips copying completely
+    calls["n"] = 0
+    _stage_dll_file(src, dst)
+    assert calls["n"] == 0
