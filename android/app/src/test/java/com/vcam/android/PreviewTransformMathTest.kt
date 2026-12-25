@@ -94,4 +94,60 @@ class PreviewTransformMathTest {
         assertEquals(4f / 3f, tf.scaleX, 0.002f)
         assertEquals(1.0f, tf.scaleY, 0.001f)
     }
+
+    @Test
+    fun displayTransformPreservesPixelAspectAcrossAllFourDisplayRotations() {
+        val buffers = listOf(
+            1280 to 720,
+            1920 to 1080,
+            3840 to 2160,
+            1440 to 1080,
+        )
+        val displayRotations = listOf(0, 90, 180, 270)
+        val sensorOrientations = listOf(90, 270)
+
+        for ((bufW, bufH) in buffers) {
+            for (sensorOrient in sensorOrientations) {
+                for (dispRot in displayRotations) {
+                    val isLand = (dispRot == 90 || dispRot == 270)
+                    val availW = if (isLand) 2400 else 1080
+                    val availH = if (isLand) 1080 else 2400
+                    val ratioW = if (isLand) 16 else 9
+                    val ratioH = if (isLand) 9 else 16
+
+                    val m = PreviewTransformMath.computeMeasureSize(availW, availH, ratioW, ratioH)
+                    val tf = PreviewTransformMath.computeDisplayTransform(
+                        viewW = m.width.toFloat(),
+                        viewH = m.height.toFloat(),
+                        bufferW = bufW,
+                        bufferH = bufH,
+                        sensorOrientationDeg = sensorOrient,
+                        displayRotationDeg = dispRot,
+                    )
+                    val effRatio = PreviewTransformMath.effectiveDisplayPixelAspectRatio(
+                        viewW = m.width.toFloat(),
+                        viewH = m.height.toFloat(),
+                        bufferW = bufW,
+                        bufferH = bufH,
+                        sensorOrientationDeg = sensorOrient,
+                        displayRotationDeg = dispRot,
+                        transform = tf,
+                    )
+                    assertEquals(
+                        "Distortion for buf=${bufW}x${bufH} sensor=$sensorOrient dispRot=$dispRot view=${m.width}x${m.height}",
+                        1.0f,
+                        effRatio,
+                        0.003f,
+                    )
+                    val expectedRot = when (dispRot) {
+                        90 -> -90f
+                        180 -> 180f
+                        270 -> 90f
+                        else -> 0f
+                    }
+                    assertEquals(expectedRot, tf.rotationDeg, 0.01f)
+                }
+            }
+        }
+    }
 }
