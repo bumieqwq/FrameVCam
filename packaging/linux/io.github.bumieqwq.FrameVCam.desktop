@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=FrameVCam
+GenericName=Android Virtual Webcam
+GenericName[zh_CN]=安卓手机虚拟摄像头
+Comment=Open-source Android-to-PC virtual webcam with live ROI crop and low-latency OBS capture
+Comment[zh_CN]=开源免费无水印安卓手机虚拟摄像头，支持实时裁剪与 OBS 低延迟采集
+Exec=framevcam %U
+Icon=io.github.bumieqwq.FrameVCam
+Terminal=false
+Categories=AudioVideo;Video;Utility;
+Keywords=webcam;camera;android;obs;v4l2;pipewire;streaming;
+StartupNotify=true
+StartupWMClass=FrameVCam

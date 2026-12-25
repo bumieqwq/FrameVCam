@@ -1,4 +1,9 @@
 * text=auto
 *.sh text eol=lf
 gradlew text eol=lf
+AppRun text eol=lf
+Makefile text eol=lf
+PKGBUILD* text eol=lf
+*.desktop text eol=lf
+*.rules text eol=lf
 *.bat text eol=crlf
