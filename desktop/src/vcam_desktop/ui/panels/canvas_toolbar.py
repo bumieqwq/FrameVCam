@@ -28,12 +28,12 @@ class CanvasToolbar(QWidget):
         self.setObjectName("CanvasToolbar")
 
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(10, 6, 10, 6)
+        layout.setContentsMargins(10, 8, 10, 8)
         layout.setSpacing(6)
 
         self.mode_bar = SegmentedBar(self)
-        self.edit_mode_btn = self.mode_bar.add_segment("edit", "", icon_name="crop")
-        self.out_mode_btn = self.mode_bar.add_segment("output", "", icon_name="visibility-outline")
+        self.edit_mode_btn = self.mode_bar.add_segment("edit", "", icon_name="crop", stretch=1)
+        self.out_mode_btn = self.mode_bar.add_segment("output", "", icon_name="visibility-outline", stretch=1)
         layout.addWidget(self.mode_bar)
 
         layout.addStretch(1)

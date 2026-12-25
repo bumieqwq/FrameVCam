@@ -313,8 +313,9 @@ class LinkMetricsPill(QFrame):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("MetricsPill")
+        self.setFixedHeight(30)
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(9, 4, 9, 4)
+        layout.setContentsMargins(9, 0, 9, 0)
         layout.setSpacing(8)
 
         self.proto_badge = QLabel("TCP", self)
