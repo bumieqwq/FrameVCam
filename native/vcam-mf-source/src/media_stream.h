@@ -14,6 +14,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -22,6 +23,7 @@
 namespace vcam_mf {
 
 class FrameVCamMediaSource;
+struct SourceLifetimeGate;
 
 class FrameVCamMediaStream final
     : public Microsoft::WRL::RuntimeClass<
@@ -33,7 +35,7 @@ public:
     FrameVCamMediaStream();
     ~FrameVCamMediaStream() override;
 
-    HRESULT Initialize(FrameVCamMediaSource* parent, DWORD streamId);
+    HRESULT Initialize(std::shared_ptr<SourceLifetimeGate> parentGate, DWORD streamId);
     HRESULT Start(const PROPVARIANT* pvarStartPosition);
     HRESULT Stop();
     HRESULT Shutdown();
@@ -74,10 +76,10 @@ private:
     void ReleaseD3DResourcesLocked();
 
     std::mutex m_lock;
-    FrameVCamMediaSource* m_parent = nullptr; // Weak back-pointer cleared on Shutdown; held alive via ref during GetMediaSource
+    std::shared_ptr<SourceLifetimeGate> m_parentGate;
     DWORD m_streamId = 0;
     std::atomic<bool> m_shutdown{ false };
-    MF_STREAM_STATE m_state = MF_STREAM_STATE_STOPPED;
+    std::atomic<MF_STREAM_STATE> m_state{ MF_STREAM_STATE_STOPPED };
 
     Microsoft::WRL::ComPtr<IMFMediaEventQueue> m_eventQueue;
     Microsoft::WRL::ComPtr<IMFStreamDescriptor> m_streamDesc;
@@ -86,6 +88,7 @@ private:
     Microsoft::WRL::ComPtr<IMFVideoSampleAllocatorEx> m_allocator;
 
     HANDLE m_dxgiDeviceHandle = nullptr;
+    Microsoft::WRL::ComPtr<ID3D11Device> m_stagingDevice;
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_stagingTex;
     uint32_t m_stagingW = 0;
     uint32_t m_stagingH = 0;
@@ -108,6 +111,7 @@ private:
     std::vector<uint8_t> m_standbyBaseNv12;
     std::vector<uint8_t> m_shmScratch;
     std::vector<uint8_t> m_nv12Work;
+    std::vector<uint8_t> m_dxgiResizeScratch;
 };
 
 } // namespace vcam_mf

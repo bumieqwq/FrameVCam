@@ -113,6 +113,7 @@ public:
             CloseHandle(m_map);
             m_map = nullptr;
         }
+        m_stageBuf.clear();
     }
 
     // R1 Core: Open existing pure-RAM Global\VCamMfShmV1, or create it directly in pure RAM
@@ -250,17 +251,29 @@ public:
             info.format = slot->format;
             info.payload_len = slot->payload_len;
 
-            if (info.payload_len == 0 || info.payload_len > kShmSlotCapacity) {
+            if (info.width < 16 || info.height < 16 || info.width > 3840 || info.height > 3840) {
                 continue;
             }
-            outBuf.resize(info.payload_len);
-            std::memcpy(outBuf.data(), slotData, info.payload_len);
+            const uint64_t minBytes = (info.format == kShmPixelFormatNv12)
+                ? (static_cast<uint64_t>(info.width) * static_cast<uint64_t>(info.height) * 3ull / 2ull)
+                : 1ull;
+            if (info.payload_len == 0 || info.payload_len < minBytes || info.payload_len > kShmSlotCapacity) {
+                continue;
+            }
+            try {
+                m_stageBuf.resize(info.payload_len);
+            } catch (const std::bad_alloc&) {
+                return ShmReadResult::Unchanged;
+            }
+            std::memcpy(m_stageBuf.data(), slotData, info.payload_len);
             std::atomic_thread_fence(std::memory_order_acquire);
             const uint64_t s2 = slot->slot_seq.load(std::memory_order_acquire);
             if (s1 == s2) {
                 if (info.seq == lastSeq) {
                     return ShmReadResult::Unchanged;
                 }
+                // Atomic O(1) commit: caller's outBuf is NEVER mutated on a torn seqlock retry.
+                outBuf.swap(m_stageBuf);
                 outInfo = info;
                 return ShmReadResult::Frame;
             }
@@ -272,6 +285,7 @@ private:
     std::wstring m_name;
     HANDLE m_map = nullptr;
     const uint8_t* m_view = nullptr;
+    std::vector<uint8_t> m_stageBuf;
 };
 
 inline void FillBlackLetterboxNv12(uint8_t* dst, uint32_t dstW, uint32_t dstH, uint32_t dstPitch) noexcept {

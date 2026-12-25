@@ -7,13 +7,29 @@ using Microsoft::WRL::ComPtr;
 
 namespace vcam_mf {
 
-FrameVCamMediaSource::FrameVCamMediaSource() {
+FrameVCamMediaSource::FrameVCamMediaSource()
+    : m_lifeGate(std::make_shared<SourceLifetimeGate>()) {
+    m_lifeGate->source = this;
+    m_lifeGate->alive = true;
     DllAddRef();
 }
 
 FrameVCamMediaSource::~FrameVCamMediaSource() {
     Shutdown();
     DllRelease();
+}
+
+STDMETHODIMP_(ULONG) FrameVCamMediaSource::Release() {
+    // Keep gate alive on stack across potential `delete this`, serializing last-release
+    // against any concurrent FrameVCamMediaStream::GetMediaSource() QueryInterface call.
+    auto gate = m_lifeGate;
+    std::lock_guard<std::mutex> gateLock(gate->mutex);
+    const ULONG remaining = BaseClass::Release();
+    if (remaining == 0) {
+        gate->alive = false;
+        gate->source = nullptr;
+    }
+    return remaining;
 }
 
 HRESULT FrameVCamMediaSource::Initialize(IMFAttributes* pActivatorAttrs) {
@@ -42,7 +58,7 @@ HRESULT FrameVCamMediaSource::Initialize(IMFAttributes* pActivatorAttrs) {
     m_stream = Microsoft::WRL::Make<FrameVCamMediaStream>();
     if (!m_stream) return E_OUTOFMEMORY;
 
-    hr = m_stream->Initialize(this, 0);
+    hr = m_stream->Initialize(m_lifeGate, 0);
     if (FAILED(hr)) return hr;
 
     ComPtr<IMFStreamDescriptor> sd;
@@ -70,13 +86,13 @@ STDMETHODIMP FrameVCamMediaSource::GetEvent(DWORD dwFlags, IMFMediaEvent** ppEve
 
 STDMETHODIMP FrameVCamMediaSource::BeginGetEvent(IMFAsyncCallback* pCallback, IUnknown* punkState) {
     std::lock_guard<std::mutex> guard(m_lock);
-    if (m_shutdown.load(std::memory_order_acquire)) return MF_E_SHUTDOWN;
+    if (m_shutdown.load(std::memory_order_acquire) || !m_eventQueue) return MF_E_SHUTDOWN;
     return m_eventQueue->BeginGetEvent(pCallback, punkState);
 }
 
 STDMETHODIMP FrameVCamMediaSource::EndGetEvent(IMFAsyncResult* pResult, IMFMediaEvent** ppEvent) {
     std::lock_guard<std::mutex> guard(m_lock);
-    if (m_shutdown.load(std::memory_order_acquire)) return MF_E_SHUTDOWN;
+    if (m_shutdown.load(std::memory_order_acquire) || !m_eventQueue) return MF_E_SHUTDOWN;
     return m_eventQueue->EndGetEvent(pResult, ppEvent);
 }
 
@@ -87,7 +103,7 @@ STDMETHODIMP FrameVCamMediaSource::QueueEvent(
     const PROPVARIANT* pvValue
 ) {
     std::lock_guard<std::mutex> guard(m_lock);
-    if (m_shutdown.load(std::memory_order_acquire)) return MF_E_SHUTDOWN;
+    if (m_shutdown.load(std::memory_order_acquire) || !m_eventQueue) return MF_E_SHUTDOWN;
     return m_eventQueue->QueueEventParamVar(met, guidExtendedType, hrStatus, pvValue);
 }
 
@@ -102,7 +118,7 @@ STDMETHODIMP FrameVCamMediaSource::GetCharacteristics(DWORD* pdwCharacteristics)
 
 STDMETHODIMP FrameVCamMediaSource::CreatePresentationDescriptor(IMFPresentationDescriptor** ppPresentationDescriptor) {
     std::lock_guard<std::mutex> guard(m_lock);
-    if (m_shutdown.load(std::memory_order_acquire)) return MF_E_SHUTDOWN;
+    if (m_shutdown.load(std::memory_order_acquire) || !m_presDesc) return MF_E_SHUTDOWN;
     if (!ppPresentationDescriptor) return E_POINTER;
     return m_presDesc->Clone(ppPresentationDescriptor);
 }
@@ -113,7 +129,7 @@ STDMETHODIMP FrameVCamMediaSource::Start(
     const PROPVARIANT* pvarStartPosition
 ) {
     std::lock_guard<std::mutex> guard(m_lock);
-    if (m_shutdown.load(std::memory_order_acquire)) return MF_E_SHUTDOWN;
+    if (m_shutdown.load(std::memory_order_acquire) || !m_eventQueue || !m_stream) return MF_E_SHUTDOWN;
     if (!pPresentationDescriptor || !pvarStartPosition) return E_INVALIDARG;
     if (pguidTimeFormat && *pguidTimeFormat != GUID_NULL) return MF_E_UNSUPPORTED_TIME_FORMAT;
 
@@ -158,7 +174,7 @@ STDMETHODIMP FrameVCamMediaSource::Start(
 
 STDMETHODIMP FrameVCamMediaSource::Stop() {
     std::lock_guard<std::mutex> guard(m_lock);
-    if (m_shutdown.load(std::memory_order_acquire)) return MF_E_SHUTDOWN;
+    if (m_shutdown.load(std::memory_order_acquire) || !m_eventQueue) return MF_E_SHUTDOWN;
     if (m_stream) {
         m_stream->Stop();
     }

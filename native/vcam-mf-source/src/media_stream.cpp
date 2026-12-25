@@ -87,12 +87,12 @@ HRESULT FrameVCamMediaStream::CreateVideoMediaType(
     return S_OK;
 }
 
-HRESULT FrameVCamMediaStream::Initialize(FrameVCamMediaSource* parent, DWORD streamId) {
-    if (!parent) {
+HRESULT FrameVCamMediaStream::Initialize(std::shared_ptr<SourceLifetimeGate> parentGate, DWORD streamId) {
+    if (!parentGate) {
         return E_POINTER;
     }
     std::lock_guard<std::mutex> guard(m_lock);
-    m_parent = parent;
+    m_parentGate = std::move(parentGate);
     m_streamId = streamId;
     m_shm.SetName(GetActiveShmName());
     // Eagerly create/open pure-RAM Global\VCamMfShmV1 inside LOCAL SERVICE FrameServer (R1 zero-UAC!)
@@ -252,6 +252,7 @@ HRESULT FrameVCamMediaStream::SetAllocator(IMFVideoSampleAllocatorEx* pAllocator
 
 void FrameVCamMediaStream::ReleaseD3DResourcesLocked() {
     m_stagingTex.Reset();
+    m_stagingDevice.Reset();
     m_stagingW = 0;
     m_stagingH = 0;
     m_stagingFmt = DXGI_FORMAT_UNKNOWN;
@@ -264,10 +265,10 @@ void FrameVCamMediaStream::ReleaseD3DResourcesLocked() {
 
 HRESULT FrameVCamMediaStream::Start(const PROPVARIANT* pvarStartPosition) {
     std::lock_guard<std::mutex> guard(m_lock);
-    if (m_shutdown.load(std::memory_order_acquire)) return MF_E_SHUTDOWN;
+    if (m_shutdown.load(std::memory_order_acquire) || !m_eventQueue) return MF_E_SHUTDOWN;
     m_shm.SetName(GetActiveShmName());
     m_shm.EnsureMapped();
-    m_state = MF_STREAM_STATE_RUNNING;
+    m_state.store(MF_STREAM_STATE_RUNNING, std::memory_order_release);
     m_lastSampleTime = 0;
 
     PROPVARIANT var{};
@@ -285,8 +286,8 @@ HRESULT FrameVCamMediaStream::Start(const PROPVARIANT* pvarStartPosition) {
 
 HRESULT FrameVCamMediaStream::Stop() {
     std::lock_guard<std::mutex> guard(m_lock);
-    if (m_shutdown.load(std::memory_order_acquire)) return MF_E_SHUTDOWN;
-    m_state = MF_STREAM_STATE_STOPPED;
+    if (m_shutdown.load(std::memory_order_acquire) || !m_eventQueue) return MF_E_SHUTDOWN;
+    m_state.store(MF_STREAM_STATE_STOPPED, std::memory_order_release);
     return m_eventQueue->QueueEventParamVar(MEStreamStopped, GUID_NULL, S_OK, nullptr);
 }
 
@@ -295,7 +296,7 @@ HRESULT FrameVCamMediaStream::Shutdown() {
     if (m_shutdown.exchange(true, std::memory_order_acq_rel)) {
         return S_OK;
     }
-    m_state = MF_STREAM_STATE_STOPPED;
+    m_state.store(MF_STREAM_STATE_STOPPED, std::memory_order_release);
     m_allocator.Reset();
     ReleaseD3DResourcesLocked();
     m_shm.Close();
@@ -305,7 +306,14 @@ HRESULT FrameVCamMediaStream::Shutdown() {
     }
     m_streamDesc.Reset();
     m_streamAttrs.Reset();
-    m_parent = nullptr;
+    m_parentGate.reset();
+    m_hasActiveFrame = false;
+    m_cachedSrcW = 0;
+    m_cachedSrcH = 0;
+    m_standbyBaseNv12.clear();
+    m_shmScratch.clear();
+    m_nv12Work.clear();
+    m_dxgiResizeScratch.clear();
     return S_OK;
 }
 
@@ -322,13 +330,13 @@ STDMETHODIMP FrameVCamMediaStream::GetEvent(DWORD dwFlags, IMFMediaEvent** ppEve
 
 STDMETHODIMP FrameVCamMediaStream::BeginGetEvent(IMFAsyncCallback* pCallback, IUnknown* punkState) {
     std::lock_guard<std::mutex> guard(m_lock);
-    if (m_shutdown.load(std::memory_order_acquire)) return MF_E_SHUTDOWN;
+    if (m_shutdown.load(std::memory_order_acquire) || !m_eventQueue) return MF_E_SHUTDOWN;
     return m_eventQueue->BeginGetEvent(pCallback, punkState);
 }
 
 STDMETHODIMP FrameVCamMediaStream::EndGetEvent(IMFAsyncResult* pResult, IMFMediaEvent** ppEvent) {
     std::lock_guard<std::mutex> guard(m_lock);
-    if (m_shutdown.load(std::memory_order_acquire)) return MF_E_SHUTDOWN;
+    if (m_shutdown.load(std::memory_order_acquire) || !m_eventQueue) return MF_E_SHUTDOWN;
     return m_eventQueue->EndGetEvent(pResult, ppEvent);
 }
 
@@ -339,18 +347,27 @@ STDMETHODIMP FrameVCamMediaStream::QueueEvent(
     const PROPVARIANT* pvValue
 ) {
     std::lock_guard<std::mutex> guard(m_lock);
-    if (m_shutdown.load(std::memory_order_acquire)) return MF_E_SHUTDOWN;
+    if (m_shutdown.load(std::memory_order_acquire) || !m_eventQueue) return MF_E_SHUTDOWN;
     return m_eventQueue->QueueEventParamVar(met, guidExtendedType, hrStatus, pvValue);
 }
 
 // IMFMediaStream
 STDMETHODIMP FrameVCamMediaStream::GetMediaSource(IMFMediaSource** ppMediaSource) {
-    std::lock_guard<std::mutex> guard(m_lock);
-    if (m_shutdown.load(std::memory_order_acquire)) return MF_E_SHUTDOWN;
     if (!ppMediaSource) return E_POINTER;
     *ppMediaSource = nullptr;
-    if (!m_parent) return MF_E_SHUTDOWN;
-    return m_parent->QueryInterface(IID_PPV_ARGS(ppMediaSource));
+
+    std::shared_ptr<SourceLifetimeGate> gate;
+    {
+        std::lock_guard<std::mutex> guard(m_lock);
+        if (m_shutdown.load(std::memory_order_acquire)) return MF_E_SHUTDOWN;
+        gate = m_parentGate;
+    }
+    if (!gate) return MF_E_SHUTDOWN;
+
+    // Acquire gate outside m_lock (strict lock order: never invert Source::Release -> ~Source -> Stream::Shutdown).
+    std::lock_guard<std::mutex> gateGuard(gate->mutex);
+    if (!gate->alive || !gate->source) return MF_E_SHUTDOWN;
+    return gate->source->QueryInterface(IID_PPV_ARGS(ppMediaSource));
 }
 
 STDMETHODIMP FrameVCamMediaStream::GetStreamDescriptor(IMFStreamDescriptor** ppStreamDescriptor) {
@@ -397,8 +414,10 @@ HRESULT FrameVCamMediaStream::FillDxgiTextureBuffer(
         return E_FAIL;
     }
 
-    if (!m_stagingTex || m_stagingW != dstDesc.Width || m_stagingH != dstDesc.Height || m_stagingFmt != dstDesc.Format) {
+    if (!m_stagingTex || m_stagingDevice.Get() != device.Get() ||
+        m_stagingW != dstDesc.Width || m_stagingH != dstDesc.Height || m_stagingFmt != dstDesc.Format) {
         m_stagingTex.Reset();
+        m_stagingDevice.Reset();
         D3D11_TEXTURE2D_DESC stDesc{};
         stDesc.Width = dstDesc.Width;
         stDesc.Height = dstDesc.Height;
@@ -413,6 +432,7 @@ HRESULT FrameVCamMediaStream::FillDxgiTextureBuffer(
             if (lockedViaMgr) m_dxgiManager->UnlockDevice(m_dxgiDeviceHandle, FALSE);
             return hr;
         }
+        m_stagingDevice = device;
         m_stagingW = dstDesc.Width;
         m_stagingH = dstDesc.Height;
         m_stagingFmt = dstDesc.Format;
@@ -428,9 +448,12 @@ HRESULT FrameVCamMediaStream::FillDxgiTextureBuffer(
             if (w == dstDesc.Width && h == dstDesc.Height) {
                 ConvertNv12ToRgb32(nv12Tight, w, h, dstPtr, static_cast<int32_t>(mapped.RowPitch));
             } else {
-                std::vector<uint8_t> resized(static_cast<size_t>(dstDesc.Width) * dstDesc.Height * 3 / 2);
-                CopyOrScaleNv12(nv12Tight, w, h, resized.data(), dstDesc.Width, dstDesc.Height, dstDesc.Width);
-                ConvertNv12ToRgb32(resized.data(), dstDesc.Width, dstDesc.Height, dstPtr, static_cast<int32_t>(mapped.RowPitch));
+                const size_t needResize = static_cast<size_t>(dstDesc.Width) * dstDesc.Height * 3 / 2;
+                if (m_dxgiResizeScratch.size() != needResize) {
+                    m_dxgiResizeScratch.resize(needResize);
+                }
+                CopyOrScaleNv12(nv12Tight, w, h, m_dxgiResizeScratch.data(), dstDesc.Width, dstDesc.Height, dstDesc.Width);
+                ConvertNv12ToRgb32(m_dxgiResizeScratch.data(), dstDesc.Width, dstDesc.Height, dstPtr, static_cast<int32_t>(mapped.RowPitch));
             }
         }
         ctx->Unmap(m_stagingTex.Get(), 0);
@@ -516,8 +539,9 @@ HRESULT FrameVCamMediaStream::AllocateAndFillSample(IMFSample** ppSample) {
         m_hasActiveFrame = false;
         m_lastShmSeq = 0;
     } else if (res == ShmReadResult::Unchanged && m_hasActiveFrame &&
-               !m_shmScratch.empty() && m_cachedSrcW >= 16 && m_cachedSrcH >= 16) {
-        // Re-scale cached active frame if stream output resolution changed dynamically
+               m_cachedSrcW >= 16 && m_cachedSrcH >= 16 &&
+               m_shmScratch.size() >= static_cast<size_t>(m_cachedSrcW) * m_cachedSrcH * 3 / 2) {
+        // Re-scale cached active frame safely if stream output resolution changed dynamically
         CopyOrScaleNv12(m_shmScratch.data(), m_cachedSrcW, m_cachedSrcH, m_nv12Work.data(), w, h, w);
     }
 
@@ -584,15 +608,16 @@ STDMETHODIMP FrameVCamMediaStream::RequestSample(IUnknown* pToken) {
         LONGLONG lastTs = 0;
         {
             std::lock_guard<std::mutex> guard(m_lock);
-            if (m_shutdown.load(std::memory_order_acquire)) return MF_E_SHUTDOWN;
-            if (m_state == MF_STREAM_STATE_STOPPED) return MF_E_INVALIDREQUEST;
+            if (m_shutdown.load(std::memory_order_acquire) || !m_eventQueue) return MF_E_SHUTDOWN;
+            if (m_state.load(std::memory_order_acquire) == MF_STREAM_STATE_STOPPED) return MF_E_INVALIDREQUEST;
             fps = m_fps ? m_fps : 30;
             lastTs = m_lastSampleTime;
         }
         if (lastTs > 0) {
             const LONGLONG frameDur = 10000000LL / static_cast<LONGLONG>(fps);
             const LONGLONG target = lastTs + frameDur;
-            while (!m_shutdown.load(std::memory_order_acquire)) {
+            while (!m_shutdown.load(std::memory_order_acquire) &&
+                   m_state.load(std::memory_order_acquire) != MF_STREAM_STATE_STOPPED) {
                 const LONGLONG now = MFGetSystemTime();
                 if (now >= target) break;
                 const DWORD sleepMs = static_cast<DWORD>(std::min<LONGLONG>((target - now) / 10000LL, 4LL));
@@ -602,8 +627,8 @@ STDMETHODIMP FrameVCamMediaStream::RequestSample(IUnknown* pToken) {
     }
 
     std::lock_guard<std::mutex> guard(m_lock);
-    if (m_shutdown.load(std::memory_order_acquire)) return MF_E_SHUTDOWN;
-    if (m_state == MF_STREAM_STATE_STOPPED) return MF_E_INVALIDREQUEST;
+    if (m_shutdown.load(std::memory_order_acquire) || !m_eventQueue) return MF_E_SHUTDOWN;
+    if (m_state.load(std::memory_order_acquire) == MF_STREAM_STATE_STOPPED) return MF_E_INVALIDREQUEST;
 
     ComPtr<IMFSample> sample;
     HRESULT hr = AllocateAndFillSample(&sample);
@@ -618,9 +643,9 @@ STDMETHODIMP FrameVCamMediaStream::RequestSample(IUnknown* pToken) {
 // IMFMediaStream2
 STDMETHODIMP FrameVCamMediaStream::SetStreamState(MF_STREAM_STATE streamState) {
     std::lock_guard<std::mutex> guard(m_lock);
-    if (m_shutdown.load(std::memory_order_acquire)) return MF_E_SHUTDOWN;
-    if (m_state == streamState) return S_OK;
-    m_state = streamState;
+    if (m_shutdown.load(std::memory_order_acquire) || !m_eventQueue) return MF_E_SHUTDOWN;
+    if (m_state.load(std::memory_order_acquire) == streamState) return S_OK;
+    m_state.store(streamState, std::memory_order_release);
     if (streamState == MF_STREAM_STATE_RUNNING) {
         PROPVARIANT var{};
         var.vt = VT_I8;
@@ -637,7 +662,7 @@ STDMETHODIMP FrameVCamMediaStream::GetStreamState(MF_STREAM_STATE* streamState) 
     std::lock_guard<std::mutex> guard(m_lock);
     if (m_shutdown.load(std::memory_order_acquire)) return MF_E_SHUTDOWN;
     if (!streamState) return E_POINTER;
-    *streamState = m_state;
+    *streamState = m_state.load(std::memory_order_acquire);
     return S_OK;
 }
 
