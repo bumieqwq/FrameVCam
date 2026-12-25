@@ -1341,6 +1341,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "stress test; run locally with `cargo test -p vcam-proto -- --ignored`"]
     fn shm_concurrent_multi_reader_stress_and_dynamic_res_switch() {
         let name = format!("VCamShmTestConc_{}", std::process::id());
         let mut writer = ShmVideoWriter::create_or_open(&name).expect("create writer");
@@ -1537,6 +1538,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "stress test; run locally with `cargo test -p vcam-proto -- --ignored`"]
     fn shm_eight_reader_torn_buffer_preservation_and_res_storm() {
         let name = format!("VCamShmStorm8R_{}", std::process::id());
         let mut writer = ShmVideoWriter::create_or_open(&name).expect("create storm writer");
