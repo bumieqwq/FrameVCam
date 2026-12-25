@@ -233,6 +233,12 @@ def format_no_device_diagnostic(devices: list[AdbDevice], serial: str | None = N
         )
     no_perm = [d for d in devices if d.state == "no permissions" or "permission" in d.state]
     if no_perm:
+        if sys.platform.startswith("linux"):
+            return (
+                f"检测到设备 {no_perm[0].serial} 但缺少 USB 权限（udev 规则未配置）。"
+                "请安装 android-udev-rules（Ubuntu: android-sdk-platform-tools-common / Fedora: android-udev-rules / Arch: android-udev）"
+                "并执行 sudo udevadm control --reload-rules && sudo udevadm trigger 后重插数据线。"
+            )
         return f"检测到设备 {no_perm[0].serial} 但缺少 USB 权限，请检查系统 USB 驱动或 udev/安全权限设置。"
     return "未检测到已连接且开启“USB 调试”的安卓手机，请使用支持数据传输的 USB 线连接手机并授权调试。"
 

@@ -52,7 +52,7 @@ impl PyFrameParser {
 
     /// Feed raw TCP bytes and return list of `(msg_type_int, flags_int, payload_bytes)`.
     fn feed<'py>(&mut self, py: Python<'py>, chunk: &[u8]) -> Vec<(u8, u16, Bound<'py, PyBytes>)> {
-        let pkts = py.allow_threads(|| self.inner.feed(chunk));
+        let pkts = py.detach(|| self.inner.feed(chunk));
         pkts.into_iter()
             .map(|p| (p.msg_type as u8, p.flags, PyBytes::new(py, &p.payload)))
             .collect()
@@ -95,7 +95,7 @@ impl PyUdpAssembler {
         bool,
         Option<(u32, Vec<u16>)>,
     ) {
-        let (frame_opt, pli, nack_opt) = py.allow_threads(|| self.inner.feed_raw(data, now_sec));
+        let (frame_opt, pli, nack_opt) = py.detach(|| self.inner.feed_raw(data, now_sec));
         let frame_py = frame_opt.map(|f| {
             (
                 f.frame_seq,
@@ -143,7 +143,7 @@ impl PyTsMuxer {
         pts90k: Option<u64>,
     ) -> Bound<'py, PyBytes> {
         let cfg = sps_pps.unwrap_or(&[]);
-        let out = py.allow_threads(|| {
+        let out = py.detach(|| {
             self.inner
                 .mux_access_unit(annex_b, is_keyframe, cfg, pts90k)
         });
@@ -167,16 +167,16 @@ impl PyAdbClient {
     }
 
     fn is_server_running(&self, py: Python<'_>) -> bool {
-        py.allow_threads(|| self.inner.is_server_running())
+        py.detach(|| self.inner.is_server_running())
     }
 
     fn server_version(&self, py: Python<'_>) -> PyResult<u32> {
-        py.allow_threads(|| self.inner.server_version())
+        py.detach(|| self.inner.server_version())
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
 
     fn list_devices_raw(&self, py: Python<'_>) -> PyResult<String> {
-        py.allow_threads(|| self.inner.list_devices_raw())
+        py.detach(|| self.inner.list_devices_raw())
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
 
@@ -187,12 +187,12 @@ impl PyAdbClient {
         remote_spec: &str,
         local_spec: &str,
     ) -> PyResult<()> {
-        py.allow_threads(|| self.inner.reverse_forward(serial, remote_spec, local_spec))
+        py.detach(|| self.inner.reverse_forward(serial, remote_spec, local_spec))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
 
     fn shell(&self, py: Python<'_>, serial: &str, command: &str) -> PyResult<String> {
-        py.allow_threads(|| self.inner.shell(serial, command))
+        py.detach(|| self.inner.shell(serial, command))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
 }
@@ -238,7 +238,7 @@ fn rust_fragment_udp_frame<'py>(
     payload: &[u8],
     max_frag_payload: usize,
 ) -> Vec<Bound<'py, PyBytes>> {
-    let frags = py.allow_threads(|| {
+    let frags = py.detach(|| {
         fragment_udp_frame(session_id, frame_seq, flags, payload, max_frag_payload)
     });
     frags.into_iter().map(|f| PyBytes::new(py, &f)).collect()
@@ -255,7 +255,7 @@ fn rust_rs_fec_encode<'py>(
     parity_ratio: f32,
 ) -> PyResult<(usize, usize, Vec<Bound<'py, PyBytes>>, Vec<Bound<'py, PyBytes>>)> {
     let (shard_sz, orig_len, data, parity) =
-        py.allow_threads(|| RsFecBlock::encode(payload, max_shard_bytes, parity_ratio))
+        py.detach(|| RsFecBlock::encode(payload, max_shard_bytes, parity_ratio))
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
     let py_data = data.into_iter().map(|s| PyBytes::new(py, &s)).collect();
     let py_parity = parity.into_iter().map(|s| PyBytes::new(py, &s)).collect();
@@ -274,7 +274,7 @@ fn rust_rs_fec_decode<'py>(
     received_parity: Vec<(usize, Vec<u8>)>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let out = py
-        .allow_threads(|| {
+        .detach(|| {
             let orig_refs: Vec<(usize, &[u8])> = received_original
                 .iter()
                 .map(|(i, b)| (*i, b.as_slice()))
@@ -328,7 +328,7 @@ fn rust_transform_rgb24<'py>(
     };
 
     let out = py
-        .allow_threads(|| {
+        .detach(|| {
             transform_rgb24_simd(
                 slice,
                 src_w,
@@ -383,7 +383,7 @@ fn rust_transform_rgb24_to_vcam<'py>(
     let fmt = OutputPixelFormat::parse(pixel_format);
 
     let out = py
-        .allow_threads(|| {
+        .detach(|| {
             transform_rgb24_simd(
                 slice,
                 src_w,
@@ -419,7 +419,7 @@ fn rust_convert_rgb24_to_vcam<'py>(
         .map_err(|_| PyValueError::new_err("frame must be C-contiguous uint8"))?;
     let fmt = OutputPixelFormat::parse(pixel_format);
     let out = py
-        .allow_threads(|| convert_rgb24_to_format(slice, w, h, fmt))
+        .detach(|| convert_rgb24_to_format(slice, w, h, fmt))
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
     Ok(PyArray1::from_vec(py, out))
 }
@@ -449,7 +449,7 @@ fn rust_yuv420p_planes_to_rgb24<'py>(
     let v_len = v_buf.len_bytes();
 
     let rgb = py
-        .allow_threads(|| {
+        .detach(|| {
             let y = unsafe { std::slice::from_raw_parts(y_ptr as *const u8, y_len) };
             let u = unsafe { std::slice::from_raw_parts(u_ptr as *const u8, u_len) };
             let v = unsafe { std::slice::from_raw_parts(v_ptr as *const u8, v_len) };
@@ -482,7 +482,7 @@ fn rust_nv12_planes_to_rgb24<'py>(
     let uv_len = uv_buf.len_bytes();
 
     let rgb = py
-        .allow_threads(|| {
+        .detach(|| {
             let y = unsafe { std::slice::from_raw_parts(y_ptr as *const u8, y_len) };
             let uv = unsafe { std::slice::from_raw_parts(uv_ptr as *const u8, uv_len) };
             nv12_to_rgb24_simd(y, uv, y_stride, uv_stride, width, height)
@@ -532,7 +532,7 @@ fn rust_transform_nv12_to_rgb24<'py>(
     let eff_h = (out_h.max(16)) & !1;
 
     let rgb = py
-        .allow_threads(|| {
+        .detach(|| {
             let y = unsafe { std::slice::from_raw_parts(y_ptr as *const u8, y_len) };
             let uv = unsafe { std::slice::from_raw_parts(uv_ptr as *const u8, uv_len) };
             transform_nv12_simd(
@@ -596,7 +596,7 @@ fn rust_transform_nv12_to_vcam<'py>(
     let fmt = OutputPixelFormat::parse(pixel_format);
 
     let out = py
-        .allow_threads(|| {
+        .detach(|| {
             let y = unsafe { std::slice::from_raw_parts(y_ptr as *const u8, y_len) };
             let uv = unsafe { std::slice::from_raw_parts(uv_ptr as *const u8, uv_len) };
             transform_nv12_simd(
@@ -680,7 +680,7 @@ impl PyDecodedFrame {
         let eff_w = (out_w.max(16)) & !1;
         let eff_h = (out_h.max(16)) & !1;
         let rgb = py
-            .allow_threads(|| {
+            .detach(|| {
                 frame.transform_simd(
                     crop,
                     rotation_deg,
@@ -722,7 +722,7 @@ impl PyDecodedFrame {
         };
         let fmt = OutputPixelFormat::parse(pixel_format);
         let out = py
-            .allow_threads(|| {
+            .detach(|| {
                 frame.transform_simd(crop, rotation_deg, mirror_h, stretch, out_w, out_h, fmt)
             })
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
@@ -734,7 +734,7 @@ impl PyDecodedFrame {
         let frame = Arc::clone(&self.inner);
         let (h, w) = (frame.height, frame.width);
         let rgb = py
-            .allow_threads(|| frame.to_rgb24_simd())
+            .detach(|| frame.to_rgb24_simd())
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         let arr = Array3::from_shape_vec((h, w, 3), rgb)
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
@@ -744,7 +744,7 @@ impl PyDecodedFrame {
     /// Zero-color-matrix packed NV12 bytes.
     fn to_nv12<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u8>> {
         let frame = Arc::clone(&self.inner);
-        let nv12 = py.allow_threads(|| frame.to_packed_nv12());
+        let nv12 = py.detach(|| frame.to_packed_nv12());
         PyArray1::from_vec(py, nv12)
     }
 }
@@ -825,7 +825,7 @@ impl PyNativeDecoder {
             out_w,
             out_h,
         };
-        py.allow_threads(|| -> Result<bool, String> {
+        py.detach(|| -> Result<bool, String> {
             let mut g = self.inner.lock().map_err(|_| "decoder lock poisoned".to_string())?;
             g.set_hw_crop_resize(Some(spec)).map_err(|e| e.to_string())
         })
@@ -833,7 +833,7 @@ impl PyNativeDecoder {
     }
 
     fn clear_hw_crop_resize(&self, py: Python<'_>) -> PyResult<bool> {
-        py.allow_threads(|| -> Result<bool, String> {
+        py.detach(|| -> Result<bool, String> {
             let mut g = self.inner.lock().map_err(|_| "decoder lock poisoned".to_string())?;
             g.set_hw_crop_resize(None).map_err(|e| e.to_string())
         })
@@ -861,7 +861,7 @@ impl PyNativeDecoder {
     /// Decode one access unit natively in Rust (GIL-free) into a zero-4K-RGB `RustDecodedFrame` handle.
     fn decode_frame(&self, py: Python<'_>, nalu_bytes: &[u8]) -> PyResult<Option<PyDecodedFrame>> {
         let decoded = py
-            .allow_threads(|| -> Result<Option<DecodedFrame>, String> {
+            .detach(|| -> Result<Option<DecodedFrame>, String> {
                 let mut g = self.inner.lock().map_err(|_| "decoder lock poisoned".to_string())?;
                 g.decode(nalu_bytes).map_err(|e| e.to_string())
             })
@@ -876,7 +876,7 @@ impl PyNativeDecoder {
         nalu_bytes: &[u8],
     ) -> PyResult<Option<Bound<'py, PyArray3<u8>>>> {
         let decoded = py
-            .allow_threads(|| -> Result<Option<(usize, usize, Vec<u8>)>, String> {
+            .detach(|| -> Result<Option<(usize, usize, Vec<u8>)>, String> {
                 let mut g = self.inner.lock().map_err(|_| "decoder lock poisoned".to_string())?;
                 let Some(df) = g.decode(nalu_bytes).map_err(|e| e.to_string())? else {
                     return Ok(None);
@@ -903,7 +903,7 @@ impl PyNativeDecoder {
         nalu_bytes: &[u8],
     ) -> PyResult<Option<(usize, usize, Bound<'py, PyArray1<u8>>)>> {
         let decoded = py
-            .allow_threads(|| -> Result<Option<(usize, usize, Vec<u8>)>, String> {
+            .detach(|| -> Result<Option<(usize, usize, Vec<u8>)>, String> {
                 let mut g = self.inner.lock().map_err(|_| "decoder lock poisoned".to_string())?;
                 let Some(df) = g.decode(nalu_bytes).map_err(|e| e.to_string())? else {
                     return Ok(None);
@@ -993,7 +993,7 @@ impl PyNativeMediaSession {
         };
         let fmt = OutputPixelFormat::parse(pixel_format);
         let res = py
-            .allow_threads(|| self.inner.render_latest(params, fmt))
+            .detach(|| self.inner.render_latest(params, fmt))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         Ok(res.map(|(seq, bytes)| (seq, PyArray1::from_vec(py, bytes))))
     }
@@ -1075,7 +1075,7 @@ impl PyShmVideoWriter {
         } else {
             timestamp_ns
         };
-        py.allow_threads(|| {
+        py.detach(|| {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard.write_frame(slice, width, height, fps_num, fps_den, fmt, rotation_deg, mirror_h, ts)
         })
@@ -1125,7 +1125,7 @@ impl PyShmVideoReader {
         last_seq: u64,
         timeout_ms: u64,
     ) -> PyResult<(String, Option<Bound<'py, PyDict>>, Option<Bound<'py, PyArray1<u8>>>)> {
-        let (outcome, data_copy) = py.allow_threads(|| {
+        let (outcome, data_copy) = py.detach(|| {
             let mut buf = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             let out = self.inner.wait_next_frame(
                 last_seq,

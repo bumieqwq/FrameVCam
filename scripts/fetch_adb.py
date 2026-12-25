@@ -55,6 +55,15 @@ SPECS: dict[str, PlatformToolsSpec] = {
         ),
         executable="adb",
     ),
+    "linux": PlatformToolsSpec(
+        url=f"https://dl.google.com/android/repository/platform-tools_r{PLATFORM_TOOLS_VERSION}-linux.zip",
+        sha256="dc3b78d8707b2163a510bc6a4715315e7735df71282d5112544fceeb96ad9ec8",
+        extract_files=(
+            "platform-tools/adb",
+            "platform-tools/NOTICE.txt",
+        ),
+        executable="adb",
+    ),
 }
 
 
@@ -63,6 +72,8 @@ def detect_target_platform() -> str:
         return "windows"
     if sys.platform == "darwin":
         return "macos"
+    if sys.platform.startswith("linux"):
+        return "linux"
     raise RuntimeError(f"Unsupported platform for bundled ADB fetch: {sys.platform}")
 
 

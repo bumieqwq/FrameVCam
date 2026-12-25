@@ -10,7 +10,7 @@ name = "vcam_core"
 crate-type = ["cdylib"]
 
 [dependencies]
-numpy = "0.24"
-pyo3 = { version = "0.24", features = ["extension-module"] }
+numpy = "0.27"
+pyo3 = { version = "0.27", features = ["extension-module"] }
 vcam-media-native = { path = "../vcam-media-native" }
 vcam-proto = { path = "../vcam-proto" }

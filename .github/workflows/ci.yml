@@ -26,6 +26,10 @@ jobs:
             os: macos-15-intel
             python-version: "3.11"
             req-file: requirements-mac12.txt
+          - name: Linux x64
+            os: ubuntu-24.04
+            python-version: "3.12"
+            req-file: requirements-linux.txt
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -45,6 +49,15 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
 
+      - name: Install Linux Qt6 offscreen runtime libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxcb-cursor0 libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1 \
+            libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+            libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0
+
       - name: Run Rust unit tests & build native plugins/drivers
         shell: bash
         env:
@@ -61,11 +74,14 @@ jobs:
             cp target/mf-build/Release/vcam_mf_source64.dll target/release/vcam_mf_source64.dll
             cp target/mf-build/Release/vcam_mf_ctl.exe target/release/vcam_mf_ctl.exe
             ./target/mf-build/Release/vcam_mf_inproc_probe.exe
-          else
+          elif [ "${{ runner.os }}" = "macOS" ]; then
             cargo test -p vcam-proto -p vcam-media-native -p vcam-obs-plugin
             cargo build --release --target x86_64-apple-darwin -p vcam-obs-plugin
             mkdir -p target/release
             cp target/x86_64-apple-darwin/release/libvcam_obs.dylib target/release/libvcam_obs.dylib
+          else
+            cargo test -p vcam-proto -p vcam-media-native -p vcam-obs-plugin
+            cargo build --release -p vcam-obs-plugin
           fi
 
       - name: Install dependencies and build Rust PyO3 core
