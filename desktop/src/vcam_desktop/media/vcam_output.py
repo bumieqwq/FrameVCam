@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
 import hashlib
 import os
 from pathlib import Path
@@ -9,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import time
+from typing import Callable
 
 import numpy as np
 
@@ -21,6 +24,7 @@ VCAM_DSHOW_CLSID = "{7C4E9B21-6F3A-4D88-B9E2-5A1D3F8E4C01}"
 VCAM_MF_SOURCE_CLSID = "{8D5FA032-7A4B-4E99-CAF3-6B2E409F5D02}"
 VCAM_DEFAULT_SHM_CHANNEL = "VCamVideoShmV1"
 VCAM_VIRTUALCAM_SHM_CHANNEL = "VCamVirtualCamShmV1"
+VCAM_MF_GLOBAL_SHM_CHANNEL = r"Global\VCamMfShmV1"
 VCAM_DEVICE_DISPLAY_NAME = "FrameVCam"
 VCAM_MF_DEVICE_DISPLAY_NAME = "FrameVCam (MF)"
 _VCAM_MF_REG_KEY = r"SOFTWARE\FrameVCam\MfVirtualCamera"
@@ -489,8 +493,8 @@ def register_vcam_mf_driver(
     elevated: bool = True,
 ) -> tuple[bool, str]:
     """Deploy `vcam_mf_source64.dll` + `vcam_mf_ctl.exe` to `%ProgramData%\\FrameVCam\\drivers`,
-    configure cross-session `%ProgramData%\\FrameVCam\\shm` ACLs, register COM CLSID, and
-    persist the L2 System-lifetime `FrameVCam (MF)` Windows 11 virtual camera in a single UAC prompt."""
+    clean up any legacy disk-backed `shm` folder, register COM CLSID, and persist the L2
+    System-lifetime `FrameVCam (MF)` Windows 11 virtual camera in a single UAC prompt."""
     if sys.platform != "win32":
         return False, "Windows 11 原生 Media Foundation 驱动仅支持 Windows 11 平台。"
     if not is_win11_mf_vcam_supported():
@@ -504,7 +508,7 @@ def register_vcam_mf_driver(
         return False, "未找到 vcam_mf_ctl.exe，请先构建 native/vcam-mf-source。"
 
     drv_dir = installed_vcam_driver_dir()
-    shm_dir = installed_vcam_shm_dir()
+    legacy_shm_dir = installed_vcam_shm_dir()
     dst_dll = drv_dir / "vcam_mf_source64.dll"
     dst_ctl = drv_dir / "vcam_mf_ctl.exe"
     reg64 = _system_regsvr32("64")
@@ -514,7 +518,8 @@ def register_vcam_mf_driver(
             "$ErrorActionPreference = 'Stop'",
             _PS_STAGE_DLL_HELPER,
             f"New-Item -ItemType Directory -Force -Path {_ps_quote(str(drv_dir))} | Out-Null",
-            f"New-Item -ItemType Directory -Force -Path {_ps_quote(str(shm_dir))} | Out-Null",
+            # Clean up legacy v0.11.0 file-backed SHM folder so zero disk writes or stale files remain
+            f"if (Test-Path -LiteralPath {_ps_quote(str(legacy_shm_dir))}) {{ Remove-Item -LiteralPath {_ps_quote(str(legacy_shm_dir))} -Recurse -Force -ErrorAction SilentlyContinue }}",
         ]
         if dst_dll.resolve() != src_dll.resolve():
             steps.append(f"Stage-Dll {_ps_quote(str(src_dll))} {_ps_quote(str(dst_dll))}")
@@ -522,7 +527,6 @@ def register_vcam_mf_driver(
             steps.append(f"Stage-Dll {_ps_quote(str(src_ctl))} {_ps_quote(str(dst_ctl))}")
         steps.extend([
             f"icacls {_ps_quote(str(drv_dir))} /grant '*S-1-5-19:(OI)(CI)RX' '*S-1-5-32-545:(OI)(CI)RX' '*S-1-15-2-1:(OI)(CI)RX' /Q | Out-Null",
-            f"icacls {_ps_quote(str(shm_dir))} /grant '*S-1-5-32-545:(OI)(CI)M' '*S-1-5-19:(OI)(CI)R' '*S-1-5-18:(OI)(CI)F' /Q | Out-Null",
             f"$pReg = Start-Process -FilePath {_ps_quote(reg64)} -ArgumentList @('/s', {_ps_quote(str(dst_dll))}) -Wait -PassThru",
             "if ($pReg.ExitCode -ne 0) { exit $pReg.ExitCode }",
             f"$pCtl = Start-Process -FilePath {_ps_quote(str(dst_ctl))} -ArgumentList @('register') -Wait -PassThru -WindowStyle Hidden",
@@ -535,14 +539,13 @@ def register_vcam_mf_driver(
         if ok and is_vcam_mf_driver_registered():
             return (
                 True,
-                f"已成功注册 Windows 11 原生虚拟摄像头驱动（常驻系统设备，位于 {drv_dir}）。\n"
-                "系统相机、新版 Teams 及浏览器中将显示为「FrameVCam (MF) Windows Virtual Camera」，"
+                f"已成功注册 Windows 11 原生虚拟摄像头驱动（纯内存零硬盘写入 · 常驻系统设备，位于 {drv_dir}）。\n"
+                "系统相机、新版 Teams 及浏览器中将显示为「FrameVCam (MF) (Windows 虚拟摄像头)」，"
                 "与经典 DirectShow「FrameVCam」清晰区分且可安全共存。",
             )
         return False, format_mf_register_error(code)
 
     try:
-        shm_dir.mkdir(parents=True, exist_ok=True)
         if dst_dll.resolve() != src_dll.resolve():
             _stage_dll_file(src_dll, dst_dll)
         if dst_ctl.resolve() != src_ctl.resolve():
@@ -557,6 +560,105 @@ def register_vcam_mf_driver(
     if p_ctl.returncode != 0:
         return False, format_mf_register_error(p_ctl.returncode)
     return True, f"已注册 Windows 11 原生虚拟摄像头驱动（{VCAM_MF_DEVICE_DISPLAY_NAME}）。"
+
+
+def ensure_mf_global_shm_via_uac(
+    on_ready: Callable[[], bool] | None = None,
+    *,
+    ctl_path: Path | None = None,
+    timeout_ms: int = 8000,
+) -> tuple[bool, str]:
+    """R2 UAC fallback: launch short-lived elevated `vcam_mf_ctl.exe create_global_shm` to create
+    pure-RAM `Global\\VCamMfShmV1` (0 SSD writes), hand off to non-admin Desktop via `on_ready()`,
+    then immediately exit the elevated helper."""
+    if sys.platform != "win32":
+        return False, "仅 Windows 11 支持 Global 纯内存通道。"
+    persisted_ctl = installed_vcam_driver_dir() / "vcam_mf_ctl.exe"
+    ctl = ctl_path or (persisted_ctl if persisted_ctl.is_file() else None) or find_built_vcam_mf_ctl_exe()
+    if ctl is None or not ctl.is_file():
+        return False, "未找到 vcam_mf_ctl.exe，请先注册 Windows 11 原生驱动 (MF)。"
+
+    k32 = ctypes.windll.kernel32
+    shell32 = ctypes.windll.shell32
+    k32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CreateEventW.restype = wintypes.HANDLE
+    k32.SetEvent.argtypes = [wintypes.HANDLE]
+    k32.SetEvent.restype = wintypes.BOOL
+    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    k32.WaitForSingleObject.restype = wintypes.DWORD
+    k32.WaitForMultipleObjects.argtypes = [wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE), wintypes.BOOL, wintypes.DWORD]
+    k32.WaitForMultipleObjects.restype = wintypes.DWORD
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+
+    SEE_MASK_NOCLOSEPROCESS = 0x00000040
+    SW_HIDE = 0
+    WAIT_OBJECT_0 = 0x00000000
+
+    class SHELLEXECUTEINFOW(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("fMask", wintypes.ULONG),
+            ("hwnd", wintypes.HWND),
+            ("lpVerb", wintypes.LPCWSTR),
+            ("lpFile", wintypes.LPCWSTR),
+            ("lpParameters", wintypes.LPCWSTR),
+            ("lpDirectory", wintypes.LPCWSTR),
+            ("nShow", ctypes.c_int),
+            ("hInstApp", wintypes.HINSTANCE),
+            ("lpIDList", ctypes.c_void_p),
+            ("lpClass", wintypes.LPCWSTR),
+            ("hkeyClass", wintypes.HKEY),
+            ("dwHotKey", wintypes.DWORD),
+            ("hIconOrMonitor", wintypes.HANDLE),
+            ("hProcess", wintypes.HANDLE),
+        ]
+
+    shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(SHELLEXECUTEINFOW)]
+    shell32.ShellExecuteExW.restype = wintypes.BOOL
+
+    tag = f"{os.getpid()}_{time.time_ns()}"
+    ready_name = f"Local\\VCamMfReady_{tag}"
+    ack_name = f"Local\\VCamMfAck_{tag}"
+
+    h_ready = k32.CreateEventW(None, True, False, ready_name)
+    h_ack = k32.CreateEventW(None, True, False, ack_name)
+    if not h_ready or not h_ack:
+        if h_ready:
+            k32.CloseHandle(h_ready)
+        if h_ack:
+            k32.CloseHandle(h_ack)
+        return False, "无法创建本地同步事件对象。"
+
+    sei = SHELLEXECUTEINFOW()
+    sei.cbSize = ctypes.sizeof(SHELLEXECUTEINFOW)
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS
+    sei.lpVerb = "runas"
+    sei.lpFile = str(ctl)
+    sei.lpParameters = f'create_global_shm "{ready_name}" "{ack_name}" {int(timeout_ms)}'
+    sei.nShow = SW_HIDE
+
+    try:
+        if not shell32.ShellExecuteExW(ctypes.byref(sei)):
+            err = int(ctypes.GetLastError())
+            return False, format_mf_register_error(err)
+
+        handles = (wintypes.HANDLE * 2)(h_ready, sei.hProcess)
+        wait_res = k32.WaitForMultipleObjects(2, handles, False, int(timeout_ms))
+        if wait_res != WAIT_OBJECT_0:
+            return False, "UAC 预建纯内存通道超时或提权助手异常退出。"
+
+        attached = True if on_ready is None else bool(on_ready())
+        k32.SetEvent(h_ack)
+        if sei.hProcess:
+            k32.WaitForSingleObject(sei.hProcess, 3000)
+        if attached:
+            return True, "已通过 UAC 兜底预建纯内存 Global\\VCamMfShmV1 通道并成功接管（0 硬盘写入，提权助手已退出）。"
+        return False, "纯内存通道已创建，但当前非管理员进程挂载失败。"
+    finally:
+        if sei.hProcess:
+            k32.CloseHandle(sei.hProcess)
+        k32.CloseHandle(h_ready)
+        k32.CloseHandle(h_ack)
 
 
 def unregister_vcam_mf_driver(
@@ -604,6 +706,10 @@ def unregister_vcam_mf_driver(
             steps.append(
                 f"if (Test-Path -LiteralPath {_ps_quote(str(p))}) {{ Remove-Item -LiteralPath {_ps_quote(str(p))} -Force -ErrorAction SilentlyContinue }}"
             )
+        legacy_shm_dir = installed_vcam_shm_dir()
+        steps.append(
+            f"if (Test-Path -LiteralPath {_ps_quote(str(legacy_shm_dir))}) {{ Remove-Item -LiteralPath {_ps_quote(str(legacy_shm_dir))} -Recurse -Force -ErrorAction SilentlyContinue }}"
+        )
         for p in (persisted_dll, persisted_ctl):
             steps.append(
                 f"Get-ChildItem -LiteralPath {_ps_quote(str(drv_dir))} -Filter {_ps_quote(p.name + '.old.*')} -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue"
@@ -688,19 +794,19 @@ def build_missing_driver_help() -> str:
 
 
 class VirtualCamOutput:
-    """Thin lifecycle manager supporting FrameVCam DirectShow (`vcam`), Windows 11 MF (`vcam_mf`),
-    auto dual-feed coexistence, and `pyvirtualcam` backends."""
+    """Thin lifecycle manager supporting FrameVCam DirectShow (`vcam`), pure-RAM Windows 11 MF (`vcam_mf`),
+    auto dual-feed coexistence, and `pyvirtualcam` backends (0 bytes SSD writes)."""
 
     def __init__(
         self,
         shm_channel: str = VCAM_VIRTUALCAM_SHM_CHANNEL,
-        mf_shm_file: Path | None = None,
+        mf_shm_channel: str = VCAM_MF_GLOBAL_SHM_CHANNEL,
     ) -> None:
         self._cam = None
         self._shm_writer = None
         self._mf_shm_writer = None
         self._shm_channel = shm_channel
-        self._mf_shm_file = mf_shm_file
+        self._mf_shm_channel = mf_shm_channel
         self._next_pace_ts = 0.0
         self._width = 1280
         self._height = 720
@@ -716,6 +822,24 @@ class VirtualCamOutput:
             or self._shm_writer is not None
             or self._mf_shm_writer is not None
         )
+
+    @property
+    def uses_mf_channel(self) -> bool:
+        return self._mf_shm_writer is not None
+
+    @property
+    def is_mf_attached(self) -> bool:
+        if self._mf_shm_writer is None:
+            return False
+        return bool(getattr(self._mf_shm_writer, "is_attached", True))
+
+    def attach_mf_now(self) -> bool:
+        """Immediately attempt to attach pure-RAM Global\\VCamMfShmV1 (used by R2 UAC fallback)."""
+        if self._mf_shm_writer is None:
+            return False
+        if hasattr(self._mf_shm_writer, "try_attach"):
+            return bool(self._mf_shm_writer.try_attach())
+        return self.is_mf_attached
 
     @property
     def pixel_format(self) -> str:
@@ -744,16 +868,8 @@ class VirtualCamOutput:
         ds_writer = rc.RustShmVideoWriter(self._shm_channel) if use_dshow else None
         mf_writer = None
         if use_mf:
-            mf_path = self._mf_shm_file or mf_vcam_shm_file_path()
-            try:
-                mf_writer = rc.RustShmVideoWriter(self._shm_channel, str(mf_path))
-            except Exception as exc:
-                if ds_writer is None:
-                    raise RuntimeError(
-                        f"无法打开 Windows 11 原生驱动共享内存文件 ({mf_path})。\n"
-                        "请先点击「注册 Win11 原生驱动 (MF)」完成目录权限初始化，或改用经典 DirectShow 驱动。\n"
-                        f"底层详情：{exc}"
-                    ) from exc
+            # 100% pure-RAM Global\VCamMfShmV1 lazy attachment (R1 zero-UAC, 0 bytes SSD write; R2 UAC fallback supported)
+            mf_writer = rc.RustShmVideoWriter(self._mf_shm_channel, None, True)
 
         self._shm_writer = ds_writer
         self._mf_shm_writer = mf_writer

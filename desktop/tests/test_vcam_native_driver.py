@@ -106,7 +106,8 @@ def test_gate_d_compiled_vcam_virtualcam64_dll_exports_and_inproc_4k_capture() -
 
     assert total_box[0] >= 4
     assert any(length == y_len * 3 // 2 and y >= 110 and uv >= 150 for length, y, uv in received)
-    assert any(length == y_len * 3 // 2 and y == 28 and uv == 128 for length, y, uv in received)
+    # SMPTE TV No-Signal standby card: bar 0 (75% Silver-White) at (0,0) has Y=180, U=128
+    assert any(length == y_len * 3 // 2 and y == 180 and uv == 128 for length, y, uv in received)
 
 
 @pytest.mark.skipif(not rust_enabled(), reason="Rust vcam_core SHM writer required")

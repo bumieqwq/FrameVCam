@@ -1,16 +1,19 @@
 #pragma once
 
 // Exact C++ ABI mirror of crates/vcam-proto/src/shm.rs (VCSH v1, 3-slot lock-free seqlock).
-// Allows Session-0 LOCAL SERVICE (Windows Camera FrameServer) to map the same file-backed
-// ring written by non-admin Session-1 VCamDesktop.exe with zero SeCreateGlobalPrivilege.
+// Uses 100% PURE-RAM pagefile-backed CreateFileMappingW(INVALID_HANDLE_VALUE, ..., L"Global\\VCamMfShmV1")
+// with ZERO disk I/O and ZERO SSD wear.
 
 #include <windows.h>
+#include <sddl.h>
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
 #include <string>
 #include <vector>
+
+#include "guids.h"
 
 namespace vcam_mf {
 
@@ -77,7 +80,7 @@ inline bool IsProcessAlive(uint32_t pid) noexcept {
     }
     HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!h) {
-        // ERROR_ACCESS_DENIED means the process exists in another security context (e.g. Session-1 user vs LOCAL SERVICE).
+        // ERROR_ACCESS_DENIED means the process exists in another security context (Session 1 user vs LOCAL SERVICE).
         return GetLastError() == ERROR_ACCESS_DENIED;
     }
     DWORD code = 0;
@@ -86,18 +89,18 @@ inline bool IsProcessAlive(uint32_t pid) noexcept {
     return ok && code == STILL_ACTIVE;
 }
 
-class ShmFileReader {
+class ShmRamReader {
 public:
-    ShmFileReader() = default;
-    ~ShmFileReader() { Close(); }
+    ShmRamReader() = default;
+    ~ShmRamReader() { Close(); }
 
-    ShmFileReader(const ShmFileReader&) = delete;
-    ShmFileReader& operator=(const ShmFileReader&) = delete;
+    ShmRamReader(const ShmRamReader&) = delete;
+    ShmRamReader& operator=(const ShmRamReader&) = delete;
 
-    void SetPath(std::wstring path) {
-        if (path != m_path) {
+    void SetName(std::wstring name) {
+        if (name != m_name) {
             Close();
-            m_path = std::move(path);
+            m_name = std::move(name);
         }
     }
 
@@ -110,66 +113,69 @@ public:
             CloseHandle(m_map);
             m_map = nullptr;
         }
-        if (m_file != INVALID_HANDLE_VALUE) {
-            CloseHandle(m_file);
-            m_file = INVALID_HANDLE_VALUE;
-        }
     }
 
+    // R1 Core: Open existing pure-RAM Global\VCamMfShmV1, or create it directly in pure RAM
+    // using FrameServer's LOCAL SERVICE SeCreateGlobalPrivilege with explicit IU:RW SDDL.
     bool EnsureMapped() noexcept {
         if (m_view) {
             return true;
         }
-        if (m_path.empty()) {
+        if (m_name.empty()) {
             return false;
         }
-        HANDLE hFile = CreateFileW(
-            m_path.c_str(),
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            nullptr,
-            OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL,
-            nullptr
-        );
-        if (hFile == INVALID_HANDLE_VALUE) {
-            return false;
-        }
-        LARGE_INTEGER fsz{};
-        if (!GetFileSizeEx(hFile, &fsz) || static_cast<uint64_t>(fsz.QuadPart) < kShmTotalBytes) {
-            CloseHandle(hFile);
-            return false;
-        }
-        HANDLE hMap = CreateFileMappingW(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+
+        // 1) Try opening an already-created pure-RAM mapping (e.g., created by R2 helper or elevated Desktop)
+        HANDLE hMap = OpenFileMappingW(FILE_MAP_READ, FALSE, m_name.c_str());
+
+        // 2) Otherwise create it in 100% pure RAM (INVALID_HANDLE_VALUE -> 0 bytes SSD write!)
         if (!hMap) {
-            CloseHandle(hFile);
+            PSECURITY_DESCRIPTOR pSd = nullptr;
+            SECURITY_ATTRIBUTES sa{};
+            sa.nLength = sizeof(SECURITY_ATTRIBUTES);
+            sa.bInheritHandle = FALSE;
+            const BOOL sdOk = ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                kGlobalShmSddl, SDDL_REVISION_1, &pSd, nullptr
+            );
+            if (sdOk && pSd) {
+                sa.lpSecurityDescriptor = pSd;
+            }
+            const DWORD maxHigh = static_cast<DWORD>(static_cast<uint64_t>(kShmTotalBytes) >> 32);
+            const DWORD maxLow = static_cast<DWORD>(static_cast<uint64_t>(kShmTotalBytes) & 0xFFFFFFFFull);
+            hMap = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                (sdOk && pSd) ? &sa : nullptr,
+                PAGE_READWRITE,
+                maxHigh,
+                maxLow,
+                m_name.c_str()
+            );
+            if (pSd) {
+                LocalFree(pSd);
+            }
+        }
+        if (!hMap) {
             return false;
         }
+
         const void* view = MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, kShmTotalBytes);
         if (!view) {
             CloseHandle(hMap);
-            CloseHandle(hFile);
             return false;
         }
-        const auto* hdr = reinterpret_cast<const ShmHeader*>(view);
-        if (std::memcmp(hdr->magic, kShmMagic, 4) != 0 || hdr->version != kShmVersion) {
-            UnmapViewOfFile(view);
-            CloseHandle(hMap);
-            CloseHandle(hFile);
-            return false;
-        }
-        m_file = hFile;
         m_map = hMap;
         m_view = reinterpret_cast<const uint8_t*>(view);
         return true;
     }
 
-    // Peek active dimensions/FPS if writer is currently active & alive (used to prioritize media type 0).
     bool PeekActiveGeometry(uint32_t& outW, uint32_t& outH, uint32_t& outFps) noexcept {
         if (!EnsureMapped()) {
             return false;
         }
         const auto* hdr = reinterpret_cast<const ShmHeader*>(m_view);
+        if (std::memcmp(hdr->magic, kShmMagic, 4) != 0 || hdr->version != kShmVersion) {
+            return false;
+        }
         if (hdr->state.load(std::memory_order_acquire) == 0) {
             return false;
         }
@@ -205,6 +211,9 @@ public:
             return ShmReadResult::Inactive;
         }
         const auto* hdr = reinterpret_cast<const ShmHeader*>(m_view);
+        if (std::memcmp(hdr->magic, kShmMagic, 4) != 0 || hdr->version != kShmVersion) {
+            return ShmReadResult::Inactive;
+        }
         if (hdr->state.load(std::memory_order_acquire) == 0) {
             return ShmReadResult::Inactive;
         }
@@ -260,25 +269,21 @@ public:
     }
 
 private:
-    std::wstring m_path;
-    HANDLE m_file = INVALID_HANDLE_VALUE;
+    std::wstring m_name;
     HANDLE m_map = nullptr;
     const uint8_t* m_view = nullptr;
 };
 
-// Fill clean charcoal standby NV12 (Y=28, UV=128) matching DirectShow FrameVCam standby.
-inline void FillStandbyNv12(uint8_t* dst, uint32_t dstW, uint32_t dstH, uint32_t dstPitch) noexcept {
-    const uint32_t yBytes = dstW;
+inline void FillBlackLetterboxNv12(uint8_t* dst, uint32_t dstW, uint32_t dstH, uint32_t dstPitch) noexcept {
     for (uint32_t y = 0; y < dstH; ++y) {
-        std::memset(dst + static_cast<size_t>(y) * dstPitch, 28, yBytes);
+        std::memset(dst + static_cast<size_t>(y) * dstPitch, 16, dstW);
     }
     uint8_t* uvBase = dst + static_cast<size_t>(dstH) * dstPitch;
     for (uint32_t y = 0; y < dstH / 2; ++y) {
-        std::memset(uvBase + static_cast<size_t>(y) * dstPitch, 128, yBytes);
+        std::memset(uvBase + static_cast<size_t>(y) * dstPitch, 128, dstW);
     }
 }
 
-// Copy or aspect-preserving letterbox-scale source NV12 into destination NV12 surface (with arbitrary row pitch).
 inline void CopyOrScaleNv12(
     const uint8_t* src,
     uint32_t srcW,
@@ -306,8 +311,7 @@ inline void CopyOrScaleNv12(
         return;
     }
 
-    // Aspect-preserving letterbox region (even-aligned for NV12 4:2:0 chroma)
-    FillStandbyNv12(dst, dstW, dstH, dstPitch);
+    FillBlackLetterboxNv12(dst, dstW, dstH, dstPitch);
     const double scale = std::min(static_cast<double>(dstW) / srcW, static_cast<double>(dstH) / srcH);
     uint32_t fitW = std::max(2u, static_cast<uint32_t>(srcW * scale) & ~1u);
     uint32_t fitH = std::max(2u, static_cast<uint32_t>(srcH * scale) & ~1u);
@@ -341,7 +345,6 @@ inline uint8_t ClampU8(int v) noexcept {
     return static_cast<uint8_t>(v < 0 ? 0 : (v > 255 ? 255 : v));
 }
 
-// Convert contiguous NV12 (w x h) into top-down BGRA/RGB32 with arbitrary destination row pitch.
 inline void ConvertNv12ToRgb32(
     const uint8_t* nv12,
     uint32_t w,

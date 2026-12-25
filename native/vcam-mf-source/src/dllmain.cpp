@@ -16,28 +16,21 @@ std::atomic<long> g_dllRefCount{ 0 };
 
 namespace {
 HMODULE g_hModule = nullptr;
-std::mutex g_pathMutex;
-std::wstring g_testShmPath;
+std::mutex g_nameMutex;
+std::wstring g_testShmName;
 } // namespace
 
-std::wstring GetDefaultShmFilePath() {
-    wchar_t buf[MAX_PATH]{};
-    DWORD n = GetEnvironmentVariableW(L"ProgramData", buf, MAX_PATH);
-    std::wstring base = (n > 0 && n < MAX_PATH) ? std::wstring(buf, n) : std::wstring(L"C:\\ProgramData");
-    return base + kProgramDataShmRelPath;
-}
-
-std::wstring GetActiveShmFilePath() {
-    std::lock_guard<std::mutex> guard(g_pathMutex);
-    if (!g_testShmPath.empty()) {
-        return g_testShmPath;
+std::wstring GetActiveShmName() {
+    std::lock_guard<std::mutex> guard(g_nameMutex);
+    if (!g_testShmName.empty()) {
+        return g_testShmName;
     }
-    return GetDefaultShmFilePath();
+    return std::wstring(kDefaultGlobalShmName);
 }
 
-void SetTestShmFilePath(const wchar_t* path) {
-    std::lock_guard<std::mutex> guard(g_pathMutex);
-    g_testShmPath = path ? std::wstring(path) : std::wstring();
+void SetTestShmName(const wchar_t* name) {
+    std::lock_guard<std::mutex> guard(g_nameMutex);
+    g_testShmName = name ? std::wstring(name) : std::wstring();
 }
 
 class FrameVCamClassFactory final
@@ -131,6 +124,6 @@ STDAPI DllUnregisterServer() {
     return HRESULT_FROM_WIN32(st);
 }
 
-extern "C" void __stdcall vcam_mf_set_shm_path_for_test(const wchar_t* path) {
-    vcam_mf::SetTestShmFilePath(path);
+extern "C" void __stdcall vcam_mf_set_shm_name_for_test(const wchar_t* name) {
+    vcam_mf::SetTestShmName(name);
 }
