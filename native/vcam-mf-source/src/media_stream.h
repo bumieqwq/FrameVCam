@@ -97,11 +97,15 @@ private:
     uint32_t m_fps = 60;
     LONGLONG m_lastSampleTime = 0;
 
-    ShmFileReader m_shm;
+    ShmRamReader m_shm;
     uint64_t m_lastShmSeq = 0;
     bool m_hasActiveFrame = false;
     uint32_t m_cachedSrcW = 0;
     uint32_t m_cachedSrcH = 0;
+    uint32_t m_standbyW = 0;
+    uint32_t m_standbyH = 0;
+    uint64_t m_standbyTick = 0;
+    std::vector<uint8_t> m_standbyBaseNv12;
     std::vector<uint8_t> m_shmScratch;
     std::vector<uint8_t> m_nv12Work;
 };

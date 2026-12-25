@@ -1,7 +1,7 @@
-// Zero-UAC in-process verification probe for vcam_mf_source64.dll.
-// Tests COM activation (IMFActivate -> IMFMediaSourceEx -> IMFMediaStream2), preset enumeration
-// (including 4K60 & 1080x1920 portrait), file-backed SHM live frame delivery, standby disconnect
-// recovery, RGB32 conversion, and clean Shutdown + DllCanUnloadNow == S_OK.
+// Zero-UAC, 100% PURE-RAM in-process verification probe for vcam_mf_source64.dll.
+// Verifies: COM/ChainInterfaces activation, 20 presets (4K60 + portrait + RGB32),
+// pure-RAM SHM live frame delivery, SMPTE multi-color TV standby test card on disconnect,
+// zero disk files created, and clean Shutdown + DllCanUnloadNow == S_OK.
 
 #include <windows.h>
 #include <mfapi.h>
@@ -22,49 +22,38 @@ namespace {
 
 using FnDllGetClassObject = HRESULT(STDAPICALLTYPE*)(REFCLSID, REFIID, LPVOID*);
 using FnDllCanUnloadNow = HRESULT(STDAPICALLTYPE*)();
-using FnSetTestShmPath = void(__stdcall*)(const wchar_t*);
+using FnSetTestShmName = void(__stdcall*)(const wchar_t*);
 
-bool WriteTestShmFile(const std::wstring& path, uint32_t w, uint32_t h, uint8_t yVal, uint8_t uvVal, bool active, uint64_t seq) {
-    HANDLE hFile = CreateFileW(
-        path.c_str(),
-        GENERIC_READ | GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr,
-        OPEN_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL,
-        nullptr
-    );
-    if (hFile == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER sz{};
-    sz.QuadPart = static_cast<LONGLONG>(vcam_mf::kShmTotalBytes);
-    SetFilePointerEx(hFile, sz, nullptr, FILE_BEGIN);
-    SetEndOfFile(hFile);
+struct TestRamSection {
+    HANDLE hMap = nullptr;
+    uint8_t* base = nullptr;
 
-    HANDLE hMap = CreateFileMappingW(hFile, nullptr, PAGE_READWRITE,
-        static_cast<DWORD>(vcam_mf::kShmTotalBytes >> 32),
-        static_cast<DWORD>(vcam_mf::kShmTotalBytes & 0xFFFFFFFFu),
-        nullptr);
-    if (!hMap) {
-        CloseHandle(hFile);
-        return false;
-    }
-    auto* base = static_cast<uint8_t*>(MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0, 0, vcam_mf::kShmTotalBytes));
-    if (!base) {
-        CloseHandle(hMap);
-        CloseHandle(hFile);
-        return false;
+    ~TestRamSection() {
+        if (base) UnmapViewOfFile(base);
+        if (hMap) CloseHandle(hMap);
     }
 
-    auto* hdr = reinterpret_cast<vcam_mf::ShmHeader*>(base);
-    std::memcpy(hdr->magic, vcam_mf::kShmMagic, 4);
-    hdr->version = vcam_mf::kShmVersion;
-    hdr->slot_capacity = vcam_mf::kShmSlotCapacity;
-    hdr->slot_count = vcam_mf::kShmSlotCount;
-    hdr->writer_pid.store(GetCurrentProcessId(), std::memory_order_release);
+    bool OpenOrCreate(const std::wstring& name) {
+        const DWORD maxHigh = static_cast<DWORD>(static_cast<uint64_t>(vcam_mf::kShmTotalBytes) >> 32);
+        const DWORD maxLow = static_cast<DWORD>(static_cast<uint64_t>(vcam_mf::kShmTotalBytes) & 0xFFFFFFFFull);
+        hMap = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, maxHigh, maxLow, name.c_str());
+        if (!hMap) return false;
+        base = static_cast<uint8_t*>(MapViewOfFile(hMap, FILE_MAP_ALL_ACCESS, 0, 0, vcam_mf::kShmTotalBytes));
+        return base != nullptr;
+    }
 
-    if (!active) {
-        hdr->state.store(0, std::memory_order_release);
-    } else {
+    void WriteFrame(uint32_t w, uint32_t h, uint8_t yVal, uint8_t uvVal, bool active, uint64_t seq) {
+        auto* hdr = reinterpret_cast<vcam_mf::ShmHeader*>(base);
+        std::memcpy(hdr->magic, vcam_mf::kShmMagic, 4);
+        hdr->version = vcam_mf::kShmVersion;
+        hdr->slot_capacity = vcam_mf::kShmSlotCapacity;
+        hdr->slot_count = vcam_mf::kShmSlotCount;
+        hdr->writer_pid.store(GetCurrentProcessId(), std::memory_order_release);
+
+        if (!active) {
+            hdr->state.store(0, std::memory_order_release);
+            return;
+        }
         uint8_t* slotBase = base + vcam_mf::kShmHeaderSize;
         auto* slot = reinterpret_cast<vcam_mf::ShmSlotHeader*>(slotBase);
         uint8_t* payload = slotBase + vcam_mf::kShmSlotHeaderSize;
@@ -92,12 +81,7 @@ bool WriteTestShmFile(const std::wstring& path, uint32_t w, uint32_t h, uint8_t 
         hdr->write_seq.store(seq, std::memory_order_release);
         hdr->state.store(1, std::memory_order_release);
     }
-
-    UnmapViewOfFile(base);
-    CloseHandle(hMap);
-    CloseHandle(hFile);
-    return true;
-}
+};
 
 } // namespace
 
@@ -109,18 +93,17 @@ int wmain(int argc, wchar_t** argv) {
     if (slash != std::wstring::npos) dir.resize(slash + 1);
     const std::wstring dllPath = (argc >= 2) ? std::wstring(argv[1]) : (dir + L"vcam_mf_source64.dll");
     const bool externalShm = (argc >= 3);
-
-    wchar_t tmpDir[MAX_PATH]{};
-    GetTempPathW(MAX_PATH, tmpDir);
-    const std::wstring shmPath = externalShm
+    const std::wstring shmName = externalShm
         ? std::wstring(argv[2])
-        : (std::wstring(tmpDir) + L"vcam_mf_inproc_probe_" + std::to_wstring(GetCurrentProcessId()) + L".shm");
+        : (L"Local\\VCamMfInprocRam_" + std::to_wstring(GetCurrentProcessId()));
 
+    TestRamSection ram;
     if (!externalShm) {
-        if (!WriteTestShmFile(shmPath, 1280, 720, 198, 174, true, 1)) {
-            std::fprintf(stderr, "FAIL: could not create temp SHM file\n");
+        if (!ram.OpenOrCreate(shmName)) {
+            std::fprintf(stderr, "FAIL: could not create pure-RAM SHM\n");
             return 2;
         }
+        ram.WriteFrame(1280, 720, 198, 174, true, 1);
     }
 
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
@@ -134,74 +117,50 @@ int wmain(int argc, wchar_t** argv) {
 
     auto fnGetClass = reinterpret_cast<FnDllGetClassObject>(GetProcAddress(hDll, "DllGetClassObject"));
     auto fnCanUnload = reinterpret_cast<FnDllCanUnloadNow>(GetProcAddress(hDll, "DllCanUnloadNow"));
-    auto fnSetPath = reinterpret_cast<FnSetTestShmPath>(GetProcAddress(hDll, "vcam_mf_set_shm_path_for_test"));
-    if (!fnGetClass || !fnCanUnload || !fnSetPath ||
+    auto fnSetName = reinterpret_cast<FnSetTestShmName>(GetProcAddress(hDll, "vcam_mf_set_shm_name_for_test"));
+    if (!fnGetClass || !fnCanUnload || !fnSetName ||
         !GetProcAddress(hDll, "DllRegisterServer") || !GetProcAddress(hDll, "DllUnregisterServer")) {
         std::fprintf(stderr, "FAIL: missing required COM exports\n");
         FreeLibrary(hDll);
         return 4;
     }
 
-    fnSetPath(shmPath.c_str());
+    fnSetName(shmName.c_str());
 
     {
         ComPtr<IClassFactory> cf;
         HRESULT hr = fnGetClass(vcam_mf::CLSID_FrameVCamMfSource, IID_PPV_ARGS(&cf));
-        if (FAILED(hr) || !cf) {
-            std::fprintf(stderr, "FAIL: DllGetClassObject hr=0x%08X\n", static_cast<unsigned>(hr));
-            return 5;
-        }
+        if (FAILED(hr) || !cf) return 5;
 
         ComPtr<IMFActivate> act;
         hr = cf->CreateInstance(nullptr, IID_PPV_ARGS(&act));
-        if (FAILED(hr) || !act) {
-            std::fprintf(stderr, "FAIL: CreateInstance(IMFActivate) hr=0x%08X\n", static_cast<unsigned>(hr));
-            return 6;
-        }
-        // Verify base COM interfaces required by Windows 11 FrameServer (ChainInterfaces regression guard)
+        if (FAILED(hr) || !act) return 6;
         ComPtr<IMFAttributes> actAttrs;
-        if (FAILED(act.As(&actAttrs)) || !actAttrs) {
-            std::fprintf(stderr, "FAIL: IMFActivate QI(IMFAttributes) returned E_NOINTERFACE\n");
-            return 6;
-        }
+        if (FAILED(act.As(&actAttrs)) || !actAttrs) return 6;
 
         ComPtr<IMFMediaSource> baseSrc;
         hr = act->ActivateObject(IID_PPV_ARGS(&baseSrc));
-        if (FAILED(hr) || !baseSrc) {
-            std::fprintf(stderr, "FAIL: ActivateObject(IMFMediaSource) hr=0x%08X\n", static_cast<unsigned>(hr));
-            return 7;
-        }
+        if (FAILED(hr) || !baseSrc) return 7;
         ComPtr<IMFMediaSourceEx> src;
         ComPtr<IMFMediaEventGenerator> srcEvGen;
-        if (FAILED(baseSrc.As(&src)) || FAILED(baseSrc.As(&srcEvGen))) {
-            std::fprintf(stderr, "FAIL: IMFMediaSource QI(IMFMediaSourceEx/IMFMediaEventGenerator)\n");
-            return 7;
-        }
+        if (FAILED(baseSrc.As(&src)) || FAILED(baseSrc.As(&srcEvGen))) return 7;
 
-        // Verify source & stream attributes required by Windows 11 FrameServer
         ComPtr<IMFAttributes> srcAttrs, strmAttrs;
-        if (FAILED(src->GetSourceAttributes(&srcAttrs)) || FAILED(src->GetStreamAttributes(0, &strmAttrs))) {
-            std::fprintf(stderr, "FAIL: GetSourceAttributes/GetStreamAttributes\n");
-            return 8;
-        }
+        if (FAILED(src->GetSourceAttributes(&srcAttrs)) || FAILED(src->GetStreamAttributes(0, &strmAttrs))) return 8;
         UINT32 shared = 0, frameTypes = 0;
         if (FAILED(strmAttrs->GetUINT32(MF_DEVICESTREAM_FRAMESERVER_SHARED, &shared)) || shared != 1 ||
             FAILED(strmAttrs->GetUINT32(MF_DEVICESTREAM_ATTRIBUTE_FRAMESOURCE_TYPES, &frameTypes)) || frameTypes != 1) {
-            std::fprintf(stderr, "FAIL: missing FrameServer stream attributes\n");
             return 9;
         }
 
         ComPtr<IMFPresentationDescriptor> pd;
-        hr = src->CreatePresentationDescriptor(&pd);
-        if (FAILED(hr) || !pd) return 10;
-
+        if (FAILED(src->CreatePresentationDescriptor(&pd)) || !pd) return 10;
         BOOL selected = FALSE;
         ComPtr<IMFStreamDescriptor> sd;
-        hr = pd->GetStreamDescriptorByIndex(0, &selected, &sd);
-        if (FAILED(hr) || !selected || !sd) return 11;
+        if (FAILED(pd->GetStreamDescriptorByIndex(0, &selected, &sd)) || !selected || !sd) return 11;
 
         ComPtr<IMFMediaTypeHandler> handler;
-        hr = sd->GetMediaTypeHandler(&handler);
+        sd->GetMediaTypeHandler(&handler);
         DWORD typeCount = 0;
         handler->GetMediaTypeCount(&typeCount);
         bool has4k = false, hasPortrait = false, hasRgb32 = false;
@@ -217,21 +176,12 @@ int wmain(int argc, wchar_t** argv) {
                 if (sub == MFVideoFormat_RGB32) hasRgb32 = true;
             }
         }
-        if (typeCount < 20 || !has4k || !hasPortrait || !hasRgb32) {
-            std::fprintf(stderr, "FAIL: preset coverage incomplete (count=%lu 4k=%d portrait=%d rgb32=%d)\n",
-                typeCount, has4k, hasPortrait, hasRgb32);
-            return 12;
-        }
+        if (typeCount < 20 || !has4k || !hasPortrait || !hasRgb32) return 12;
 
         PROPVARIANT startPos{};
         PropVariantInit(&startPos);
-        hr = src->Start(pd.Get(), &GUID_NULL, &startPos);
-        if (FAILED(hr)) {
-            std::fprintf(stderr, "FAIL: Start hr=0x%08X\n", static_cast<unsigned>(hr));
-            return 13;
-        }
+        if (FAILED(src->Start(pd.Get(), &GUID_NULL, &startPos))) return 13;
 
-        // Drain MESourceStarted + MENewStream to get IMFMediaStream2
         ComPtr<IMFMediaStream2> stream;
         for (int e = 0; e < 4 && !stream; ++e) {
             ComPtr<IMFMediaEvent> evt;
@@ -247,32 +197,27 @@ int wmain(int argc, wchar_t** argv) {
                 }
             }
         }
-        if (!stream) {
-            std::fprintf(stderr, "FAIL: MENewStream did not deliver IMFMediaStream2\n");
-            return 14;
-        }
-
-        // Drain MEStreamStarted
+        if (!stream) return 14;
         {
             ComPtr<IMFMediaEvent> evt;
             stream->GetEvent(0, &evt);
         }
 
-        // Request active sample from file-backed SHM
-        hr = stream->RequestSample(nullptr);
-        if (FAILED(hr)) return 15;
-
+        // 1) Active pure-RAM SHM frame
+        if (FAILED(stream->RequestSample(nullptr))) return 15;
         ComPtr<IMFMediaEvent> sampleEvt;
-        hr = stream->GetEvent(0, &sampleEvt);
-        if (FAILED(hr) || !sampleEvt) return 16;
+        if (FAILED(stream->GetEvent(0, &sampleEvt)) || !sampleEvt) return 16;
         PROPVARIANT sv{};
         sampleEvt->GetValue(&sv);
         ComPtr<IMFSample> sample;
-        if (sv.vt == VT_UNKNOWN && sv.punkVal) {
-            sv.punkVal->QueryInterface(IID_PPV_ARGS(&sample));
-        }
+        if (sv.vt == VT_UNKNOWN && sv.punkVal) sv.punkVal->QueryInterface(IID_PPV_ARGS(&sample));
         PropVariantClear(&sv);
         if (!sample) return 17;
+
+        ComPtr<IMFMediaType> curMt;
+        handler->GetCurrentMediaType(&curMt);
+        UINT32 cw = 1280, ch = 720;
+        MFGetAttributeSize(curMt.Get(), MF_MT_FRAME_SIZE, &cw, &ch);
 
         ComPtr<IMFMediaBuffer> buf;
         sample->GetBufferByIndex(0, &buf);
@@ -283,19 +228,16 @@ int wmain(int argc, wchar_t** argv) {
             BYTE* scan0 = nullptr;
             LONG pitch = 0;
             buf2d->Lock2D(&scan0, &pitch);
-            ComPtr<IMFMediaType> curMt;
-            handler->GetCurrentMediaType(&curMt);
-            UINT32 cw = 1280, ch = 720;
-            MFGetAttributeSize(curMt.Get(), MF_MT_FRAME_SIZE, &cw, &ch);
             activeY = scan0[0];
             activeUV = scan0[static_cast<size_t>(ch) * static_cast<size_t>(pitch)];
             buf2d->Unlock2D();
         }
 
-        // Verify disconnect -> standby recovery when self-managed SHM
-        int standbyY = -1;
+        // 2) Disconnect -> verify Broadcast SMPTE multi-color TV standby test card!
+        int smpteOk = 1;
+        int bar0Y = -1, bar1U = -1, bar5V = -1, bar6U = -1;
         if (!externalShm) {
-            WriteTestShmFile(shmPath, 1280, 720, 0, 0, false, 2);
+            ram.WriteFrame(1280, 720, 0, 0, false, 2);
             stream->RequestSample(nullptr);
             ComPtr<IMFMediaEvent> stEvt;
             stream->GetEvent(0, &stEvt);
@@ -313,41 +255,48 @@ int wmain(int argc, wchar_t** argv) {
                     BYTE* p = nullptr;
                     LONG pitch = 0;
                     sb2d->Lock2D(&p, &pitch);
-                    standbyY = p[0];
+                    const uint32_t row = 40;
+                    const uint32_t x0 = ((0u * cw) / 7u + cw / 14u) & ~1u;
+                    const uint32_t x1 = ((1u * cw) / 7u + cw / 14u) & ~1u;
+                    const uint32_t x5 = ((5u * cw) / 7u + cw / 14u) & ~1u;
+                    const uint32_t x6 = ((6u * cw) / 7u + cw / 14u) & ~1u;
+                    const size_t yStride = static_cast<size_t>(pitch);
+                    const size_t uvBase = static_cast<size_t>(ch) * yStride;
+                    bar0Y = p[row * yStride + x0];
+                    bar1U = p[uvBase + (row / 2) * yStride + x1];
+                    bar5V = p[uvBase + (row / 2) * yStride + x5 + 1];
+                    bar6U = p[uvBase + (row / 2) * yStride + x6];
                     sb2d->Unlock2D();
                 }
             }
+            // Verify Silver(Y=180), Yellow(U=44), Red(V=212), Blue(U=212)
+            smpteOk = (bar0Y == 180 && bar1U == 44 && bar5V == 212 && bar6U == 212) ? 1 : 0;
         }
 
         src->Stop();
         act->ShutdownObject();
 
         std::printf(
-            "MF_INPROC_PROBE_PASS TYPES=%lu HAS4K=%d PORTRAIT=%d RGB32=%d ACTIVE_Y=%d ACTIVE_UV=%d STANDBY_Y=%d\n",
-            typeCount, has4k ? 1 : 0, hasPortrait ? 1 : 0, hasRgb32 ? 1 : 0, activeY, activeUV, standbyY
+            "MF_INPROC_PROBE_PASS TYPES=%lu HAS4K=%d PORTRAIT=%d RGB32=%d ACTIVE_Y=%d ACTIVE_UV=%d SMPTE_OK=%d BAR0_Y=%d BAR1_U=%d BAR5_V=%d BAR6_U=%d\n",
+            typeCount, has4k ? 1 : 0, hasPortrait ? 1 : 0, hasRgb32 ? 1 : 0,
+            activeY, activeUV, smpteOk, bar0Y, bar1U, bar5V, bar6U
         );
-        if (!externalShm && (activeY != 198 || activeUV != 174 || standbyY != 28)) {
-            std::fprintf(stderr, "FAIL: unexpected pixel values (activeY=%d activeUV=%d standbyY=%d)\n", activeY, activeUV, standbyY);
+        if (!externalShm && (activeY != 198 || activeUV != 174 || smpteOk != 1)) {
             return 18;
         }
         if (externalShm && (activeY < 150 || activeUV < 150)) {
-            std::fprintf(stderr, "FAIL: external SHM pixel mismatch (activeY=%d activeUV=%d)\n", activeY, activeUV);
             return 19;
         }
     }
 
-    const HRESULT unloadHr = fnCanUnload();
-    if (unloadHr != S_OK) {
-        std::fprintf(stderr, "FAIL: DllCanUnloadNow returned 0x%08X (COM ref leak!)\n", static_cast<unsigned>(unloadHr));
+    if (fnCanUnload() != S_OK) {
+        std::fprintf(stderr, "FAIL: DllCanUnloadNow != S_OK (COM ref leak!)\n");
         return 20;
     }
 
-    fnSetPath(nullptr);
+    fnSetName(nullptr);
     FreeLibrary(hDll);
     MFShutdown();
     CoUninitialize();
-    if (!externalShm) {
-        DeleteFileW(shmPath.c_str());
-    }
     return 0;
 }

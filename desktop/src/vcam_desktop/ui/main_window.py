@@ -47,6 +47,7 @@ from vcam_desktop.media import (
     convert_rgb_to_vcam_format,
     create_decoder,
     detect_available_backends,
+    ensure_mf_global_shm_via_uac,
     is_vcam_mf_driver_registered,
     is_vcam_native_driver_registered,
     is_win11_mf_vcam_supported,
@@ -596,6 +597,16 @@ class MainWindow(QMainWindow):
         self._vcam_status_lbl.setObjectName("MutedLabel")
         self._vcam_status_lbl.setWordWrap(True)
         v.addWidget(self._vcam_status_lbl)
+
+        self._vcam_mf_uac_btn: QPushButton | None = None
+        if sys.platform == "win32":
+            self._vcam_mf_uac_btn = QPushButton("UAC 预建 MF 纯内存通道 (兜底)")
+            self._vcam_mf_uac_btn.setToolTip(
+                "通常在打开系统相机/浏览器时会自动免 UAC 挂载纯内存通道；"
+                "若目标环境限制了 FrameServer 创建全局内存，可点击此按钮通过一次性 UAC 预建纯内存通道（0 硬盘写入）"
+            )
+            self._vcam_mf_uac_btn.setVisible(False)
+            v.addWidget(self._vcam_mf_uac_btn)
         return card
 
     def _build_obs_capture_card(self) -> QFrame:
@@ -897,6 +908,8 @@ class MainWindow(QMainWindow):
             self._vcam_drv_reg_btn.clicked.connect(self._on_toggle_vcam_native_driver)
         if self._vcam_mf_reg_btn is not None:
             self._vcam_mf_reg_btn.clicked.connect(self._on_toggle_vcam_mf_driver)
+        if self._vcam_mf_uac_btn is not None:
+            self._vcam_mf_uac_btn.clicked.connect(self._on_vcam_mf_uac_fallback)
 
         self._obs_mode_combo.currentIndexChanged.connect(self._on_obs_mode_changed)
         self._obs_stream_btn.clicked.connect(self._toggle_obs_stream_server)
@@ -2098,6 +2111,8 @@ class MainWindow(QMainWindow):
             self._status_left.setText(res_warn)
         else:
             self._vcam_status_lbl.setText(f"输出中: {dev_info} | {w}x{h}@{fps}fps")
+        if self._vcam_mf_uac_btn is not None:
+            self._vcam_mf_uac_btn.setVisible(self._vcam.uses_mf_channel and not self._vcam.is_mf_attached)
         self._res_combo.setEnabled(False)
         self._custom_w_spin.setEnabled(False)
         self._custom_h_spin.setEnabled(False)
@@ -2116,6 +2131,8 @@ class MainWindow(QMainWindow):
         self._vcam_btn.setIcon(load_icon("videocam-outline", "#FFFFFF", 18))
         self._repolish(self._vcam_btn)
         self._vcam_status_lbl.setText("未开启输出")
+        if self._vcam_mf_uac_btn is not None:
+            self._vcam_mf_uac_btn.setVisible(False)
         self._res_combo.setEnabled(True)
         self._custom_w_spin.setEnabled(True)
         self._custom_h_spin.setEnabled(True)
@@ -2284,6 +2301,16 @@ class MainWindow(QMainWindow):
         else:
             QMessageBox.information(self, "Windows 11 原生驱动 (MF)", msg)
 
+    def _on_vcam_mf_uac_fallback(self) -> None:
+        if not self._vcam_running or not self._vcam.uses_mf_channel:
+            return
+        ok, msg = ensure_mf_global_shm_via_uac(on_ready=self._vcam.attach_mf_now)
+        self._status_left.setText(msg.splitlines()[0])
+        if self._vcam_mf_uac_btn is not None:
+            self._vcam_mf_uac_btn.setVisible(self._vcam_running and self._vcam.uses_mf_channel and not self._vcam.is_mf_attached)
+        if not ok:
+            QMessageBox.warning(self, "UAC 预建 MF 纯内存通道失败", msg)
+
     def _on_toggle_obs_plugin_install(self) -> None:
         dlg = ObsPluginDialog(self)
         dlg.exec()
@@ -2434,6 +2461,10 @@ class MainWindow(QMainWindow):
             self._latest_rx_mbps = self._server.pop_rx_bitrate_mbps(elapsed)
             proto = self._active_transport.upper() if self._connected_device else "-"
             self._decoder_backend_lbl.setText(self._format_decoder_backend_text())
+            if self._vcam_mf_uac_btn is not None:
+                self._vcam_mf_uac_btn.setVisible(
+                    self._vcam_running and self._vcam.uses_mf_channel and not self._vcam.is_mf_attached
+                )
             self._status_right.setText(
                 f"来源: {self._source_res_text} | {proto} {self._active_codec.upper()} | "
                 f"{self._latest_rx_mbps:.1f}Mbps | FPS: {self._rx_fps:.1f}"

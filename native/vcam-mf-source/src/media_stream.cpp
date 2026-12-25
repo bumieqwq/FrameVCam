@@ -1,6 +1,7 @@
 #include "media_stream.h"
 #include "guids.h"
 #include "media_source.h"
+#include "standby_card.h"
 
 #include <algorithm>
 #include <cstring>
@@ -93,7 +94,9 @@ HRESULT FrameVCamMediaStream::Initialize(FrameVCamMediaSource* parent, DWORD str
     std::lock_guard<std::mutex> guard(m_lock);
     m_parent = parent;
     m_streamId = streamId;
-    m_shm.SetPath(GetActiveShmFilePath());
+    m_shm.SetName(GetActiveShmName());
+    // Eagerly create/open pure-RAM Global\VCamMfShmV1 inside LOCAL SERVICE FrameServer (R1 zero-UAC!)
+    m_shm.EnsureMapped();
 
     HRESULT hr = MFCreateEventQueue(&m_eventQueue);
     if (FAILED(hr)) return hr;
@@ -262,7 +265,8 @@ void FrameVCamMediaStream::ReleaseD3DResourcesLocked() {
 HRESULT FrameVCamMediaStream::Start(const PROPVARIANT* pvarStartPosition) {
     std::lock_guard<std::mutex> guard(m_lock);
     if (m_shutdown.load(std::memory_order_acquire)) return MF_E_SHUTDOWN;
-    m_shm.SetPath(GetActiveShmFilePath());
+    m_shm.SetName(GetActiveShmName());
+    m_shm.EnsureMapped();
     m_state = MF_STREAM_STATE_RUNNING;
     m_lastSampleTime = 0;
 
@@ -493,10 +497,9 @@ HRESULT FrameVCamMediaStream::AllocateAndFillSample(IMFSample** ppSample) {
 
     if (m_nv12Work.size() != tightBytes) {
         m_nv12Work.resize(tightBytes);
-        FillStandbyNv12(m_nv12Work.data(), w, h, w);
     }
 
-    // Read latest frame from file-backed SHM (seqlock); revert immediately to standby if inactive.
+    // Read latest frame from pure-RAM Global\VCamMfShmV1 (seqlock); revert immediately to SMPTE TV card if inactive.
     ShmFrameInfo info{};
     const ShmReadResult res = m_shm.TryReadLatest(m_lastShmSeq, m_shmScratch, info);
     if (res == ShmReadResult::Frame) {
@@ -510,15 +513,22 @@ HRESULT FrameVCamMediaStream::AllocateAndFillSample(IMFSample** ppSample) {
             m_hasActiveFrame = true;
         }
     } else if (res == ShmReadResult::Inactive) {
-        if (m_hasActiveFrame) {
-            FillStandbyNv12(m_nv12Work.data(), w, h, w);
-            m_hasActiveFrame = false;
-            m_lastShmSeq = 0;
-        }
+        m_hasActiveFrame = false;
+        m_lastShmSeq = 0;
     } else if (res == ShmReadResult::Unchanged && m_hasActiveFrame &&
                !m_shmScratch.empty() && m_cachedSrcW >= 16 && m_cachedSrcH >= 16) {
         // Re-scale cached active frame if stream output resolution changed dynamically
         CopyOrScaleNv12(m_shmScratch.data(), m_cachedSrcW, m_cachedSrcH, m_nv12Work.data(), w, h, w);
+    }
+
+    if (!m_hasActiveFrame) {
+        if (m_standbyW != w || m_standbyH != h || m_standbyBaseNv12.size() != tightBytes) {
+            BuildSmpteStandbyCardNv12(m_standbyBaseNv12, w, h, "FRAMEVCAM (MF)");
+            m_standbyW = w;
+            m_standbyH = h;
+        }
+        std::memcpy(m_nv12Work.data(), m_standbyBaseNv12.data(), tightBytes);
+        OverlaySmpteHeartbeatPulseNv12(m_nv12Work.data(), w, h, m_standbyTick++);
     }
 
     ComPtr<IMFSample> sample;
