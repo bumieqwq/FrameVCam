@@ -18,6 +18,7 @@ use std::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_SHM_NAME: &str = "VCamVideoShmV1";
+pub const DEFAULT_VCAM_SHM_NAME: &str = "VCamVirtualCamShmV1";
 pub const SHM_MAGIC: [u8; 4] = *b"VCSH";
 pub const SHM_VERSION: u32 = 1;
 pub const SHM_SLOT_COUNT: usize = 3;
@@ -149,6 +150,27 @@ mod os_shm {
     const PAGE_READWRITE: u32 = 0x04;
     const FILE_MAP_ALL_ACCESS: u32 = 0x000F_001F;
     const FILE_MAP_READ: u32 = 0x0004;
+    const SDDL_REVISION_1: u32 = 1;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const STILL_ACTIVE: u32 = 259;
+    const ERROR_ACCESS_DENIED: i32 = 5;
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_sd: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
+    }
 
     #[link(name = "kernel32")]
     extern "system" {
@@ -170,6 +192,55 @@ mod os_shm {
         ) -> *mut c_void;
         fn UnmapViewOfFile(base: *const c_void) -> i32;
         fn CloseHandle(h: Handle) -> i32;
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+        fn OpenProcess(desired_access: u32, inherit: i32, process_id: u32) -> Handle;
+        fn GetExitCodeProcess(hprocess: Handle, exit_code: *mut u32) -> i32;
+    }
+
+    struct SecurityDescriptorGuard(*mut c_void);
+    impl Drop for SecurityDescriptorGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    fn build_sd(sddl: &str) -> Option<SecurityDescriptorGuard> {
+        let wide: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut sd: *mut c_void = std::ptr::null_mut();
+        let ok = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok != 0 && !sd.is_null() {
+            Some(SecurityDescriptorGuard(sd))
+        } else {
+            None
+        }
+    }
+
+    pub fn is_process_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if h.is_null() {
+            // ERROR_ACCESS_DENIED means the PID exists at a higher privilege level.
+            return io::Error::last_os_error().raw_os_error() == Some(ERROR_ACCESS_DENIED);
+        }
+        let mut code: u32 = 0;
+        let ok = unsafe { GetExitCodeProcess(h, &mut code) };
+        unsafe {
+            CloseHandle(h);
+        }
+        ok != 0 && code == STILL_ACTIVE
     }
 
     #[link(name = "winmm")]
@@ -219,16 +290,47 @@ mod os_shm {
             let wide = to_wide_local(name);
             let max_high = ((len as u64) >> 32) as u32;
             let max_low = (len as u64 & 0xFFFF_FFFF) as u32;
-            let handle = unsafe {
-                CreateFileMappingW(
-                    INVALID_HANDLE_VALUE,
-                    std::ptr::null(),
-                    PAGE_READWRITE,
-                    max_high,
-                    max_low,
-                    wide.as_ptr(),
-                )
-            };
+
+            // Grant read-only access to Everyone (WD) and AppContainer (AC) plus Low mandatory
+            // label so non-elevated/sandboxed browsers can read frames even if Desktop runs elevated.
+            let mut handle: Handle = std::ptr::null_mut();
+            for sddl in [
+                "D:(A;;GR;;;WD)(A;;GR;;;AC)(A;;GA;;;OW)(A;;GA;;;BA)S:(ML;;NW;;;LW)",
+                "D:(A;;GR;;;WD)(A;;GR;;;AC)(A;;GA;;;OW)(A;;GA;;;BA)",
+            ] {
+                if let Some(sd_guard) = build_sd(sddl) {
+                    let sa = SecurityAttributes {
+                        n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+                        lp_security_descriptor: sd_guard.0,
+                        b_inherit_handle: 0,
+                    };
+                    handle = unsafe {
+                        CreateFileMappingW(
+                            INVALID_HANDLE_VALUE,
+                            &sa as *const SecurityAttributes as *const c_void,
+                            PAGE_READWRITE,
+                            max_high,
+                            max_low,
+                            wide.as_ptr(),
+                        )
+                    };
+                    if !handle.is_null() {
+                        break;
+                    }
+                }
+            }
+            if handle.is_null() {
+                handle = unsafe {
+                    CreateFileMappingW(
+                        INVALID_HANDLE_VALUE,
+                        std::ptr::null(),
+                        PAGE_READWRITE,
+                        max_high,
+                        max_low,
+                        wide.as_ptr(),
+                    )
+                };
+            }
             if handle.is_null() {
                 return Err(io::Error::last_os_error());
             }
@@ -315,6 +417,18 @@ mod os_shm {
         ) -> *mut c_void;
         fn munmap(addr: *mut c_void, length: usize) -> c_int;
         fn close(fd: c_int) -> c_int;
+        fn kill(pid: c_int, sig: c_int) -> c_int;
+    }
+
+    pub fn is_process_alive(pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        let rc = unsafe { kill(pid as c_int, 0) };
+        if rc == 0 {
+            return true;
+        }
+        io::Error::last_os_error().raw_os_error() == Some(1) // EPERM -> exists
     }
 
     pub struct HighResTimerGuard;
@@ -614,6 +728,15 @@ impl ShmVideoReader {
         header.write_seq.load(Ordering::Acquire)
     }
 
+    pub fn writer_pid(&self) -> u32 {
+        let header = unsafe { &*(self.mapping.as_ptr() as *const ShmHeader) };
+        header.writer_pid.load(Ordering::Acquire)
+    }
+
+    pub fn is_writer_alive(&self) -> bool {
+        os_shm::is_process_alive(self.writer_pid())
+    }
+
     /// Non-blocking lock-free snapshot read of the latest frame if `seq != last_seq`.
     pub fn try_read_latest(&self, last_seq: u64, out_buf: &mut Vec<u8>) -> ShmReadOutcome {
         let header = unsafe { &*(self.mapping.as_ptr() as *const ShmHeader) };
@@ -815,6 +938,44 @@ mod tests {
         for h in handles {
             let cnt = h.join().expect("reader thread");
             assert!(cnt >= 5, "reader received too few frames: {}", cnt);
+        }
+    }
+
+    #[test]
+    fn shm_sddl_acl_dual_channel_and_writer_liveness() {
+        let ch_obs = format!("VCamObsIso_{}", std::process::id());
+        let ch_vcam = format!("VCamDShowIso_{}", std::process::id());
+        assert_ne!(DEFAULT_SHM_NAME, DEFAULT_VCAM_SHM_NAME);
+
+        let mut w_obs = ShmVideoWriter::create_or_open(&ch_obs).expect("create obs shm");
+        let mut w_vcam = ShmVideoWriter::create_or_open(&ch_vcam).expect("create vcam shm");
+        let r_obs = ShmVideoReader::open(&ch_obs).expect("open obs shm");
+        let r_vcam = ShmVideoReader::open(&ch_vcam).expect("open vcam shm");
+
+        assert_eq!(r_vcam.writer_pid(), std::process::id());
+        assert!(r_vcam.is_writer_alive());
+        assert!(!os_shm::is_process_alive(0));
+
+        let payload_a = vec![0x22u8; ShmPixelFormat::Nv12.expected_bytes(640, 480)];
+        let payload_b = vec![0x99u8; ShmPixelFormat::Nv12.expected_bytes(640, 480)];
+        w_obs
+            .write_frame(&payload_a, 640, 480, 30, 1, ShmPixelFormat::Nv12, 0, false, 100)
+            .expect("write obs");
+        w_vcam
+            .write_frame(&payload_b, 640, 480, 30, 1, ShmPixelFormat::Nv12, 0, true, 200)
+            .expect("write vcam");
+
+        // Deactivating OBS channel must NOT affect isolated VCam channel
+        w_obs.set_inactive();
+        let mut buf_obs = Vec::new();
+        let mut buf_vcam = Vec::new();
+        assert_eq!(r_obs.try_read_latest(0, &mut buf_obs), ShmReadOutcome::Inactive);
+        match r_vcam.try_read_latest(0, &mut buf_vcam) {
+            ShmReadOutcome::Frame(meta) => {
+                assert!(meta.mirror_h);
+                assert_eq!(buf_vcam[0], 0x99);
+            }
+            other => panic!("expected active isolated vcam frame, got {:?}", other),
         }
     }
 }

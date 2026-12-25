@@ -62,7 +62,7 @@ def _build_base_card(width: int, height: int) -> np.ndarray:
         title_font = ImageFont.load_default()
         sub_font = ImageFont.load_default()
 
-    title = "VCAM STANDBY  |  CAMERA IN USE"
+    title = "FRAMEVCAM STANDBY  |  CAMERA IN USE"
     sub = "Tap phone preview to reacquire camera  (Connection Alive)"
 
     tb = draw.textbbox((0, 0), title, font=title_font)

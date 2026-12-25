@@ -39,7 +39,7 @@ class QrConnectDialog(QDialog):
         layout.setContentsMargins(20, 18, 20, 18)
         layout.setSpacing(12)
 
-        title = QLabel("选择局域网网卡并使用 VCam 安卓端扫码")
+        title = QLabel("选择局域网网卡并使用 FrameVCam 安卓端扫码")
         title.setAlignment(Qt.AlignmentFlag.AlignCenter)
         title.setStyleSheet("font-size: 14px; font-weight: 600; color: #F8FAFC;")
         layout.addWidget(title)

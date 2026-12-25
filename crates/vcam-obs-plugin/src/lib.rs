@@ -24,9 +24,9 @@ use crate::obs_ffi::{
 static OBS_MODULE_PTR: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 const SOURCE_ID: &[u8] = b"vcam_shm_source\0";
-const SOURCE_NAME: &[u8] = b"VCam Direct (Shared Memory)\0";
-const MODULE_NAME: &[u8] = b"VCam Direct Source\0";
-const MODULE_DESC: &[u8] = b"Ultra-low-latency lock-free shared-memory NV12 video source for VCam\0";
+const SOURCE_NAME: &[u8] = b"FrameVCam Direct (Shared Memory)\0";
+const MODULE_NAME: &[u8] = b"FrameVCam Direct Source\0";
+const MODULE_DESC: &[u8] = b"Ultra-low-latency lock-free shared-memory NV12 video source for FrameVCam\0";
 const PROP_CHANNEL: &[u8] = b"channel\0";
 const PROP_CHANNEL_DESC: &[u8] = b"SHM Channel Name\0";
 const DEFAULT_CHANNEL_C: &[u8] = b"VCamVideoShmV1\0";

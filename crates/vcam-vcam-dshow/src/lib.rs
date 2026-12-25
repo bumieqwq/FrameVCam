@@ -1,8 +1,9 @@
-//! Windows Standalone DirectShow Virtual Camera (`vcam_virtualcam64.dll` — "VCam Virtual Camera").
+//! Windows Standalone DirectShow Virtual Camera (`vcam_virtualcam64.dll` — "FrameVCam").
 //!
 //! Architecture modeled on OBS Studio's standalone `win-dshow/virtualcam-module` (GPL-2.0+ -> GPL-3.0),
 //! implemented in pure Rust with zero `strmbase` bloat and zero conflict with `OBS Virtual Camera`.
-//! Reads native NV12 frames directly from `vcam-proto::shm::VcamShmVideoQueue`.
+//! Implements full DirectShow `DecideAllocator` (`CLSID_MemoryAllocator` fallback for Chromium/WebRTC),
+//! `VFW_S_CANT_CUE` live-source state machine, `IReferenceClock` monotonic timestamps, and NV12/YUY2/I420/RGB24/RGB32.
 
 #[cfg(windows)]
 pub mod com_defs;
@@ -16,7 +17,7 @@ pub fn non_windows_stub() -> bool {
 mod win_impl {
     use super::com_defs::*;
     use std::ffi::{c_char, c_void, CStr};
-    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::thread::{self, JoinHandle};
     use std::time::{Duration, Instant};
@@ -24,28 +25,33 @@ mod win_impl {
     use vcam_proto::pixel::{
         nv12_to_rgb24_simd, transform_nv12_simd, CropSpec, OutputPixelFormat,
     };
-    use vcam_proto::shm::{ShmPixelFormat, ShmReadOutcome, ShmVideoReader, DEFAULT_SHM_NAME};
+    use vcam_proto::shm::{
+        ShmFrameMeta, ShmPixelFormat, ShmReadOutcome, ShmVideoReader, DEFAULT_SHM_NAME,
+        DEFAULT_VCAM_SHM_NAME,
+    };
 
     static DLL_INSTANCE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
     static ACTIVE_OBJECTS: AtomicU32 = AtomicU32::new(0);
     static SERVER_LOCKS: AtomicU32 = AtomicU32::new(0);
     static SHM_CHANNEL_OVERRIDE: OnceLock<Mutex<String>> = OnceLock::new();
 
-    fn current_shm_channel() -> String {
+    fn shm_channel_override() -> Option<String> {
         if let Some(m) = SHM_CHANNEL_OVERRIDE.get() {
             let s = m.lock().unwrap();
             if !s.is_empty() {
-                return s.clone();
+                return Some(s.clone());
             }
         }
-        DEFAULT_SHM_NAME.to_string()
+        None
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum NegotiatedPixFmt {
         Nv12,
         Yuy2,
+        I420,
         Rgb24,
+        Rgb32,
     }
 
     impl NegotiatedPixFmt {
@@ -53,7 +59,9 @@ mod win_impl {
             match self {
                 Self::Nv12 => MEDIASUBTYPE_NV12,
                 Self::Yuy2 => MEDIASUBTYPE_YUY2,
+                Self::I420 => MEDIASUBTYPE_I420,
                 Self::Rgb24 => MEDIASUBTYPE_RGB24,
+                Self::Rgb32 => MEDIASUBTYPE_RGB32,
             }
         }
 
@@ -62,57 +70,93 @@ mod win_impl {
                 Some(Self::Nv12)
             } else if *g == MEDIASUBTYPE_YUY2 {
                 Some(Self::Yuy2)
+            } else if *g == MEDIASUBTYPE_I420 {
+                Some(Self::I420)
             } else if *g == MEDIASUBTYPE_RGB24 {
                 Some(Self::Rgb24)
+            } else if *g == MEDIASUBTYPE_RGB32 {
+                Some(Self::Rgb32)
             } else {
                 None
             }
+        }
+
+        fn is_rgb(self) -> bool {
+            matches!(self, Self::Rgb24 | Self::Rgb32)
         }
 
         fn sample_size(self, w: u32, h: u32) -> usize {
             let wu = w as usize;
             let hu = h as usize;
             match self {
-                Self::Nv12 => wu * hu * 3 / 2,
+                Self::Nv12 | Self::I420 => wu * hu * 3 / 2,
                 Self::Yuy2 => wu * hu * 2,
                 Self::Rgb24 => wu * hu * 3,
+                Self::Rgb32 => wu * hu * 4,
             }
         }
     }
 
-    #[derive(Debug, Clone, Copy)]
+    const ALL_FORMATS: &[NegotiatedPixFmt] = &[
+        NegotiatedPixFmt::Nv12,
+        NegotiatedPixFmt::Yuy2,
+        NegotiatedPixFmt::I420,
+        NegotiatedPixFmt::Rgb24,
+        NegotiatedPixFmt::Rgb32,
+    ];
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct FormatPreset {
         width: u32,
         height: u32,
         fps: u32,
         fmt: NegotiatedPixFmt,
+        top_down: bool,
     }
+
+    const DEFAULT_FORMAT_PRESET: FormatPreset = FormatPreset {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        fmt: NegotiatedPixFmt::Nv12,
+        top_down: false,
+    };
 
     const STANDARD_RESOLUTIONS: &[(u32, u32, u32)] = &[
         (1920, 1080, 60),
+        (1920, 1080, 30),
         (1280, 720, 60),
+        (1280, 720, 30),
         (2560, 1440, 60),
         (3840, 2160, 60),
         (1080, 1920, 60),
         (720, 1280, 60),
-        (848, 480, 60),
-        (640, 480, 60),
+        (848, 480, 30),
+        (640, 480, 30),
     ];
 
     fn build_format_presets() -> Vec<FormatPreset> {
-        let mut out = Vec::with_capacity(STANDARD_RESOLUTIONS.len() * 3);
-        for &fmt in &[
-            NegotiatedPixFmt::Nv12,
-            NegotiatedPixFmt::Yuy2,
-            NegotiatedPixFmt::Rgb24,
-        ] {
+        let mut out = Vec::with_capacity(STANDARD_RESOLUTIONS.len() * ALL_FORMATS.len());
+        for &fmt in ALL_FORMATS {
             for &(w, h, fps) in STANDARD_RESOLUTIONS {
                 out.push(FormatPreset {
                     width: w,
                     height: h,
                     fps,
                     fmt,
+                    top_down: false,
                 });
+            }
+        }
+        out
+    }
+
+    fn build_enum_presets(active: FormatPreset) -> Vec<FormatPreset> {
+        let mut out = Vec::with_capacity(STANDARD_RESOLUTIONS.len() * ALL_FORMATS.len() + 1);
+        out.push(active);
+        for p in build_format_presets() {
+            if p != active {
+                out.push(p);
             }
         }
         out
@@ -123,40 +167,91 @@ mod win_impl {
             return None;
         }
         let mt = unsafe { &*pmt };
-        if mt.majortype != MEDIATYPE_VIDEO || mt.formattype != FORMAT_VIDEOINFO {
+        if mt.majortype != MEDIATYPE_VIDEO {
             return None;
         }
         let fmt = NegotiatedPixFmt::from_subtype(&mt.subtype)?;
-        if mt.pbFormat.is_null()
-            || (mt.cbFormat as usize) < std::mem::size_of::<VIDEOINFOHEADER>()
-        {
+        if mt.pbFormat.is_null() {
             return None;
         }
-        let vih = unsafe { &*(mt.pbFormat as *const VIDEOINFOHEADER) };
-        let w = vih.bmiHeader.biWidth;
-        let h = vih.bmiHeader.biHeight.abs();
+        let (avg_time, bmi) = if mt.formattype == FORMAT_VIDEOINFO {
+            if (mt.cbFormat as usize) < std::mem::size_of::<VIDEOINFOHEADER>() {
+                return None;
+            }
+            let vih = unsafe { &*(mt.pbFormat as *const VIDEOINFOHEADER) };
+            (vih.AvgTimePerFrame, vih.bmiHeader)
+        } else if mt.formattype == FORMAT_VIDEOINFO2 {
+            if (mt.cbFormat as usize) < std::mem::size_of::<VIDEOINFOHEADER2>() {
+                return None;
+            }
+            let vih2 = unsafe { &*(mt.pbFormat as *const VIDEOINFOHEADER2) };
+            (vih2.AvgTimePerFrame, vih2.bmiHeader)
+        } else {
+            return None;
+        };
+
+        let w = bmi.biWidth;
+        let raw_h = bmi.biHeight;
+        let h = raw_h.abs();
         if w < 16 || h < 16 || w > 3840 || h > 3840 || (w % 2 != 0) || (h % 2 != 0) {
             return None;
         }
-        let fps = if vih.AvgTimePerFrame > 0 {
-            ((10_000_000i64 / vih.AvgTimePerFrame).clamp(5, 120)) as u32
+        let fps = if avg_time > 0 {
+            ((10_000_000i64 / avg_time).clamp(1, 240)) as u32
         } else {
             60
         };
+        let top_down = fmt.is_rgb() && raw_h < 0;
         Some(FormatPreset {
             width: w as u32,
             height: h as u32,
             fps,
             fmt,
+            top_down,
         })
     }
 
+    /// Resolve connection candidates strictly honoring explicit/partial `pmt` per DirectShow spec.
+    /// Returns `Err(VFW_E_TYPE_NOT_ACCEPTED)` when a non-null `pmt` requests an unsupported type.
+    fn resolve_connect_candidates(
+        pmt: *const AM_MEDIA_TYPE,
+        active: FormatPreset,
+    ) -> Result<Vec<FormatPreset>, HRESULT> {
+        if pmt.is_null() {
+            return Ok(build_enum_presets(active));
+        }
+        let mt = unsafe { &*pmt };
+        if mt.majortype != GUID_NULL && mt.majortype != MEDIATYPE_VIDEO {
+            return Err(VFW_E_TYPE_NOT_ACCEPTED);
+        }
+        if mt.formattype != GUID_NULL {
+            // Fully specified media type (or explicit format block)
+            let parsed = parse_video_media_type(pmt).ok_or(VFW_E_TYPE_NOT_ACCEPTED)?;
+            return Ok(vec![parsed]);
+        }
+        // Partial media type (formattype == GUID_NULL): filter by subtype if specified
+        let wanted_fmt = if mt.subtype == GUID_NULL {
+            None
+        } else {
+            Some(NegotiatedPixFmt::from_subtype(&mt.subtype).ok_or(VFW_E_TYPE_NOT_ACCEPTED)?)
+        };
+        let filtered: Vec<FormatPreset> = build_enum_presets(active)
+            .into_iter()
+            .filter(|c| wanted_fmt.map_or(true, |f| c.fmt == f))
+            .collect();
+        if filtered.is_empty() {
+            Err(VFW_E_TYPE_NOT_ACCEPTED)
+        } else {
+            Ok(filtered)
+        }
+    }
+
     // -----------------------------------------------------------------------
-    // Pixel Conversion Helpers (NV12 -> NV12 / YUY2 / Bottom-Up BGR24 + Standby)
+    // Pixel Conversion Helpers (NV12 -> NV12 / YUY2 / I420 / BGR24 / BGRA32 + Standby)
     // -----------------------------------------------------------------------
     fn fill_standby_frame(dst: &mut [u8], w: usize, h: usize, fmt: NegotiatedPixFmt) {
         match fmt {
-            NegotiatedPixFmt::Nv12 => {
+            NegotiatedPixFmt::Nv12 | NegotiatedPixFmt::I420 => {
                 let y_len = w * h;
                 if dst.len() >= y_len + y_len / 2 {
                     dst[..y_len].fill(28);
@@ -180,6 +275,17 @@ mod win_impl {
                     dst[..need].fill(24);
                 }
             }
+            NegotiatedPixFmt::Rgb32 => {
+                let need = w * h * 4;
+                if dst.len() >= need {
+                    for px in dst[..need].chunks_exact_mut(4) {
+                        px[0] = 24;
+                        px[1] = 24;
+                        px[2] = 24;
+                        px[3] = 255;
+                    }
+                }
+            }
         }
     }
 
@@ -200,6 +306,18 @@ mod win_impl {
         }
     }
 
+    fn nv12_to_i420(nv12: &[u8], w: usize, h: usize, dst: &mut [u8]) {
+        let y_len = w * h;
+        let uv_plane_len = y_len / 4;
+        dst[..y_len].copy_from_slice(&nv12[..y_len]);
+        let src_uv = &nv12[y_len..y_len + y_len / 2];
+        let (u_dst, v_dst) = dst[y_len..y_len + y_len / 2].split_at_mut(uv_plane_len);
+        for (idx, pair) in src_uv.chunks_exact(2).enumerate() {
+            u_dst[idx] = pair[0];
+            v_dst[idx] = pair[1];
+        }
+    }
+
     fn write_nv12_to_sample(
         src_nv12: &[u8],
         src_w: usize,
@@ -208,6 +326,7 @@ mod win_impl {
         dst_w: usize,
         dst_h: usize,
         dst_fmt: NegotiatedPixFmt,
+        top_down: bool,
     ) -> bool {
         let need = dst_fmt.sample_size(dst_w as u32, dst_h as u32);
         if dst.len() < need || src_nv12.len() < src_w * src_h * 3 / 2 {
@@ -252,16 +371,21 @@ mod win_impl {
                 nv12_to_yuy2(&fitted, dst_w, dst_h, &mut dst[..need]);
                 true
             }
+            NegotiatedPixFmt::I420 => {
+                nv12_to_i420(&fitted, dst_w, dst_h, &mut dst[..need]);
+                true
+            }
             NegotiatedPixFmt::Rgb24 => {
                 let y = &fitted[..dst_w * dst_h];
                 let uv = &fitted[dst_w * dst_h..dst_w * dst_h * 3 / 2];
                 let Ok(rgb) = nv12_to_rgb24_simd(y, uv, dst_w, dst_w, dst_w, dst_h) else {
                     return false;
                 };
-                // DirectShow RGB24 with positive biHeight is bottom-up BGR24
+                // DirectShow RGB24: positive biHeight is bottom-up BGR24; negative biHeight is top-down BGR24
                 let row_bytes = dst_w * 3;
                 for row in 0..dst_h {
-                    let src_row = &rgb[(dst_h - 1 - row) * row_bytes..(dst_h - row) * row_bytes];
+                    let src_idx = if top_down { row } else { dst_h - 1 - row };
+                    let src_row = &rgb[src_idx * row_bytes..(src_idx + 1) * row_bytes];
                     let dst_row = &mut dst[row * row_bytes..(row + 1) * row_bytes];
                     for px in 0..dst_w {
                         let p = px * 3;
@@ -271,6 +395,46 @@ mod win_impl {
                     }
                 }
                 true
+            }
+            NegotiatedPixFmt::Rgb32 => {
+                let y = &fitted[..dst_w * dst_h];
+                let uv = &fitted[dst_w * dst_h..dst_w * dst_h * 3 / 2];
+                let Ok(rgb) = nv12_to_rgb24_simd(y, uv, dst_w, dst_w, dst_w, dst_h) else {
+                    return false;
+                };
+                let src_row_bytes = dst_w * 3;
+                let dst_row_bytes = dst_w * 4;
+                for row in 0..dst_h {
+                    let src_idx = if top_down { row } else { dst_h - 1 - row };
+                    let src_row = &rgb[src_idx * src_row_bytes..(src_idx + 1) * src_row_bytes];
+                    let dst_row = &mut dst[row * dst_row_bytes..(row + 1) * dst_row_bytes];
+                    for px in 0..dst_w {
+                        let sp = px * 3;
+                        let dp = px * 4;
+                        dst_row[dp] = src_row[sp + 2];
+                        dst_row[dp + 1] = src_row[sp + 1];
+                        dst_row[dp + 2] = src_row[sp];
+                        dst_row[dp + 3] = 255;
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    struct ComThreadGuard(bool);
+    impl ComThreadGuard {
+        fn init_mta() -> Self {
+            let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_MULTITHREADED) };
+            Self(hr == S_OK || hr == S_FALSE)
+        }
+    }
+    impl Drop for ComThreadGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    CoUninitialize();
+                }
             }
         }
     }
@@ -285,7 +449,11 @@ mod win_impl {
     }
 
     struct VCamSharedState {
+        state_lock: Mutex<()>,
         filter_state: AtomicI32,
+        allocator_committed: AtomicBool,
+        run_start_time: AtomicI64,
+        run_instant: Mutex<Option<Instant>>,
         graph_ptr: AtomicPtr<c_void>,
         sync_clock_ptr: AtomicPtr<c_void>,
         filter_name: Mutex<String>,
@@ -299,16 +467,15 @@ mod win_impl {
     impl VCamSharedState {
         fn new() -> Arc<Self> {
             Arc::new(Self {
+                state_lock: Mutex::new(()),
                 filter_state: AtomicI32::new(STATE_STOPPED),
+                allocator_committed: AtomicBool::new(false),
+                run_start_time: AtomicI64::new(0),
+                run_instant: Mutex::new(None),
                 graph_ptr: AtomicPtr::new(std::ptr::null_mut()),
                 sync_clock_ptr: AtomicPtr::new(std::ptr::null_mut()),
                 filter_name: Mutex::new(VCAM_FRIENDLY_NAME.to_string()),
-                active_format: Mutex::new(FormatPreset {
-                    width: 1920,
-                    height: 1080,
-                    fps: 60,
-                    fmt: NegotiatedPixFmt::Nv12,
-                }),
+                active_format: Mutex::new(DEFAULT_FORMAT_PRESET),
                 connection: Mutex::new(None),
                 worker_stop: Arc::new(AtomicBool::new(false)),
                 worker_handle: Mutex::new(None),
@@ -316,27 +483,125 @@ mod win_impl {
             })
         }
 
-        fn stop_streaming(&self) {
-            self.worker_stop.store(true, Ordering::Release);
-            if let Some(h) = self.worker_handle.lock().unwrap().take() {
-                let _ = h.join();
+        fn commit_allocator_locked(&self) -> HRESULT {
+            if self.allocator_committed.load(Ordering::Acquire) {
+                return S_OK;
             }
-            if let Some(conn) = self.connection.lock().unwrap().as_ref() {
-                if conn.allocator != 0 {
-                    unsafe {
-                        let alloc = conn.allocator as *mut c_void;
-                        let vtbl = *(alloc as *const *const IMemAllocatorVtbl);
-                        ((*vtbl).Decommit)(alloc);
+            let alloc = {
+                let guard = self.connection.lock().unwrap();
+                let Some(conn) = guard.as_ref() else {
+                    return S_OK;
+                };
+                if conn.allocator == 0 {
+                    return VFW_E_NOT_CONNECTED;
+                }
+                unsafe {
+                    com_add_ref(conn.allocator as *mut c_void);
+                }
+                conn.allocator
+            };
+            let hr = unsafe {
+                let alloc_ptr = alloc as *mut c_void;
+                let vtbl = *(alloc_ptr as *const *const IMemAllocatorVtbl);
+                let r = ((*vtbl).Commit)(alloc_ptr);
+                com_release(alloc_ptr);
+                r
+            };
+            if hr >= 0 {
+                self.allocator_committed.store(true, Ordering::Release);
+            }
+            hr
+        }
+
+        fn decommit_allocator_locked(&self) {
+            if !self.allocator_committed.swap(false, Ordering::AcqRel) {
+                return;
+            }
+            let alloc = {
+                let guard = self.connection.lock().unwrap();
+                match guard.as_ref() {
+                    Some(conn) if conn.allocator != 0 => {
+                        unsafe {
+                            com_add_ref(conn.allocator as *mut c_void);
+                        }
+                        conn.allocator
+                    }
+                    _ => 0,
+                }
+            };
+            if alloc != 0 {
+                unsafe {
+                    let alloc_ptr = alloc as *mut c_void;
+                    let vtbl = *(alloc_ptr as *const *const IMemAllocatorVtbl);
+                    ((*vtbl).Decommit)(alloc_ptr);
+                    com_release(alloc_ptr);
+                }
+            }
+        }
+
+        fn compute_stream_time_100ns(&self) -> REFERENCE_TIME {
+            let clk = self.sync_clock_ptr.load(Ordering::Acquire);
+            if !clk.is_null() {
+                unsafe {
+                    let vtbl = *(clk as *const *const IReferenceClockVtbl);
+                    let mut now: REFERENCE_TIME = 0;
+                    if ((*vtbl).GetTime)(clk, &mut now) == S_OK {
+                        let start = self.run_start_time.load(Ordering::Acquire);
+                        return now.saturating_sub(start).max(0);
                     }
                 }
             }
-            self.filter_state.store(STATE_STOPPED, Ordering::Release);
+            if let Some(inst) = *self.run_instant.lock().unwrap() {
+                (inst.elapsed().as_nanos() / 100) as REFERENCE_TIME
+            } else {
+                0
+            }
         }
 
-        fn start_streaming(self: &Arc<Self>) -> HRESULT {
-            if self.filter_state.load(Ordering::Acquire) == STATE_RUNNING {
+        fn pause_streaming(&self) -> HRESULT {
+            let _lock = self.state_lock.lock().unwrap();
+            let cur = self.filter_state.load(Ordering::Acquire);
+            if cur == STATE_STOPPED {
+                let hr = self.commit_allocator_locked();
+                if hr < 0 {
+                    return hr;
+                }
+            }
+            // On Running -> Paused, keep existing worker paused (no thread leak or duplicate spawn on resume)
+            self.filter_state.store(STATE_PAUSED, Ordering::Release);
+            S_OK
+        }
+
+        fn stop_streaming(&self) {
+            let _lock = self.state_lock.lock().unwrap();
+            // CRITICAL DirectShow order:
+            // 1) Signal stop & STATE_STOPPED
+            // 2) Decommit allocator FIRST to immediately unblock any thread waiting in GetBuffer()
+            // 3) Join worker thread cleanly (zero deadlock)
+            self.worker_stop.store(true, Ordering::Release);
+            self.filter_state.store(STATE_STOPPED, Ordering::Release);
+            self.decommit_allocator_locked();
+            if let Some(h) = self.worker_handle.lock().unwrap().take() {
+                let _ = h.join();
+            }
+            *self.run_instant.lock().unwrap() = None;
+        }
+
+        fn start_streaming(self: &Arc<Self>, t_start: REFERENCE_TIME) -> HRESULT {
+            let _lock = self.state_lock.lock().unwrap();
+            self.run_start_time.store(t_start, Ordering::Release);
+            {
+                let mut ri = self.run_instant.lock().unwrap();
+                if ri.is_none() {
+                    *ri = Some(Instant::now());
+                }
+            }
+
+            let cur = self.filter_state.load(Ordering::Acquire);
+            if cur == STATE_RUNNING && self.worker_handle.lock().unwrap().is_some() {
                 return S_OK;
             }
+
             let (mem_in, alloc, fmt) = {
                 let conn_guard = self.connection.lock().unwrap();
                 let Some(conn) = conn_guard.as_ref() else {
@@ -353,69 +618,151 @@ mod win_impl {
                 (conn.mem_input_pin, conn.allocator, *self.active_format.lock().unwrap())
             };
 
-            unsafe {
-                let alloc_ptr = alloc as *mut c_void;
-                let vtbl = *(alloc_ptr as *const *const IMemAllocatorVtbl);
-                let hr = ((*vtbl).Commit)(alloc_ptr);
-                if hr < 0 {
+            let commit_hr = self.commit_allocator_locked();
+            if commit_hr < 0 {
+                unsafe {
                     com_release(mem_in as *mut c_void);
-                    com_release(alloc_ptr);
-                    return hr;
+                    com_release(alloc as *mut c_void);
                 }
+                return commit_hr;
+            }
+
+            self.filter_state.store(STATE_RUNNING, Ordering::Release);
+
+            // If worker already exists (resuming from STATE_PAUSED), reuse it instead of spawning a duplicate
+            if self.worker_handle.lock().unwrap().is_some() {
+                unsafe {
+                    com_release(mem_in as *mut c_void);
+                    com_release(alloc as *mut c_void);
+                }
+                return S_OK;
             }
 
             self.worker_stop.store(false, Ordering::Release);
             let stop = Arc::clone(&self.worker_stop);
+            let shared = Arc::clone(self);
             let handle = thread::Builder::new()
                 .name("vcam-dshow-push".to_string())
                 .spawn(move || {
+                    let _com_guard = ComThreadGuard::init_mta();
                     let mem_in_ptr = mem_in as *mut c_void;
                     let alloc_ptr = alloc as *mut c_void;
                     let alloc_vtbl = unsafe { *(alloc_ptr as *const *const IMemAllocatorVtbl) };
                     let in_vtbl = unsafe { *(mem_in_ptr as *const *const IMemInputPinVtbl) };
 
-                    let mut reader: Option<ShmVideoReader> = None;
+                    let mut primary_reader: Option<ShmVideoReader> = None;
+                    let mut fallback_reader: Option<ShmVideoReader> = None;
+                    let mut using_fallback = false;
                     let mut last_seq = 0u64;
                     let mut shm_buf: Vec<u8> = Vec::new();
-                    let mut last_standby_ts = Instant::now() - Duration::from_secs(1);
-                    let frame_dur_100ns = (10_000_000i64 / (fmt.fps.max(1) as i64)).max(83_333);
-                    let mut sample_idx = 0i64;
+                    let mut last_valid_meta: Option<ShmFrameMeta> = None;
+                    let mut last_valid_nv12: Vec<u8> = Vec::new();
+                    let mut last_new_frame_ts = Instant::now();
+                    let mut last_push_ts = Instant::now() - Duration::from_secs(1);
+                    let frame_dur_100ns = (10_000_000i64 / (fmt.fps.max(1) as i64)).max(41_666);
+                    let frame_interval = Duration::from_micros((frame_dur_100ns / 10).max(4_000) as u64);
+                    let mut last_t_end: REFERENCE_TIME = 0;
                     let w = fmt.width as usize;
                     let h = fmt.height as usize;
                     let sample_bytes = fmt.fmt.sample_size(fmt.width, fmt.height);
 
                     while !stop.load(Ordering::Acquire) {
-                        if reader.is_none() {
-                            let ch = current_shm_channel();
-                            reader = ShmVideoReader::open(&ch).ok();
+                        if shared.filter_state.load(Ordering::Acquire) != STATE_RUNNING {
+                            thread::sleep(Duration::from_millis(10));
+                            continue;
                         }
 
-                        let outcome = if let Some(ref r) = reader {
-                            r.wait_next_frame(last_seq, Duration::from_millis(30), &mut shm_buf)
+                        // Select active SHM reader (override channel for tests, else dedicated VCam SHM with legacy fallback)
+                        let active_reader: Option<&ShmVideoReader> =
+                            if let Some(ov) = shm_channel_override() {
+                                if primary_reader.as_ref().map(|r| r.name()) != Some(ov.as_str()) {
+                                    primary_reader = ShmVideoReader::open(&ov).ok();
+                                    last_seq = 0;
+                                    last_valid_meta = None;
+                                }
+                                primary_reader.as_ref()
+                            } else {
+                                if primary_reader.is_none() {
+                                    primary_reader = ShmVideoReader::open(DEFAULT_VCAM_SHM_NAME).ok();
+                                }
+                                if primary_reader.as_ref().map_or(false, |r| r.is_active()) {
+                                    if using_fallback {
+                                        using_fallback = false;
+                                        last_seq = 0;
+                                        last_valid_meta = None;
+                                    }
+                                    primary_reader.as_ref()
+                                } else {
+                                    if fallback_reader.is_none() {
+                                        fallback_reader = ShmVideoReader::open(DEFAULT_SHM_NAME).ok();
+                                    }
+                                    if fallback_reader.as_ref().map_or(false, |r| r.is_active()) {
+                                        if !using_fallback {
+                                            using_fallback = true;
+                                            last_seq = 0;
+                                            last_valid_meta = None;
+                                        }
+                                        fallback_reader.as_ref()
+                                    } else {
+                                        if using_fallback {
+                                            using_fallback = false;
+                                            last_seq = 0;
+                                        }
+                                        primary_reader.as_ref().or(fallback_reader.as_ref())
+                                    }
+                                }
+                            };
+
+                        let outcome = if let Some(r) = active_reader {
+                            r.wait_next_frame(last_seq, Duration::from_millis(25), &mut shm_buf)
                         } else {
-                            thread::sleep(Duration::from_millis(30));
+                            thread::sleep(Duration::from_millis(25));
                             ShmReadOutcome::Inactive
                         };
 
-                        if stop.load(Ordering::Acquire) {
-                            break;
+                        if stop.load(Ordering::Acquire)
+                            || shared.filter_state.load(Ordering::Acquire) != STATE_RUNNING
+                        {
+                            continue;
                         }
 
-                        let mut active_meta = None;
+                        let mut push_active_frame = false;
                         match outcome {
                             ShmReadOutcome::Frame(meta) => {
                                 last_seq = meta.seq;
-                                active_meta = Some(meta);
+                                last_new_frame_ts = Instant::now();
+                                if meta.format == ShmPixelFormat::Nv12 {
+                                    last_valid_nv12.clear();
+                                    last_valid_nv12.extend_from_slice(&shm_buf);
+                                    last_valid_meta = Some(meta);
+                                    push_active_frame = true;
+                                } else {
+                                    last_valid_meta = None;
+                                }
                             }
                             ShmReadOutcome::Inactive => {
                                 last_seq = 0;
-                                if last_standby_ts.elapsed() < Duration::from_millis(66) {
+                                last_valid_meta = None;
+                                if last_push_ts.elapsed() < Duration::from_millis(66) {
                                     continue;
                                 }
-                                last_standby_ts = Instant::now();
                             }
                             ShmReadOutcome::Unchanged => {
-                                continue;
+                                if last_valid_meta.is_some() {
+                                    // Detect crashed writer leaving state==1 stale in SHM
+                                    if last_new_frame_ts.elapsed() >= Duration::from_millis(500)
+                                        && active_reader.map_or(false, |r| !r.is_writer_alive())
+                                    {
+                                        last_valid_meta = None;
+                                        last_seq = 0;
+                                    } else if last_push_ts.elapsed() < frame_interval {
+                                        continue;
+                                    } else {
+                                        push_active_frame = true;
+                                    }
+                                } else if last_push_ts.elapsed() < Duration::from_millis(66) {
+                                    continue;
+                                }
                             }
                         }
 
@@ -430,10 +777,14 @@ mod win_impl {
                             )
                         };
                         if hr < 0 || sample_ptr.is_null() {
+                            if stop.load(Ordering::Acquire) {
+                                break;
+                            }
                             thread::sleep(Duration::from_millis(5));
                             continue;
                         }
 
+                        let mut should_break = false;
                         unsafe {
                             let s_vtbl = *(sample_ptr as *const *const IMediaSampleVtbl);
                             let mut dst_ptr: *mut u8 = std::ptr::null_mut();
@@ -443,16 +794,17 @@ mod win_impl {
                                 && cap >= sample_bytes
                             {
                                 let dst_slice = std::slice::from_raw_parts_mut(dst_ptr, cap);
-                                let wrote = if let Some(meta) = active_meta {
-                                    if meta.format == ShmPixelFormat::Nv12 {
+                                let wrote = if push_active_frame {
+                                    if let Some(meta) = last_valid_meta {
                                         write_nv12_to_sample(
-                                            &shm_buf,
+                                            &last_valid_nv12,
                                             meta.width as usize,
                                             meta.height as usize,
                                             dst_slice,
                                             w,
                                             h,
                                             fmt.fmt,
+                                            fmt.top_down,
                                         )
                                     } else {
                                         fill_standby_frame(dst_slice, w, h, fmt.fmt);
@@ -464,20 +816,28 @@ mod win_impl {
                                 };
 
                                 if wrote {
-                                    let t_start = sample_idx * frame_dur_100ns;
+                                    let raw_t = shared.compute_stream_time_100ns();
+                                    let t_start = raw_t.max(last_t_end);
                                     let t_end = t_start + frame_dur_100ns;
-                                    sample_idx += 1;
+                                    last_t_end = t_end;
+                                    last_push_ts = Instant::now();
+
                                     ((*s_vtbl).SetActualDataLength)(sample_ptr, sample_bytes as LONG);
                                     ((*s_vtbl).SetSyncPoint)(sample_ptr, TRUE);
                                     ((*s_vtbl).SetTime)(sample_ptr, &t_start, &t_end);
                                     let recv_hr = ((*in_vtbl).Receive)(mem_in_ptr, sample_ptr);
-                                    if recv_hr != S_OK {
-                                        com_release(sample_ptr);
-                                        break;
+                                    if recv_hr == S_FALSE || recv_hr == VFW_E_WRONG_STATE {
+                                        // Transient flush/pause on downstream sink: sleep briefly instead of killing thread
+                                        thread::sleep(Duration::from_millis(10));
+                                    } else if recv_hr < 0 {
+                                        should_break = true;
                                     }
                                 }
                             }
                             com_release(sample_ptr);
+                        }
+                        if should_break {
+                            break;
                         }
                     }
 
@@ -489,7 +849,6 @@ mod win_impl {
                 .expect("spawn vcam-dshow push thread");
 
             *self.worker_handle.lock().unwrap() = Some(handle);
-            self.filter_state.store(STATE_RUNNING, Ordering::Release);
             S_OK
         }
     }
@@ -589,76 +948,104 @@ mod win_impl {
             return VFW_E_ALREADY_CONNECTED;
         }
 
-        let candidates: Vec<FormatPreset> = if let Some(req) = parse_video_media_type(pmt) {
-            vec![req]
-        } else {
-            let mut v = vec![*pin.shared.active_format.lock().unwrap()];
-            v.extend(build_format_presets());
-            v
+        let prev_fmt = *pin.shared.active_format.lock().unwrap();
+        let candidates = match resolve_connect_candidates(pmt, prev_fmt) {
+            Ok(c) => c,
+            Err(hr) => return hr,
         };
 
         let recv_vtbl = *(receive_pin as *const *const IPinVtbl);
         for cand in candidates {
-            let mt = alloc_am_media_type(
+            let mt = alloc_am_media_type_ex(
                 cand.fmt.subtype(),
                 cand.width as i32,
                 cand.height as i32,
                 cand.fps,
+                cand.top_down,
             );
             if mt.is_null() {
                 return E_OUTOFMEMORY;
             }
+            *pin.shared.active_format.lock().unwrap() = cand;
             let hr = ((*recv_vtbl).ReceiveConnection)(receive_pin, this, mt);
             free_am_media_type(mt);
             if hr == S_OK {
-                // Negotiate IMemInputPin & IMemAllocator
+                // Full DirectShow CBaseOutputPin::DecideAllocator contract:
+                // 1) QI IMemInputPin
                 let mut mem_in: *mut c_void = std::ptr::null_mut();
-                let qi_hr = ((*recv_vtbl).base.QueryInterface)(receive_pin, &IID_IMEMINPUTPIN, &mut mem_in);
+                let qi_hr =
+                    ((*recv_vtbl).base.QueryInterface)(receive_pin, &IID_IMEMINPUTPIN, &mut mem_in);
                 if qi_hr != S_OK || mem_in.is_null() {
+                    *pin.shared.active_format.lock().unwrap() = prev_fmt;
                     ((*recv_vtbl).Disconnect)(receive_pin);
                     return VFW_E_NO_ACCEPTABLE_TYPES;
                 }
                 let in_vtbl = *(mem_in as *const *const IMemInputPinVtbl);
+
+                // 2) Query downstream allocator requirements (E_NOTIMPL is valid and common)
+                let mut down_req = ALLOCATOR_PROPERTIES::default();
+                let _ = ((*in_vtbl).GetAllocatorRequirements)(mem_in, &mut down_req);
+
+                // 3) Request downstream allocator; if VFW_E_NO_ALLOCATOR (Chromium/Electron/WebRTC!)
+                //    or failure, instantiate standard CLSID_MemoryAllocator (or built-in fallback).
                 let mut alloc: *mut c_void = std::ptr::null_mut();
                 let ga_hr = ((*in_vtbl).GetAllocator)(mem_in, &mut alloc);
-                if ga_hr != S_OK || alloc.is_null() {
-                    com_release(mem_in);
-                    ((*recv_vtbl).Disconnect)(receive_pin);
-                    return VFW_E_NO_ACCEPTABLE_TYPES;
-                }
-                let alloc_vtbl = *(alloc as *const *const IMemAllocatorVtbl);
-                let req_props = ALLOCATOR_PROPERTIES {
-                    cBuffers: 3,
-                    cbBuffer: cand.fmt.sample_size(cand.width, cand.height) as LONG,
-                    cbAlign: 16,
-                    cbPrefix: 0,
-                };
-                let mut actual_props = ALLOCATOR_PROPERTIES::default();
-                let sp_hr = ((*alloc_vtbl).SetProperties)(alloc, &req_props, &mut actual_props);
-                if sp_hr < 0 {
-                    com_release(alloc);
-                    com_release(mem_in);
-                    ((*recv_vtbl).Disconnect)(receive_pin);
-                    return sp_hr;
-                }
-                let na_hr = ((*in_vtbl).NotifyAllocator)(mem_in, alloc, FALSE);
-                if na_hr < 0 {
-                    com_release(alloc);
-                    com_release(mem_in);
-                    ((*recv_vtbl).Disconnect)(receive_pin);
-                    return na_hr;
+                if ga_hr < 0 || alloc.is_null() {
+                    alloc = std::ptr::null_mut();
+                    let ci_hr = CoCreateInstance(
+                        &CLSID_MEMORY_ALLOCATOR,
+                        std::ptr::null_mut(),
+                        CLSCTX_INPROC_SERVER,
+                        &IID_IMEMALLOCATOR,
+                        &mut alloc,
+                    );
+                    if ci_hr < 0 || alloc.is_null() {
+                        alloc = SimpleAllocatorCom::create() as *mut c_void;
+                    }
                 }
 
+                // 4) Configure allocator properties honoring downstream requirements & sample size
+                let need_bytes = cand.fmt.sample_size(cand.width, cand.height) as LONG;
+                let req_props = ALLOCATOR_PROPERTIES {
+                    cBuffers: down_req.cBuffers.max(3),
+                    cbBuffer: down_req.cbBuffer.max(need_bytes),
+                    cbAlign: down_req.cbAlign.max(1),
+                    cbPrefix: down_req.cbPrefix.max(0),
+                };
+                let alloc_vtbl = *(alloc as *const *const IMemAllocatorVtbl);
+                let mut actual_props = ALLOCATOR_PROPERTIES::default();
+                let sp_hr = ((*alloc_vtbl).SetProperties)(alloc, &req_props, &mut actual_props);
+                if sp_hr < 0 || actual_props.cbBuffer < need_bytes {
+                    com_release(alloc);
+                    com_release(mem_in);
+                    *pin.shared.active_format.lock().unwrap() = prev_fmt;
+                    ((*recv_vtbl).Disconnect)(receive_pin);
+                    return if sp_hr < 0 { sp_hr } else { E_FAIL };
+                }
+
+                // Provisionally record connection so re-entrant ConnectedTo/ConnectionMediaType
+                // calls inside NotifyAllocator succeed cleanly, rolling back if NotifyAllocator fails.
                 com_add_ref(receive_pin);
-                *pin.shared.active_format.lock().unwrap() = cand;
                 *pin.shared.connection.lock().unwrap() = Some(PinConnection {
                     peer_pin: receive_pin as usize,
                     mem_input_pin: mem_in as usize,
                     allocator: alloc as usize,
                 });
+
+                let na_hr = ((*in_vtbl).NotifyAllocator)(mem_in, alloc, FALSE);
+                if na_hr < 0 {
+                    let _ = pin.shared.connection.lock().unwrap().take();
+                    com_release(receive_pin);
+                    com_release(alloc);
+                    com_release(mem_in);
+                    *pin.shared.active_format.lock().unwrap() = prev_fmt;
+                    ((*recv_vtbl).Disconnect)(receive_pin);
+                    return na_hr;
+                }
                 return S_OK;
             }
         }
+        *pin.shared.active_format.lock().unwrap() = prev_fmt;
         VFW_E_NO_ACCEPTABLE_TYPES
     }
 
@@ -724,7 +1111,15 @@ mod win_impl {
         if vih.is_null() {
             return E_OUTOFMEMORY;
         }
-        fill_media_type(pmt, vih, fmt.fmt.subtype(), fmt.width as i32, fmt.height as i32, fmt.fps);
+        fill_media_type_ex(
+            pmt,
+            vih,
+            fmt.fmt.subtype(),
+            fmt.width as i32,
+            fmt.height as i32,
+            fmt.fps,
+            fmt.top_down,
+        );
         S_OK
     }
 
@@ -778,13 +1173,15 @@ mod win_impl {
     }
 
     unsafe extern "system" fn pin_enum_media_types(
-        _this: *mut c_void,
+        this: *mut c_void,
         pp_enum: *mut *mut c_void,
     ) -> HRESULT {
         if pp_enum.is_null() {
             return E_POINTER;
         }
-        *pp_enum = EnumMediaTypesCom::create(build_format_presets(), 0) as *mut c_void;
+        let pin = &*(this as *mut VCamPinCom);
+        let active = *pin.shared.active_format.lock().unwrap();
+        *pp_enum = EnumMediaTypesCom::create(build_enum_presets(active), 0) as *mut c_void;
         S_OK
     }
 
@@ -851,6 +1248,10 @@ mod win_impl {
         if pin.shared.filter_state.load(Ordering::Acquire) != STATE_STOPPED {
             return VFW_E_NOT_STOPPED;
         }
+        if pmt.is_null() {
+            *pin.shared.active_format.lock().unwrap() = DEFAULT_FORMAT_PRESET;
+            return S_OK;
+        }
         let Some(parsed) = parse_video_media_type(pmt) else {
             return VFW_E_TYPE_NOT_ACCEPTED;
         };
@@ -866,7 +1267,13 @@ mod win_impl {
         }
         let pin = &*VCamPinCom::from_stream_cfg(this);
         let fmt = *pin.shared.active_format.lock().unwrap();
-        let mt = alloc_am_media_type(fmt.fmt.subtype(), fmt.width as i32, fmt.height as i32, fmt.fps);
+        let mt = alloc_am_media_type_ex(
+            fmt.fmt.subtype(),
+            fmt.width as i32,
+            fmt.height as i32,
+            fmt.fps,
+            fmt.top_down,
+        );
         if mt.is_null() {
             return E_OUTOFMEMORY;
         }
@@ -881,7 +1288,7 @@ mod win_impl {
         if pi_count.is_null() || pi_size.is_null() {
             return E_POINTER;
         }
-        *pi_count = (STANDARD_RESOLUTIONS.len() * 3) as i32;
+        *pi_count = (STANDARD_RESOLUTIONS.len() * ALL_FORMATS.len()) as i32;
         *pi_size = std::mem::size_of::<VIDEO_STREAM_CONFIG_CAPS>() as i32;
         S_OK
     }
@@ -899,7 +1306,13 @@ mod win_impl {
             return S_FALSE;
         }
         let p = presets[i_index as usize];
-        let mt = alloc_am_media_type(p.fmt.subtype(), p.width as i32, p.height as i32, p.fps);
+        let mt = alloc_am_media_type_ex(
+            p.fmt.subtype(),
+            p.width as i32,
+            p.height as i32,
+            p.fps,
+            p.top_down,
+        );
         if mt.is_null() {
             return E_OUTOFMEMORY;
         }
@@ -919,15 +1332,15 @@ mod win_impl {
             CropAlignX: 2,
             CropAlignY: 2,
             MinOutputSize: SIZE { cx: 160, cy: 160 },
-            MaxOutputSize: SIZE { cx: 3840, cy: 2160 },
+            MaxOutputSize: SIZE { cx: 3840, cy: 3840 },
             OutputGranularityX: 2,
             OutputGranularityY: 2,
             StretchTapsX: 0,
             StretchTapsY: 0,
             ShrinkTapsX: 0,
             ShrinkTapsY: 0,
-            MinFrameInterval: 83_333,    // 120 FPS
-            MaxFrameInterval: 666_666,   // 15 FPS
+            MinFrameInterval: 41_666,    // 240 FPS
+            MaxFrameInterval: 1_000_000, // 10 FPS
             MinBitsPerSecond: 1_000_000,
             MaxBitsPerSecond: 2_000_000_000,
         };
@@ -1198,7 +1611,13 @@ mod win_impl {
             }
             e.index.store((idx + 1) as u32, Ordering::Release);
             let p = e.presets[idx];
-            let mt = alloc_am_media_type(p.fmt.subtype(), p.width as i32, p.height as i32, p.fps);
+            let mt = alloc_am_media_type_ex(
+                p.fmt.subtype(),
+                p.width as i32,
+                p.height as i32,
+                p.fps,
+                p.top_down,
+            );
             if mt.is_null() {
                 return E_OUTOFMEMORY;
             }
@@ -1347,12 +1766,11 @@ mod win_impl {
     }
     unsafe extern "system" fn flt_pause(this: *mut c_void) -> HRESULT {
         let f = &*(this as *mut VCamFilterCom);
-        f.shared.filter_state.store(STATE_PAUSED, Ordering::Release);
-        S_OK
+        f.shared.pause_streaming()
     }
-    unsafe extern "system" fn flt_run(this: *mut c_void, _t_start: REFERENCE_TIME) -> HRESULT {
+    unsafe extern "system" fn flt_run(this: *mut c_void, t_start: REFERENCE_TIME) -> HRESULT {
         let f = &*(this as *mut VCamFilterCom);
-        f.shared.start_streaming()
+        f.shared.start_streaming(t_start)
     }
     unsafe extern "system" fn flt_get_state(
         this: *mut c_void,
@@ -1363,8 +1781,14 @@ mod win_impl {
             return E_POINTER;
         }
         let f = &*(this as *mut VCamFilterCom);
-        *p_state = f.shared.filter_state.load(Ordering::Acquire);
-        S_OK
+        let st = f.shared.filter_state.load(Ordering::Acquire);
+        *p_state = st;
+        // Per DirectShow Live Source spec: live capture filters cannot cue preroll frames while paused.
+        if st == STATE_PAUSED {
+            VFW_S_CANT_CUE
+        } else {
+            S_OK
+        }
     }
     unsafe extern "system" fn flt_set_sync_source(this: *mut c_void, p_clock: *mut c_void) -> HRESULT {
         let f = &*(this as *mut VCamFilterCom);
@@ -1471,7 +1895,7 @@ mod win_impl {
         if pp_vendor.is_null() {
             return E_POINTER;
         }
-        *pp_vendor = alloc_co_wide_str("VCam Project");
+        *pp_vendor = alloc_co_wide_str("FrameVCam");
         S_OK
     }
 
@@ -1725,7 +2149,15 @@ mod win_impl {
                 },
                 REGPINTYPES {
                     clsMajorType: &MEDIATYPE_VIDEO,
+                    clsMinorType: &MEDIASUBTYPE_I420,
+                },
+                REGPINTYPES {
+                    clsMajorType: &MEDIATYPE_VIDEO,
                     clsMinorType: &MEDIASUBTYPE_RGB24,
+                },
+                REGPINTYPES {
+                    clsMajorType: &MEDIATYPE_VIDEO,
+                    clsMinorType: &MEDIASUBTYPE_RGB32,
                 },
             ];
             let pin = REGFILTERPINS2 {
@@ -1745,6 +2177,14 @@ mod win_impl {
             };
             let name_w = to_wide(VCAM_FRIENDLY_NAME);
             let fm_vtbl = *(fm_ptr as *const *const IFilterMapper2Vtbl);
+            // Unregister any prior registration for the same CLSID first so FriendlyName
+            // upgrades cleanly in-place (e.g. "VCam Virtual Camera" -> "FrameVCam") with zero stale cache.
+            let _ = ((*fm_vtbl).UnregisterFilter)(
+                fm_ptr,
+                &CLSID_VIDEO_INPUT_DEVICE_CATEGORY,
+                std::ptr::null(),
+                &CLSID_VCAM_VIRTUAL_CAMERA,
+            );
             let reg_hr = ((*fm_vtbl).RegisterFilter)(
                 fm_ptr,
                 &CLSID_VCAM_VIRTUAL_CAMERA,
@@ -1800,17 +2240,15 @@ mod win_impl {
     }
 
     /// Test/benchmark helper: override the SHM channel name read by the DirectShow push thread.
+    /// Pass NULL or empty string to restore default dual-channel mode.
     #[no_mangle]
     pub unsafe extern "C" fn vcam_dshow_set_shm_channel(name: *const c_char) {
         let s = if name.is_null() {
-            DEFAULT_SHM_NAME.to_string()
+            String::new()
         } else {
-            CStr::from_ptr(name)
-                .to_str()
-                .unwrap_or(DEFAULT_SHM_NAME)
-                .to_string()
+            CStr::from_ptr(name).to_str().unwrap_or("").to_string()
         };
-        let m = SHM_CHANNEL_OVERRIDE.get_or_init(|| Mutex::new(DEFAULT_SHM_NAME.to_string()));
+        let m = SHM_CHANNEL_OVERRIDE.get_or_init(|| Mutex::new(String::new()));
         *m.lock().unwrap() = s;
     }
 
@@ -2417,7 +2855,7 @@ mod win_impl {
                 assert_eq!(cat, PIN_CATEGORY_CAPTURE);
                 com_release(ks);
 
-                // Verify IAMStreamConfig supports 4K, 2K, 1080p, 720p, and Portrait 1080x1920 in NV12/YUY2/RGB24
+                // Verify IAMStreamConfig supports 4K, 2K, 1080p, 720p, and Portrait 1080x1920 in NV12/YUY2/I420/RGB24/RGB32
                 let mut sc: *mut c_void = std::ptr::null_mut();
                 assert_eq!(
                     ((*pin_vtbl).base.QueryInterface)(pin, &IID_IAMSTREAMCONFIG, &mut sc),
@@ -2427,11 +2865,13 @@ mod win_impl {
                 let mut count = 0i32;
                 let mut sz = 0i32;
                 assert_eq!(((*sc_vtbl).GetNumberOfCapabilities)(sc, &mut count, &mut sz), S_OK);
-                assert_eq!(count, (STANDARD_RESOLUTIONS.len() * 3) as i32);
+                assert_eq!(count, (STANDARD_RESOLUTIONS.len() * ALL_FORMATS.len()) as i32);
                 assert_eq!(sz as usize, std::mem::size_of::<VIDEO_STREAM_CONFIG_CAPS>());
 
                 let mut seen_4k_nv12 = false;
                 let mut seen_portrait_nv12 = false;
+                let mut seen_i420 = false;
+                let mut seen_rgb32 = false;
                 for idx in 0..count {
                     let mut pmt: *mut AM_MEDIA_TYPE = std::ptr::null_mut();
                     let mut caps_buf = vec![0u8; sz as usize];
@@ -2444,9 +2884,15 @@ mod win_impl {
                     if parsed.fmt == NegotiatedPixFmt::Nv12 && parsed.width == 1080 && parsed.height == 1920 {
                         seen_portrait_nv12 = true;
                     }
+                    if parsed.fmt == NegotiatedPixFmt::I420 {
+                        seen_i420 = true;
+                    }
+                    if parsed.fmt == NegotiatedPixFmt::Rgb32 {
+                        seen_rgb32 = true;
+                    }
                     free_am_media_type(pmt);
                 }
-                assert!(seen_4k_nv12 && seen_portrait_nv12);
+                assert!(seen_4k_nv12 && seen_portrait_nv12 && seen_i420 && seen_rgb32);
                 com_release(sc);
 
                 com_release(pin);
@@ -2459,8 +2905,14 @@ mod win_impl {
             }
         }
 
+        fn test_shm_guard() -> std::sync::MutexGuard<'static, ()> {
+            static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+            LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
+        }
+
         #[test]
         fn gate_d_directshow_inproc_pin_receive_4k_nv12_and_disconnect() {
+            let _guard = test_shm_guard();
             let ch_name = format!("VCamDShowTest4K_{}", std::process::id());
             let mut writer = ShmVideoWriter::create_or_open(&ch_name).expect("create shm writer");
             let ch_c = CString::new(ch_name.clone()).unwrap();
@@ -2507,6 +2959,7 @@ mod win_impl {
             }
             writer.set_inactive();
             let total_received = runner.join().expect("runner thread");
+            unsafe { vcam_dshow_set_shm_channel(std::ptr::null()); }
             assert!(total_received >= 4, "expected >=4 DirectShow samples, got {}", total_received);
 
             let samples = log.samples.lock().unwrap();
@@ -2514,6 +2967,667 @@ mod win_impl {
             let got_standby = samples.iter().any(|&(len, y, uv)| len as usize == y_len * 3 / 2 && y == 28 && uv == 128);
             assert!(got_active, "DirectShow sink never received active 4K NV12 frame: {:?}", &*samples);
             assert!(got_standby, "DirectShow sink did not switch to standby after disconnect: {:?}", &*samples);
+        }
+
+        // -------------------------------------------------------------------
+        // Gate C1 Test 1: Chromium / WebRTC SinkInputPin (GetAllocator -> VFW_E_NO_ALLOCATOR)
+        // -------------------------------------------------------------------
+        #[repr(C)]
+        struct ChromiumSinkPinCom {
+            pin_vtbl: *const IPinVtbl,
+            mem_in_vtbl: *const IMemInputPinVtbl,
+            ref_count: AtomicU32,
+            notified_alloc: AtomicBool,
+            req_queried: AtomicBool,
+            received_frames: AtomicU32,
+            first_bytes: Mutex<Vec<u8>>,
+        }
+
+        impl ChromiumSinkPinCom {
+            fn create() -> *mut Self {
+                Box::into_raw(Box::new(Self {
+                    pin_vtbl: &CHR_PIN_VTBL,
+                    mem_in_vtbl: &CHR_MI_VTBL,
+                    ref_count: AtomicU32::new(1),
+                    notified_alloc: AtomicBool::new(false),
+                    req_queried: AtomicBool::new(false),
+                    received_frames: AtomicU32::new(0),
+                    first_bytes: Mutex::new(Vec::new()),
+                }))
+            }
+            unsafe fn from_mi(this: *mut c_void) -> *mut Self {
+                (this as *mut u8).sub(std::mem::offset_of!(Self, mem_in_vtbl)) as *mut Self
+            }
+            unsafe fn qi(this: *mut Self, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+                if *riid == IID_IUNKNOWN || *riid == IID_IPIN {
+                    (*this).ref_count.fetch_add(1, Ordering::Relaxed);
+                    *ppv = this as *mut c_void;
+                    S_OK
+                } else if *riid == IID_IMEMINPUTPIN {
+                    (*this).ref_count.fetch_add(1, Ordering::Relaxed);
+                    *ppv = &mut (*this).mem_in_vtbl as *mut _ as *mut c_void;
+                    S_OK
+                } else {
+                    *ppv = std::ptr::null_mut();
+                    E_NOINTERFACE
+                }
+            }
+            unsafe fn release(this: *mut Self) -> ULONG {
+                let prev = (*this).ref_count.fetch_sub(1, Ordering::AcqRel);
+                if prev == 1 {
+                    drop(Box::from_raw(this));
+                    0
+                } else {
+                    prev - 1
+                }
+            }
+        }
+
+        unsafe extern "system" fn chr_pin_qi(t: *mut c_void, r: *const GUID, p: *mut *mut c_void) -> HRESULT {
+            ChromiumSinkPinCom::qi(t as *mut ChromiumSinkPinCom, r, p)
+        }
+        unsafe extern "system" fn chr_pin_add(t: *mut c_void) -> ULONG {
+            (*(t as *mut ChromiumSinkPinCom)).ref_count.fetch_add(1, Ordering::Relaxed) + 1
+        }
+        unsafe extern "system" fn chr_pin_rel(t: *mut c_void) -> ULONG {
+            ChromiumSinkPinCom::release(t as *mut ChromiumSinkPinCom)
+        }
+        unsafe extern "system" fn chr_mi_qi(t: *mut c_void, r: *const GUID, p: *mut *mut c_void) -> HRESULT {
+            ChromiumSinkPinCom::qi(ChromiumSinkPinCom::from_mi(t), r, p)
+        }
+        unsafe extern "system" fn chr_mi_add(t: *mut c_void) -> ULONG {
+            (*ChromiumSinkPinCom::from_mi(t)).ref_count.fetch_add(1, Ordering::Relaxed) + 1
+        }
+        unsafe extern "system" fn chr_mi_rel(t: *mut c_void) -> ULONG {
+            ChromiumSinkPinCom::release(ChromiumSinkPinCom::from_mi(t))
+        }
+        unsafe extern "system" fn chr_mi_get_alloc(_t: *mut c_void, pp: *mut *mut c_void) -> HRESULT {
+            if !pp.is_null() {
+                *pp = std::ptr::null_mut();
+            }
+            VFW_E_NO_ALLOCATOR
+        }
+        unsafe extern "system" fn chr_mi_req(t: *mut c_void, p: *mut ALLOCATOR_PROPERTIES) -> HRESULT {
+            let s = &*ChromiumSinkPinCom::from_mi(t);
+            s.req_queried.store(true, Ordering::Release);
+            if !p.is_null() {
+                *p = ALLOCATOR_PROPERTIES {
+                    cBuffers: 4,
+                    cbBuffer: 0,
+                    cbAlign: 1,
+                    cbPrefix: 0,
+                };
+            }
+            S_OK
+        }
+        unsafe extern "system" fn chr_mi_notify(t: *mut c_void, alloc: *mut c_void, _ro: BOOL) -> HRESULT {
+            let s = &*ChromiumSinkPinCom::from_mi(t);
+            assert!(!alloc.is_null());
+            s.notified_alloc.store(true, Ordering::Release);
+            S_OK
+        }
+        unsafe extern "system" fn chr_mi_recv(t: *mut c_void, sample: *mut c_void) -> HRESULT {
+            let s = &*ChromiumSinkPinCom::from_mi(t);
+            s.received_frames.fetch_add(1, Ordering::AcqRel);
+            let s_vtbl = *(sample as *const *const IMediaSampleVtbl);
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            if ((*s_vtbl).GetPointer)(sample, &mut ptr) == S_OK && !ptr.is_null() {
+                s.first_bytes.lock().unwrap().push(*ptr);
+            }
+            S_OK
+        }
+
+        static CHR_PIN_VTBL: IPinVtbl = IPinVtbl {
+            base: IUnknownVtbl {
+                QueryInterface: chr_pin_qi,
+                AddRef: chr_pin_add,
+                Release: chr_pin_rel,
+            },
+            Connect: sk_pin_conn,
+            ReceiveConnection: sk_pin_recv_conn,
+            Disconnect: sk_pin_ok,
+            ConnectedTo: sk_pin_notimpl_ptr,
+            ConnectionMediaType: sk_pin_mt,
+            QueryPinInfo: sk_pin_info,
+            QueryDirection: sk_pin_dir,
+            QueryId: sk_pin_id,
+            QueryAccept: sk_pin_accept,
+            EnumMediaTypes: sk_pin_notimpl_ptr,
+            QueryInternalConnections: sk_pin_ic,
+            EndOfStream: sk_pin_ok,
+            BeginFlush: sk_pin_ok,
+            EndFlush: sk_pin_ok,
+            NewSegment: sk_pin_seg,
+        };
+        static CHR_MI_VTBL: IMemInputPinVtbl = IMemInputPinVtbl {
+            base: IUnknownVtbl {
+                QueryInterface: chr_mi_qi,
+                AddRef: chr_mi_add,
+                Release: chr_mi_rel,
+            },
+            GetAllocator: chr_mi_get_alloc,
+            NotifyAllocator: chr_mi_notify,
+            GetAllocatorRequirements: chr_mi_req,
+            Receive: chr_mi_recv,
+            ReceiveMultiple: sk_mi_recv_multi,
+            ReceiveCanBlock: sk_mi_can_block,
+        };
+
+        #[test]
+        fn dshow_chromium_sink_pin_no_allocator_connect_and_stream() {
+            let _guard = test_shm_guard();
+            let _com = ComThreadGuard::init_mta();
+            let ch_name = format!("VCamDShowChrome_{}", std::process::id());
+            let mut writer = ShmVideoWriter::create_or_open(&ch_name).expect("create shm writer");
+            let ch_c = CString::new(ch_name).unwrap();
+
+            unsafe {
+                vcam_dshow_set_shm_channel(ch_c.as_ptr());
+                let flt = VCamFilterCom::create() as *mut c_void;
+                let flt_vtbl = *(flt as *const *const IBaseFilterVtbl);
+                let mut out_pin: *mut c_void = std::ptr::null_mut();
+                let cap_id = to_wide("Capture");
+                assert_eq!(((*flt_vtbl).FindPin)(flt, cap_id.as_ptr(), &mut out_pin), S_OK);
+                let pin_vtbl = *(out_pin as *const *const IPinVtbl);
+
+                let chr_sink = ChromiumSinkPinCom::create();
+                let mt = alloc_am_media_type(MEDIASUBTYPE_NV12, 1280, 720, 60);
+                let hr = ((*pin_vtbl).Connect)(out_pin, chr_sink as *mut c_void, mt);
+                free_am_media_type(mt);
+                assert_eq!(hr, S_OK, "Chromium SinkPin Connect must succeed via CLSID_MemoryAllocator");
+                assert!((*chr_sink).req_queried.load(Ordering::Acquire));
+                assert!((*chr_sink).notified_alloc.load(Ordering::Acquire));
+
+                // Start streaming and push 3 real NV12 frames
+                assert_eq!(((*flt_vtbl).Run)(flt, 0), S_OK);
+                let y_len = 1280 * 720;
+                let mut nv12 = vec![0u8; y_len * 3 / 2];
+                for i in 0u8..3 {
+                    nv12[..y_len].fill(140 + i * 20);
+                    nv12[y_len..].fill(128);
+                    writer
+                        .write_frame(&nv12, 1280, 720, 60, 1, ShmPixelFormat::Nv12, 0, false, (i as u64 + 1) * 16_666_666)
+                        .expect("write");
+                    thread::sleep(Duration::from_millis(25));
+                }
+                thread::sleep(Duration::from_millis(80));
+                assert_eq!(((*flt_vtbl).Stop)(flt), S_OK);
+                assert_eq!(((*pin_vtbl).Disconnect)(out_pin), S_OK);
+
+                let got = (*chr_sink).received_frames.load(Ordering::Acquire);
+                let bytes = (*chr_sink).first_bytes.lock().unwrap().clone();
+                assert!(got >= 3, "expected >=3 frames via CLSID_MemoryAllocator, got {}", got);
+                assert!(bytes.iter().any(|&b| b >= 140), "never received active frame byte: {:?}", bytes);
+
+                com_release(chr_sink as *mut c_void);
+                com_release(out_pin);
+                com_release(flt);
+                vcam_dshow_set_shm_channel(std::ptr::null());
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // Gate C1 Test 2: Pause -> VFW_S_CANT_CUE, Resume (no dup thread), Blocking GetBuffer Stop (no deadlock!)
+        // -------------------------------------------------------------------
+        #[repr(C)]
+        struct BlockingAllocatorCom {
+            vtbl: *const IMemAllocatorVtbl,
+            ref_count: AtomicU32,
+            committed: Arc<AtomicBool>,
+            decommit_called: Arc<AtomicBool>,
+            entered_get_buffer: Arc<AtomicBool>,
+        }
+
+        impl BlockingAllocatorCom {
+            fn create(decommit_called: Arc<AtomicBool>, entered_get_buffer: Arc<AtomicBool>) -> *mut Self {
+                Box::into_raw(Box::new(Self {
+                    vtbl: &BLK_ALLOC_VTBL,
+                    ref_count: AtomicU32::new(1),
+                    committed: Arc::new(AtomicBool::new(false)),
+                    decommit_called,
+                    entered_get_buffer,
+                }))
+            }
+        }
+
+        unsafe extern "system" fn blk_qi(t: *mut c_void, _r: *const GUID, p: *mut *mut c_void) -> HRESULT {
+            blk_add(t);
+            *p = t;
+            S_OK
+        }
+        unsafe extern "system" fn blk_add(t: *mut c_void) -> ULONG {
+            (*(t as *mut BlockingAllocatorCom)).ref_count.fetch_add(1, Ordering::Relaxed) + 1
+        }
+        unsafe extern "system" fn blk_rel(t: *mut c_void) -> ULONG {
+            let a = t as *mut BlockingAllocatorCom;
+            let prev = (*a).ref_count.fetch_sub(1, Ordering::AcqRel);
+            if prev == 1 {
+                drop(Box::from_raw(a));
+                0
+            } else {
+                prev - 1
+            }
+        }
+        unsafe extern "system" fn blk_set_props(
+            _t: *mut c_void,
+            req: *const ALLOCATOR_PROPERTIES,
+            act: *mut ALLOCATOR_PROPERTIES,
+        ) -> HRESULT {
+            if !act.is_null() {
+                *act = *req;
+            }
+            S_OK
+        }
+        unsafe extern "system" fn blk_get_props(_t: *mut c_void, p: *mut ALLOCATOR_PROPERTIES) -> HRESULT {
+            *p = ALLOCATOR_PROPERTIES { cBuffers: 3, cbBuffer: 1920 * 1080 * 3 / 2, cbAlign: 1, cbPrefix: 0 };
+            S_OK
+        }
+        unsafe extern "system" fn blk_commit(t: *mut c_void) -> HRESULT {
+            (*(t as *mut BlockingAllocatorCom)).committed.store(true, Ordering::Release);
+            S_OK
+        }
+        unsafe extern "system" fn blk_decommit(t: *mut c_void) -> HRESULT {
+            let a = &*(t as *mut BlockingAllocatorCom);
+            a.committed.store(false, Ordering::Release);
+            a.decommit_called.store(true, Ordering::Release);
+            S_OK
+        }
+        unsafe extern "system" fn blk_get_buf(
+            t: *mut c_void,
+            pp: *mut *mut c_void,
+            _s: *mut REFERENCE_TIME,
+            _e: *mut REFERENCE_TIME,
+            _f: DWORD,
+        ) -> HRESULT {
+            let a = &*(t as *mut BlockingAllocatorCom);
+            a.entered_get_buffer.store(true, Ordering::Release);
+            // Block like a real DirectShow allocator until Decommit() is called!
+            while a.committed.load(Ordering::Acquire) {
+                thread::sleep(Duration::from_millis(2));
+            }
+            *pp = std::ptr::null_mut();
+            E_FAIL
+        }
+        unsafe extern "system" fn blk_rel_buf(_t: *mut c_void, s: *mut c_void) -> HRESULT {
+            com_release(s);
+            S_OK
+        }
+
+        static BLK_ALLOC_VTBL: IMemAllocatorVtbl = IMemAllocatorVtbl {
+            base: IUnknownVtbl { QueryInterface: blk_qi, AddRef: blk_add, Release: blk_rel },
+            SetProperties: blk_set_props,
+            GetProperties: blk_get_props,
+            Commit: blk_commit,
+            Decommit: blk_decommit,
+            GetBuffer: blk_get_buf,
+            ReleaseBuffer: blk_rel_buf,
+        };
+
+        #[test]
+        fn dshow_pause_getstate_cant_cue_resume_and_stop_no_deadlock() {
+            let _guard = test_shm_guard();
+            unsafe {
+                let flt = VCamFilterCom::create() as *mut c_void;
+                let flt_vtbl = *(flt as *const *const IBaseFilterVtbl);
+                let mut out_pin: *mut c_void = std::ptr::null_mut();
+                let cap_id = to_wide("Capture");
+                assert_eq!(((*flt_vtbl).FindPin)(flt, cap_id.as_ptr(), &mut out_pin), S_OK);
+                let pin_vtbl = *(out_pin as *const *const IPinVtbl);
+
+                // 1) Verify Pause -> GetState returns VFW_S_CANT_CUE and Run -> Pause -> Run works cleanly
+                let sink_state = Arc::new(InprocSinkState {
+                    received_count: AtomicU32::new(0),
+                    on_sample: None,
+                    user_ctx: 0,
+                });
+                let sink = InprocSinkPinCom::create(Arc::clone(&sink_state));
+                let mt = alloc_am_media_type(MEDIASUBTYPE_NV12, 640, 480, 30);
+                assert_eq!(((*pin_vtbl).Connect)(out_pin, sink as *mut c_void, mt), S_OK);
+                free_am_media_type(mt);
+
+                assert_eq!(((*flt_vtbl).Pause)(flt), S_OK);
+                let mut st = -1i32;
+                assert_eq!(((*flt_vtbl).GetState)(flt, 100, &mut st), VFW_S_CANT_CUE);
+                assert_eq!(st, STATE_PAUSED);
+
+                assert_eq!(((*flt_vtbl).Run)(flt, 0), S_OK);
+                assert_eq!(((*flt_vtbl).GetState)(flt, 100, &mut st), S_OK);
+                assert_eq!(st, STATE_RUNNING);
+                thread::sleep(Duration::from_millis(120));
+                let c1 = sink_state.received_count.load(Ordering::Acquire);
+                assert!(c1 >= 1, "expected standby frames while running");
+
+                // Pause from Running must freeze sample delivery and keep single thread on resume
+                assert_eq!(((*flt_vtbl).Pause)(flt), S_OK);
+                assert_eq!(((*flt_vtbl).GetState)(flt, 100, &mut st), VFW_S_CANT_CUE);
+                thread::sleep(Duration::from_millis(80));
+                let c_paused_1 = sink_state.received_count.load(Ordering::Acquire);
+                thread::sleep(Duration::from_millis(120));
+                let c_paused_2 = sink_state.received_count.load(Ordering::Acquire);
+                assert_eq!(c_paused_1, c_paused_2, "samples must not be delivered while paused");
+
+                assert_eq!(((*flt_vtbl).Run)(flt, 0), S_OK);
+                thread::sleep(Duration::from_millis(120));
+                let c_resumed = sink_state.received_count.load(Ordering::Acquire);
+                assert!(c_resumed > c_paused_2, "frames must resume after Pause -> Run");
+                assert_eq!(((*flt_vtbl).Stop)(flt), S_OK);
+                assert_eq!(((*pin_vtbl).Disconnect)(out_pin), S_OK);
+                com_release(sink as *mut c_void);
+
+                // 2) Verify Blocking GetBuffer() does NOT deadlock on Stop() (Decommit BEFORE join!)
+                let decommit_called = Arc::new(AtomicBool::new(false));
+                let entered_get_buf = Arc::new(AtomicBool::new(false));
+                let blk_alloc = BlockingAllocatorCom::create(
+                    Arc::clone(&decommit_called),
+                    Arc::clone(&entered_get_buf),
+                );
+                let raw_flt = &*(flt as *const VCamFilterCom);
+                let dummy_sink = InprocSinkPinCom::create(Arc::clone(&sink_state));
+                *raw_flt.shared.connection.lock().unwrap() = Some(PinConnection {
+                    peer_pin: dummy_sink as usize,
+                    mem_input_pin: (&mut (*dummy_sink).mem_in_vtbl as *mut _ as usize),
+                    allocator: blk_alloc as usize,
+                });
+                com_add_ref(dummy_sink as *mut c_void);
+                com_add_ref(&mut (*dummy_sink).mem_in_vtbl as *mut _ as *mut c_void);
+                com_add_ref(blk_alloc as *mut c_void);
+
+                assert_eq!(((*flt_vtbl).Run)(flt, 0), S_OK);
+                let wait_deadline = Instant::now() + Duration::from_millis(400);
+                while !entered_get_buf.load(Ordering::Acquire) && Instant::now() < wait_deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                assert!(entered_get_buf.load(Ordering::Acquire), "worker never entered blocking GetBuffer");
+
+                let t_stop = Instant::now();
+                assert_eq!(((*flt_vtbl).Stop)(flt), S_OK);
+                let stop_ms = t_stop.elapsed().as_millis();
+                assert!(decommit_called.load(Ordering::Acquire), "Decommit must be called on Stop");
+                assert!(stop_ms < 500, "Stop() deadlocked or took too long: {}ms", stop_ms);
+
+                assert_eq!(((*pin_vtbl).Disconnect)(out_pin), S_OK);
+                com_release(blk_alloc as *mut c_void);
+                com_release(dummy_sink as *mut c_void);
+                com_release(out_pin);
+                com_release(flt);
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // Gate C1 Test 3: I420, YUY2, RGB24 (Bottom-Up & Top-Down), RGB32, VideoInfo2, Partial MT, SetFormat -> EnumMediaTypes
+        // -------------------------------------------------------------------
+        #[test]
+        fn dshow_media_types_i420_yuy2_rgb24_topdown_rgb32_and_partial_mt() {
+            // 1) Pixel conversion verification including top-down vs bottom-up row order
+            let w = 4usize;
+            let h = 4usize;
+            let mut nv12 = vec![0u8; w * h * 3 / 2];
+            // Top half bright (Y=220), bottom half dark (Y=20), neutral chroma (128)
+            nv12[..w * 2].fill(220);
+            nv12[w * 2..w * h].fill(20);
+            nv12[w * h..].fill(128);
+            // Set distinct U/V in NV12 interleaved UV plane
+            for i in (0..w * h / 2).step_by(2) {
+                nv12[w * h + i] = 90;     // U
+                nv12[w * h + i + 1] = 170; // V
+            }
+
+            let mut i420 = vec![0u8; w * h * 3 / 2];
+            assert!(write_nv12_to_sample(&nv12, w, h, &mut i420, w, h, NegotiatedPixFmt::I420, false));
+            assert_eq!(i420[0], 220);
+            assert_eq!(i420[w * h - 1], 20);
+            assert_eq!(i420[w * h], 90);                  // U plane
+            assert_eq!(i420[w * h + w * h / 4], 170);     // V plane
+
+            let mut yuy2 = vec![0u8; w * h * 2];
+            assert!(write_nv12_to_sample(&nv12, w, h, &mut yuy2, w, h, NegotiatedPixFmt::Yuy2, false));
+            assert_eq!(&yuy2[0..4], &[220, 90, 220, 170]);
+
+            let mut rgb24_bu = vec![0u8; w * h * 3];
+            let mut rgb24_td = vec![0u8; w * h * 3];
+            assert!(write_nv12_to_sample(&nv12, w, h, &mut rgb24_bu, w, h, NegotiatedPixFmt::Rgb24, false));
+            assert!(write_nv12_to_sample(&nv12, w, h, &mut rgb24_td, w, h, NegotiatedPixFmt::Rgb24, true));
+            // Bottom-up row 0 is dark (<60), top-down row 0 is bright (>160)
+            assert!(rgb24_bu[1] < 80 && rgb24_td[1] > 160);
+
+            let mut rgb32_td = vec![0u8; w * h * 4];
+            assert!(write_nv12_to_sample(&nv12, w, h, &mut rgb32_td, w, h, NegotiatedPixFmt::Rgb32, true));
+            assert_eq!(rgb32_td[3], 255); // Alpha = 0xFF
+            assert!(rgb32_td[1] > 160);
+
+            // 2) FORMAT_VIDEOINFO2 parsing + top-down RGB negative biHeight preservation
+            unsafe {
+                let mut vih2 = VIDEOINFOHEADER2::default();
+                vih2.AvgTimePerFrame = 333_333; // 30 fps
+                vih2.bmiHeader.biWidth = 1280;
+                vih2.bmiHeader.biHeight = -720; // top-down
+                let mt_v2 = AM_MEDIA_TYPE {
+                    majortype: MEDIATYPE_VIDEO,
+                    subtype: MEDIASUBTYPE_RGB32,
+                    bFixedSizeSamples: TRUE,
+                    bTemporalCompression: FALSE,
+                    lSampleSize: 1280 * 720 * 4,
+                    formattype: FORMAT_VIDEOINFO2,
+                    pUnk: std::ptr::null_mut(),
+                    cbFormat: std::mem::size_of::<VIDEOINFOHEADER2>() as ULONG,
+                    pbFormat: &mut vih2 as *mut VIDEOINFOHEADER2 as *mut u8,
+                };
+                let parsed = parse_video_media_type(&mt_v2).expect("parse VIDEOINFOHEADER2");
+                assert_eq!(parsed.fmt, NegotiatedPixFmt::Rgb32);
+                assert_eq!((parsed.width, parsed.height, parsed.fps), (1280, 720, 30));
+                assert!(parsed.top_down);
+
+                // 3) Partial AM_MEDIA_TYPE & explicit unsupported subtype rejection
+                let partial_i420 = AM_MEDIA_TYPE {
+                    majortype: MEDIATYPE_VIDEO,
+                    subtype: MEDIASUBTYPE_I420,
+                    bFixedSizeSamples: TRUE,
+                    bTemporalCompression: FALSE,
+                    lSampleSize: 0,
+                    formattype: GUID_NULL,
+                    pUnk: std::ptr::null_mut(),
+                    cbFormat: 0,
+                    pbFormat: std::ptr::null_mut(),
+                };
+                let cands = resolve_connect_candidates(&partial_i420, DEFAULT_FORMAT_PRESET).unwrap();
+                assert!(!cands.is_empty() && cands.iter().all(|c| c.fmt == NegotiatedPixFmt::I420));
+
+                let unsupported_mjpg = AM_MEDIA_TYPE {
+                    majortype: MEDIATYPE_VIDEO,
+                    subtype: GUID::from_values(0x4750_4A4D, 0, 0x0010, [0x80, 0, 0, 0xAA, 0, 0x38, 0x9B, 0x71]),
+                    bFixedSizeSamples: FALSE,
+                    bTemporalCompression: TRUE,
+                    lSampleSize: 0,
+                    formattype: GUID_NULL,
+                    pUnk: std::ptr::null_mut(),
+                    cbFormat: 0,
+                    pbFormat: std::ptr::null_mut(),
+                };
+                assert_eq!(
+                    resolve_connect_candidates(&unsupported_mjpg, DEFAULT_FORMAT_PRESET),
+                    Err(VFW_E_TYPE_NOT_ACCEPTED)
+                );
+
+                // 4) IAMStreamConfig::SetFormat puts chosen format FIRST in EnumMediaTypes; SetFormat(NULL) resets
+                let flt = VCamFilterCom::create() as *mut c_void;
+                let flt_vtbl = *(flt as *const *const IBaseFilterVtbl);
+                let mut pin: *mut c_void = std::ptr::null_mut();
+                assert_eq!(((*flt_vtbl).FindPin)(flt, to_wide("Capture").as_ptr(), &mut pin), S_OK);
+                let pin_vtbl = *(pin as *const *const IPinVtbl);
+                let mut sc: *mut c_void = std::ptr::null_mut();
+                assert_eq!(((*pin_vtbl).base.QueryInterface)(pin, &IID_IAMSTREAMCONFIG, &mut sc), S_OK);
+                let sc_vtbl = *(sc as *const *const IAMStreamConfigVtbl);
+
+                let mt_i420 = alloc_am_media_type(MEDIASUBTYPE_I420, 1280, 720, 30);
+                assert_eq!(((*sc_vtbl).SetFormat)(sc, mt_i420), S_OK);
+                free_am_media_type(mt_i420);
+
+                let mut emt: *mut c_void = std::ptr::null_mut();
+                assert_eq!(((*pin_vtbl).EnumMediaTypes)(pin, &mut emt), S_OK);
+                let emt_vtbl = *(emt as *const *const IEnumMediaTypesVtbl);
+                let mut first_mt: *mut AM_MEDIA_TYPE = std::ptr::null_mut();
+                let mut fetched = 0u32;
+                assert_eq!(((*emt_vtbl).Next)(emt, 1, &mut first_mt, &mut fetched), S_OK);
+                assert_eq!(fetched, 1);
+                let first_parsed = parse_video_media_type(first_mt).unwrap();
+                assert_eq!(first_parsed.fmt, NegotiatedPixFmt::I420);
+                assert_eq!((first_parsed.width, first_parsed.height, first_parsed.fps), (1280, 720, 30));
+                free_am_media_type(first_mt);
+                com_release(emt);
+
+                // SetFormat(NULL) resets to default
+                assert_eq!(((*sc_vtbl).SetFormat)(sc, std::ptr::null()), S_OK);
+                let mut def_mt: *mut AM_MEDIA_TYPE = std::ptr::null_mut();
+                assert_eq!(((*sc_vtbl).GetFormat)(sc, &mut def_mt), S_OK);
+                assert_eq!(parse_video_media_type(def_mt).unwrap(), DEFAULT_FORMAT_PRESET);
+                free_am_media_type(def_mt);
+
+                com_release(sc);
+                com_release(pin);
+                com_release(flt);
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // Gate C1 Test 4: IReferenceClock Monotonic Timestamps & Unchanged Keepalive
+        // -------------------------------------------------------------------
+        #[repr(C)]
+        struct MockClockCom {
+            vtbl: *const IReferenceClockVtbl,
+            ref_count: AtomicU32,
+            start: Instant,
+            base_100ns: REFERENCE_TIME,
+        }
+
+        impl MockClockCom {
+            fn create(base_100ns: REFERENCE_TIME) -> *mut Self {
+                Box::into_raw(Box::new(Self {
+                    vtbl: &MOCK_CLK_VTBL,
+                    ref_count: AtomicU32::new(1),
+                    start: Instant::now(),
+                    base_100ns,
+                }))
+            }
+        }
+        unsafe extern "system" fn clk_qi(t: *mut c_void, _r: *const GUID, p: *mut *mut c_void) -> HRESULT {
+            clk_add(t);
+            *p = t;
+            S_OK
+        }
+        unsafe extern "system" fn clk_add(t: *mut c_void) -> ULONG {
+            (*(t as *mut MockClockCom)).ref_count.fetch_add(1, Ordering::Relaxed) + 1
+        }
+        unsafe extern "system" fn clk_rel(t: *mut c_void) -> ULONG {
+            let c = t as *mut MockClockCom;
+            let prev = (*c).ref_count.fetch_sub(1, Ordering::AcqRel);
+            if prev == 1 {
+                drop(Box::from_raw(c));
+                0
+            } else {
+                prev - 1
+            }
+        }
+        unsafe extern "system" fn clk_get_time(t: *mut c_void, p_time: *mut REFERENCE_TIME) -> HRESULT {
+            let c = &*(t as *mut MockClockCom);
+            *p_time = c.base_100ns + (c.start.elapsed().as_nanos() / 100) as REFERENCE_TIME;
+            S_OK
+        }
+        unsafe extern "system" fn clk_notimpl_4(
+            _t: *mut c_void,
+            _a: REFERENCE_TIME,
+            _b: REFERENCE_TIME,
+            _c: usize,
+            _d: *mut usize,
+        ) -> HRESULT {
+            E_NOTIMPL
+        }
+        unsafe extern "system" fn clk_notimpl_1(_t: *mut c_void, _a: usize) -> HRESULT {
+            E_NOTIMPL
+        }
+
+        static MOCK_CLK_VTBL: IReferenceClockVtbl = IReferenceClockVtbl {
+            base: IUnknownVtbl { QueryInterface: clk_qi, AddRef: clk_add, Release: clk_rel },
+            GetTime: clk_get_time,
+            AdviseTime: clk_notimpl_4,
+            AdvisePeriodic: clk_notimpl_4,
+            Unadvise: clk_notimpl_1,
+        };
+
+        #[test]
+        fn dshow_monotonic_clock_timestamps_and_unchanged_keepalive() {
+            let _guard = test_shm_guard();
+            let ch_name = format!("VCamDShowClock_{}", std::process::id());
+            let mut writer = ShmVideoWriter::create_or_open(&ch_name).expect("create shm writer");
+            let ch_c = CString::new(ch_name).unwrap();
+
+            struct TsLog {
+                ts_and_y: Mutex<Vec<(i64, u8)>>,
+            }
+            let log = Arc::new(TsLog {
+                ts_and_y: Mutex::new(Vec::new()),
+            });
+            unsafe extern "C" fn on_sample(ptr: *const u8, len: u32, ts: i64, ctx: *mut c_void) {
+                let l = &*(ctx as *const TsLog);
+                if len > 0 {
+                    l.ts_and_y.lock().unwrap().push((ts, *ptr));
+                }
+            }
+
+            // Write ONE single frame, then go quiet (Unchanged) to prove keepalive keeps delivering
+            let y_len = 640 * 480;
+            let mut nv12 = vec![128u8; y_len * 3 / 2];
+            nv12[..y_len].fill(188);
+            writer
+                .write_frame(&nv12, 640, 480, 30, 1, ShmPixelFormat::Nv12, 0, false, 1_000_000)
+                .expect("write 1 static frame");
+
+            unsafe {
+                vcam_dshow_set_shm_channel(ch_c.as_ptr());
+                let flt = VCamFilterCom::create() as *mut c_void;
+                let flt_vtbl = *(flt as *const *const IBaseFilterVtbl);
+                let base_clock = 50_000_000i64; // 5.0 seconds offset
+                let clk = MockClockCom::create(base_clock);
+                assert_eq!(((*flt_vtbl).SetSyncSource)(flt, clk as *mut c_void), S_OK);
+
+                let mut out_pin: *mut c_void = std::ptr::null_mut();
+                assert_eq!(((*flt_vtbl).FindPin)(flt, to_wide("Capture").as_ptr(), &mut out_pin), S_OK);
+                let pin_vtbl = *(out_pin as *const *const IPinVtbl);
+                let sink_state = Arc::new(InprocSinkState {
+                    received_count: AtomicU32::new(0),
+                    on_sample: Some(on_sample),
+                    user_ctx: Arc::as_ptr(&log) as usize,
+                });
+                let sink = InprocSinkPinCom::create(Arc::clone(&sink_state));
+                let mt = alloc_am_media_type(MEDIASUBTYPE_NV12, 640, 480, 30);
+                assert_eq!(((*pin_vtbl).Connect)(out_pin, sink as *mut c_void, mt), S_OK);
+                free_am_media_type(mt);
+
+                assert_eq!(((*flt_vtbl).Run)(flt, base_clock), S_OK);
+                thread::sleep(Duration::from_millis(260));
+                assert_eq!(((*flt_vtbl).Stop)(flt), S_OK);
+                assert_eq!(((*pin_vtbl).Disconnect)(out_pin), S_OK);
+
+                com_release(sink as *mut c_void);
+                com_release(out_pin);
+                com_release(clk as *mut c_void);
+                com_release(flt);
+                vcam_dshow_set_shm_channel(std::ptr::null());
+            }
+
+            let records = log.ts_and_y.lock().unwrap();
+            assert!(
+                records.len() >= 4,
+                "expected >=4 keepalive frames from single static SHM frame, got {}",
+                records.len()
+            );
+            assert!(records.iter().all(|&(_, y)| y == 188), "keepalive should preserve last active frame");
+            for pair in records.windows(2) {
+                assert!(
+                    pair[1].0 > pair[0].0,
+                    "DirectShow timestamps must be strictly monotonic: {:?}",
+                    &*records
+                );
+            }
         }
     }
 }
