@@ -626,31 +626,50 @@ def reveal_plugin_binary(source_binary: Path | None = None) -> tuple[bool, str]:
         return False, f"无法打开文件管理器：{exc}"
 
 
-def build_manual_install_guide(source_binary: Path | None = None) -> str:
+def build_manual_install_guide(source_binary: Path | None = None, *, lang: str = "zh") -> str:
     """Return concise step-by-step manual OBS plugin installation instructions."""
     src = source_binary or find_built_obs_plugin_binary()
     src_str = str(src.resolve()) if src is not None else plugin_binary_filename()
+    if lang.lower().startswith("en"):
+        if sys.platform == "win32":
+            return (
+                "Manual install (OBS Studio 28-32+, standard or portable):\n"
+                f"1. Binary: {src_str}\n"
+                "2. Copy vcam_obs.dll into <OBS>\\obs-plugins\\64bit\\vcam_obs.dll\n"
+                "   or C:\\ProgramData\\obs-studio\\plugins\\vcam_obs\\bin\\64bit\\vcam_obs.dll\n"
+                "3. Restart OBS Studio and add 'FrameVCam Direct (Shared Memory)'."
+            )
+        if sys.platform == "darwin":
+            return (
+                "macOS manual install:\n"
+                f"1. Binary: {src_str}\n"
+                "2. Copy to ~/Library/Application Support/obs-studio/plugins/vcam-obs.plugin/Contents/MacOS/vcam-obs\n"
+                "3. Restart OBS Studio and add 'FrameVCam Direct (Shared Memory)'."
+            )
+        return (
+            "Linux manual install:\n"
+            f"1. Binary: {src_str}\n"
+            "2. Copy to ~/.config/obs-studio/plugins/vcam_obs/bin/64bit/libvcam_obs.so\n"
+            "3. Restart OBS Studio and add 'FrameVCam Direct (Shared Memory)'."
+        )
     if sys.platform == "win32":
         return (
-            "手动安装步骤（适用于任意标准版、便携版或自定义路径的 OBS Studio 28–32+）：\n"
-            f"1. 插件文件位置：{src_str}\n"
-            "2. 将 vcam_obs.dll 复制到你实际使用的 OBS 目录下的 obs-plugins\\64bit\\ 文件夹\n"
-            "   （例如 C:\\Program Files\\obs-studio\\obs-plugins\\64bit\\vcam_obs.dll）；\n"
-            "   若为非便携版 OBS，也可复制到：\n"
-            "   C:\\ProgramData\\obs-studio\\plugins\\vcam_obs\\bin\\64bit\\vcam_obs.dll\n"
-            "   （注意：文件夹名必须为下划线 vcam_obs，不能写成 vcam-obs）。\n"
-            "3. 完全重启 OBS Studio，在「来源」点击「+」添加「FrameVCam Direct (Shared Memory)」。"
+            "手动安装步骤（OBS Studio 28-32+）：\n"
+            f"1. 插件位置：{src_str}\n"
+            "2. 复制 vcam_obs.dll 到 <OBS>\\obs-plugins\\64bit\\vcam_obs.dll\n"
+            "   或 C:\\ProgramData\\obs-studio\\plugins\\vcam_obs\\bin\\64bit\\vcam_obs.dll\n"
+            "3. 重启 OBS Studio，在「来源」添加「FrameVCam Direct (Shared Memory)」。"
         )
     if sys.platform == "darwin":
         return (
-            "macOS 手动安装步骤：\n"
-            f"1. 插件文件位置：{src_str}\n"
+            "macOS 手动安装：\n"
+            f"1. 插件位置：{src_str}\n"
             "2. 复制至 ~/Library/Application Support/obs-studio/plugins/vcam-obs.plugin/Contents/MacOS/vcam-obs\n"
-            "3. 重启 OBS Studio，在「来源」中添加「FrameVCam Direct (Shared Memory)」。"
+            "3. 重启 OBS Studio，添加「FrameVCam Direct (Shared Memory)」。"
         )
     return (
-        "Linux 手动安装步骤：\n"
-        f"1. 插件文件位置：{src_str}\n"
+        "Linux 手动安装：\n"
+        f"1. 插件位置：{src_str}\n"
         "2. 复制至 ~/.config/obs-studio/plugins/vcam_obs/bin/64bit/libvcam_obs.so\n"
-        "3. 重启 OBS Studio，在「来源」中添加「FrameVCam Direct (Shared Memory)」。"
+        "3. 重启 OBS Studio，添加「FrameVCam Direct (Shared Memory)」。"
     )

@@ -79,6 +79,14 @@ from vcam_desktop.net.obs_stream_server import ObsStreamServer
 from vcam_desktop.protocol import ControlCommand, DeviceCapabilities, HelloMessage, StatusMessage
 from vcam_desktop.ui.clean_feed_window import CleanFeedWindow
 from vcam_desktop.ui.crop_canvas import CropCanvas
+from vcam_desktop.ui.i18n import (
+    backend_label,
+    codec_option_short_label,
+    codec_short_name,
+    decoder_backend_text,
+    normalize_lang,
+    tr,
+)
 from vcam_desktop.ui.icons import load_icon
 from vcam_desktop.ui.obs_plugin_dialog import ObsPluginDialog
 from vcam_desktop.ui.panels import (
@@ -171,12 +179,16 @@ class MainWindow(QMainWindow):
     ) -> None:
         super().__init__()
         self._cfg = config or load_config()
+        self._lang = normalize_lang(self._cfg.language)
+        self._cfg.language = self._lang
         self._telemetry = telemetry_recorder
         self._latest_rtt_ms = -1
         self._latest_loss_pct = 0.0
         self._latest_rx_mbps = 0.0
+        self._remote_facing = "back"
+        self._vcam_dev_info = ""
 
-        self.setWindowTitle("FrameVCam - 无线虚拟摄像头")
+        self.setWindowTitle(tr("app.window_title", self._lang))
         self.setWindowIcon(load_icon("videocam-outline", PALETTE["accent"], 24))
         self.setMinimumSize(960, 620)
         self.resize(1240, 760)
@@ -316,7 +328,7 @@ class MainWindow(QMainWindow):
         outer.setSpacing(0)
 
         # 1. Global Top Bar
-        self._top_bar = TopBar(initial_port=self._cfg.port, parent=root)
+        self._top_bar = TopBar(initial_port=self._cfg.port, lang=self._lang, parent=root)
         outer.addWidget(self._top_bar)
 
         self._wifi_icon_label = self._top_bar.wifi_icon_label
@@ -331,6 +343,7 @@ class MainWindow(QMainWindow):
         self._proto_badge = self._metrics_pill.proto_badge
         self._rtt_badge = self._metrics_pill.rtt_label
         self._loss_badge = self._metrics_pill.loss_label
+        self._lang_btn = self._top_bar.lang_btn
         self._theater_btn = self._top_bar.theater_btn
         self._server_btn = self._top_bar.server_btn
 
@@ -344,7 +357,7 @@ class MainWindow(QMainWindow):
         canvas_col.setContentsMargins(0, 0, 0, 0)
         canvas_col.setSpacing(0)
 
-        self._canvas_toolbar = CanvasToolbar(parent=stage)
+        self._canvas_toolbar = CanvasToolbar(lang=self._lang, parent=stage)
         self._edit_mode_btn = self._canvas_toolbar.edit_mode_btn
         self._out_mode_btn = self._canvas_toolbar.out_mode_btn
         self._aspect_chips = self._canvas_toolbar.aspect_chips
@@ -354,6 +367,7 @@ class MainWindow(QMainWindow):
         canvas_col.addWidget(self._canvas_toolbar)
 
         self._canvas = CropCanvas(stage)
+        self._canvas.set_language(self._lang)
         self._canvas.set_output_target_size(self._transform.out_width, self._transform.out_height)
         canvas_col.addWidget(self._canvas, stretch=1)
         body.addWidget(stage, stretch=1)
@@ -361,25 +375,27 @@ class MainWindow(QMainWindow):
         # Right Collapsible Frameless 3-Tab Inspector (Output / Lens / Advanced)
         self._side_tabs = InspectorPanel(width=368, parent=root)
 
-        backends = [(self._backend_display_label(b), b) for b in detect_available_backends()]
         self._output_panel = OutputPanel(
-            output_presets=OUTPUT_PRESETS,
             custom_res_tag=CUSTOM_RES_TAG,
             initial_out_width=self._transform.out_width,
             initial_out_height=self._transform.out_height,
             initial_obs_port=self._cfg.obs_stream_port,
-            available_backends=backends,
+            available_backend_codes=detect_available_backends(),
             native_driver_registered=is_vcam_native_driver_registered() if sys.platform == "win32" else False,
             win11_mf_supported=is_win11_mf_vcam_supported() if sys.platform == "win32" else False,
             mf_driver_registered=is_vcam_mf_driver_registered() if sys.platform == "win32" else False,
             obs_plugin_installed=is_obs_plugin_installed(),
+            lang=self._lang,
         )
-        self._lens_panel = LensPanel(zoom_slider_max=ZOOM_SLIDER_MAX)
-        self._advanced_panel = AdvancedPanel(initial_backend_text=self._format_decoder_backend_text())
+        self._lens_panel = LensPanel(zoom_slider_max=ZOOM_SLIDER_MAX, lang=self._lang)
+        self._advanced_panel = AdvancedPanel(
+            initial_backend_text=self._format_decoder_backend_text(),
+            lang=self._lang,
+        )
 
-        self._side_tabs.add_panel("output", "输出", self._output_panel, icon_name="videocam-outline")
-        self._side_tabs.add_panel("lens", "镜头", self._lens_panel, icon_name="crop")
-        self._side_tabs.add_panel("advanced", "高级", self._advanced_panel, icon_name="tune")
+        self._side_tabs.add_panel("output", tr("tab.output", self._lang), self._output_panel, icon_name="videocam-outline")
+        self._side_tabs.add_panel("lens", tr("tab.lens", self._lang), self._lens_panel, icon_name="crop")
+        self._side_tabs.add_panel("advanced", tr("tab.advanced", self._lang), self._advanced_panel, icon_name="tune")
 
         # Bind panel widget references for signal wiring & backward-compatible test contracts
         self._res_combo = self._output_panel.res_combo
@@ -440,10 +456,11 @@ class MainWindow(QMainWindow):
         outer.addLayout(body, stretch=1)
 
         # 3. Status Bar
-        self._status_left = QLabel("就绪 · 混合 TCP/UDP 与动态码率")
-        self._status_right = QLabel("来源: - | FPS: 0.0")
+        self._status_left = QLabel(tr("status.ready", self._lang))
+        self._status_right = QLabel(tr("status.right_idle", self._lang))
         self.statusBar().addWidget(self._status_left, 1)
         self.statusBar().addPermanentWidget(self._status_right)
+        self._refresh_conn_badge()
 
         # Keyboard shortcuts for Theater / Focus Mode (F toggles, Esc exits)
         self._shortcut_theater = QShortcut(QKeySequence("F"), self)
@@ -459,6 +476,7 @@ class MainWindow(QMainWindow):
         self._copy_btn.clicked.connect(self._copy_endpoint)
         self._qr_btn.clicked.connect(self._open_qr_dialog)
         self._usb_btn.clicked.connect(self._setup_usb_wired)
+        self._lang_btn.clicked.connect(self.toggle_language)
         self._theater_btn.toggled.connect(self.toggle_theater_mode)
         self._server_btn.clicked.connect(self._toggle_server)
 
@@ -561,7 +579,9 @@ class MainWindow(QMainWindow):
             self._obs_mode_combo.setCurrentIndex(idx)
 
         rot = int(self._cfg.rotation_deg) % 360
-        self._rotate_btn.setText(f"本地旋转 ({rot}°)" if rot else "本地旋转 90°")
+        self._rotate_btn.setText(
+            tr("lens.rotate_deg", self._lang, deg=rot) if rot else tr("lens.rotate", self._lang)
+        )
         self._mirror_btn.setChecked(self._cfg.mirror_h)
         self._vcam_mirror_check.blockSignals(True)
         self._vcam_mirror_check.setChecked(bool(self._cfg.vcam_mirror_h))
@@ -601,24 +621,129 @@ class MainWindow(QMainWindow):
         if self._theater_mode:
             self.toggle_theater_mode(False)
 
+    def toggle_language(self) -> None:
+        self.set_language("en" if self._lang == "zh" else "zh")
+
+    def set_language(self, lang: str) -> None:
+        """Hot-switch UI language between Chinese (zh) and English (en) while preserving all widget state."""
+        norm = normalize_lang(lang)
+        self._lang = norm
+        self._cfg.language = norm
+
+        self.setWindowTitle(tr("app.window_title", norm))
+        self._top_bar.retranslate_ui(norm, server_running=self._server.is_running)
+        self._canvas_toolbar.retranslate_ui(norm)
+        self._canvas.set_language(norm)
+        self._side_tabs.set_panel_title("output", tr("tab.output", norm))
+        self._side_tabs.set_panel_title("lens", tr("tab.lens", norm))
+        self._side_tabs.set_panel_title("advanced", tr("tab.advanced", norm))
+
+        self._output_panel.retranslate_ui(
+            norm,
+            vcam_running=self._vcam_running,
+            obs_http_running=self._obs_server.is_running,
+            obs_shm_running=self._obs_shm_running,
+            obs_plugin_installed=is_obs_plugin_installed(),
+            native_drv_registered=is_vcam_native_driver_registered() if sys.platform == "win32" else False,
+            mf_drv_registered=is_vcam_mf_driver_registered() if sys.platform == "win32" else False,
+        )
+        with self._transform_lock:
+            local_rot = self._transform.rotation_deg
+        self._lens_panel.retranslate_ui(
+            norm,
+            local_rot_deg=local_rot,
+            remote_rot_mode=self._remote_rot_mode,
+            remote_rot_deg=self._remote_rot_deg,
+            connected=bool(self._connected_device),
+        )
+        sim_running = bool(self._synthetic is not None and self._synthetic.is_running)
+        self._advanced_panel.retranslate_ui(norm, sim_running=sim_running)
+
+        self._refresh_conn_badge()
+        self._refresh_obs_status_text()
+        self._decoder_backend_lbl.setText(self._format_decoder_backend_text())
+        if self._vcam_running and self._vcam_dev_info:
+            w, h = self._cfg.out_width, self._cfg.out_height
+            self._vcam_status_lbl.setText(
+                tr("out.vcam_running", norm, dev=self._vcam_dev_info, w=w, h=h, fps=self._cfg.out_fps)
+            )
+        if self._connected_device:
+            self._refresh_remote_info_label()
+            if self._remote_caps is not None:
+                cur_codec_data = self._codec_combo.currentData()
+                cur_mode = str(cur_codec_data[0]) if isinstance(cur_codec_data, tuple) else self._cfg.codec_mode
+                self._rebuild_codec_combo(self._remote_caps, cur_mode, self._active_codec)
+                cur_res = self._remote_res_combo.currentData()
+                cur_fps = int(self._remote_fps_combo.currentData() or 30)
+                if isinstance(cur_res, tuple) and len(cur_res) == 2:
+                    self._refresh_remote_fps_combo(cur_res[0], cur_res[1], cur_fps)
+        else:
+            self._codec_combo.blockSignals(True)
+            if self._codec_combo.count() >= 1:
+                self._codec_combo.setItemText(0, tr("adv.codec_auto", norm))
+            self._codec_combo.blockSignals(False)
+            self._status_left.setText(tr("status.ready", norm))
+
+        if self._connected_device:
+            self._update_status_right_text()
+        else:
+            self._status_right.setText(tr("status.right_idle", norm))
+        self._update_canvas_hud()
+
+    def _refresh_conn_badge(self) -> None:
+        if self._connected_device:
+            if self._camera_preempted:
+                self._conn_badge.setText(tr("top.status_preempted", self._lang))
+                self._conn_badge.setObjectName("StatusBadgeWarn")
+            else:
+                self._conn_badge.setText(self._connected_device)
+                self._conn_badge.setToolTip(tr("top.connected_tip", self._lang, device=self._connected_device))
+                self._conn_badge.setObjectName("StatusBadgeOk")
+        elif self._server.is_running:
+            self._conn_badge.setText(tr("top.status_wait", self._lang, port=self._server.bound_port))
+            self._conn_badge.setObjectName("StatusBadgeWarn")
+        else:
+            self._conn_badge.setText(tr("top.status_idle", self._lang))
+            self._conn_badge.setObjectName("StatusBadgeIdle")
+        self._repolish(self._conn_badge)
+
+    def _refresh_remote_info_label(self) -> None:
+        if not self._connected_device:
+            self._remote_info_lbl.setText(tr("lens.info_idle", self._lang))
+            return
+        facing = tr("lens.facing_back" if self._remote_facing == "back" else "lens.facing_front", self._lang)
+        self._remote_info_lbl.setText(
+            tr("lens.info_active", self._lang, facing=facing, zmin=self._remote_zoom_min, zmax=self._remote_zoom_max)
+        )
+
     def _update_canvas_hud(self) -> None:
         if not self._theater_mode:
             self._canvas.set_hud_overlay(False)
             return
         if self._connected_device:
             if self._camera_preempted:
-                self._canvas.set_hud_overlay(True, "摄像头被占用 · 按 F 展开侧栏", level="warn")
+                self._canvas.set_hud_overlay(True, tr("canvas.hud_preempted", self._lang), level="warn")
             else:
                 proto = self._active_transport.upper()
                 self._canvas.set_hud_overlay(
                     True,
-                    f"{self._source_res_text} · {proto} · {self._rx_fps:.1f} FPS · 按 F 展开",
+                    tr(
+                        "canvas.hud_live",
+                        self._lang,
+                        res=self._source_res_text,
+                        proto=proto,
+                        fps=self._rx_fps,
+                    ),
                     level="ok",
                 )
         elif self._server.is_running:
-            self._canvas.set_hud_overlay(True, f"等待连接 :{self._server.bound_port} · 按 F 展开", level="warn")
+            self._canvas.set_hud_overlay(
+                True,
+                tr("canvas.hud_wait", self._lang, port=self._server.bound_port),
+                level="warn",
+            )
         else:
-            self._canvas.set_hud_overlay(True, "未启动监听 · 按 F 展开侧栏", level="idle")
+            self._canvas.set_hud_overlay(True, tr("canvas.hud_idle", self._lang), level="idle")
 
     def _apply_output_resolution_ui(self, w: int, h: int) -> None:
         w = _align_even_res(w)
@@ -667,12 +792,12 @@ class MainWindow(QMainWindow):
     def _sync_crop_size_to_output(self) -> None:
         px = self._canvas.get_crop_pixel_size()
         if px is None:
-            self._status_left.setText("当前无画面帧，连接手机或开启模拟推流后即可同步选框分辨率")
+            self._status_left.setText(tr("status.no_frame_sync", self._lang))
             return
         cw, ch = _align_even_res(px[0]), _align_even_res(px[1])
         self._apply_output_resolution_ui(cw, ch)
         self._commit_output_resolution(cw, ch, reopen_if_running=True, maximize_crop=False)
-        self._status_left.setText(f"已同步选框分辨率至虚拟摄像头输出: {cw}x{ch}")
+        self._status_left.setText(tr("status.synced_crop", self._lang, w=cw, h=ch))
 
     def _select_aspect_mode(self, mode: str, adjust_now: bool = True) -> None:
         if mode not in self._aspect_chips:
@@ -753,7 +878,7 @@ class MainWindow(QMainWindow):
             self._stop_vcam()
             self._toggle_vcam()
 
-        self._status_left.setText(f"跟随输入: 输出已自动同步为 {tw}x{th} @ {tfps}fps")
+        self._status_left.setText(tr("status.match_input_synced", self._lang, w=tw, h=th, fps=tfps))
 
     def _selected_ip(self) -> str:
         ip = self._ip_combo.currentData()
@@ -792,7 +917,7 @@ class MainWindow(QMainWindow):
     def _copy_endpoint(self) -> None:
         endpoint = f"{self._selected_ip()}:{self._port_spin.value()}"
         QGuiApplication.clipboard().setText(endpoint)
-        self._status_left.setText(f"已复制连接地址: {endpoint}")
+        self._status_left.setText(tr("status.copied", self._lang, endpoint=endpoint))
 
     def _open_qr_dialog(self) -> None:
         if not self._server.is_running:
@@ -803,6 +928,7 @@ class MainWindow(QMainWindow):
             port=self._port_spin.value(),
             parent=self,
             interfaces=self._interfaces,
+            lang=self._lang,
         )
         dlg.host_selected.connect(self._select_ip)
         dlg.exec()
@@ -817,7 +943,7 @@ class MainWindow(QMainWindow):
         port = int(self._port_spin.value())
         self._usb_setup_busy = True
         self._usb_btn.setEnabled(False)
-        self._status_left.setText("正在检测 USB 安卓设备并配置反向通道...")
+        self._status_left.setText(tr("status.usb_detecting", self._lang))
 
         def _probe_and_setup() -> None:
             ok, devices, err = list_adb_devices(enrich_names=True)
@@ -853,7 +979,7 @@ class MainWindow(QMainWindow):
         if not accepted or chosen_label not in labels:
             self._usb_setup_busy = False
             self._usb_btn.setEnabled(True)
-            self._status_left.setText("已取消 USB 有线通道配置")
+            self._status_left.setText(tr("status.usb_cancelled", self._lang))
             return
         target_serial = usb_devices[labels.index(chosen_label)].serial
         self._selected_usb_serial = target_serial
@@ -889,7 +1015,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "USB 有线配置失败", msg)
 
     def _on_usb_reverse_restored(self, device: AdbDevice, port: int) -> None:
-        self._status_left.setText(f"USB 设备重连，已自动恢复 {device.display_name} 转发规则 tcp:{port}")
+        self._status_left.setText(tr("status.usb_restored", self._lang, name=device.display_name, port=port))
 
     def _set_view_mode(self, output_only: bool) -> None:
         self._canvas_toolbar.mode_bar.set_current_key("output" if output_only else "edit", emit_signal=False)
@@ -939,7 +1065,7 @@ class MainWindow(QMainWindow):
         self._rx_fps = 0.0
         self._latest_rx_mbps = 0.0
         self._source_res_text = "-"
-        self._status_right.setText("来源: - | FPS: 0.0")
+        self._status_right.setText(tr("status.right_idle", self._lang))
 
     def _toggle_server(self) -> None:
         if self._server.is_running:
@@ -953,19 +1079,18 @@ class MainWindow(QMainWindow):
             self._clear_active_input_display()
             self._camera_preempted = False
             self._reacquire_cam_btn.setVisible(False)
-            self._server_btn.setText("启动监听")
+            self._server_btn.setText(tr("top.start", self._lang))
             self._server_btn.setObjectName("PrimaryBtn")
             self._server_btn.setIcon(load_icon("play-arrow", "#FFFFFF", 16))
             self._wifi_icon_label.setPixmap(load_icon("wifi-off", PALETTE["text_muted"], 18).pixmap(18, 18))
-            self._conn_badge.setText("服务未启动")
-            self._conn_badge.setObjectName("StatusBadgeIdle")
             self._port_spin.setEnabled(True)
             self._clear_remote_capabilities_ui()
             self._set_remote_controls_enabled(False)
             self._reset_link_metrics_ui()
-            self._repolish(self._server_btn, self._conn_badge)
+            self._repolish(self._server_btn)
+            self._refresh_conn_badge()
             self._update_canvas_hud()
-            self._status_left.setText("监听服务已停止")
+            self._status_left.setText(tr("status.stopped", self._lang))
             return
 
         port = int(self._port_spin.value())
@@ -976,17 +1101,18 @@ class MainWindow(QMainWindow):
             return
 
         self._cfg.port = bound
-        self._server_btn.setText("停止监听")
+        self._server_btn.setText(tr("top.stop", self._lang))
         self._server_btn.setObjectName("DangerBtn")
         self._server_btn.setIcon(load_icon("stop", "#FFFFFF", 16))
         self._wifi_icon_label.setPixmap(load_icon("wifi", PALETTE["accent"], 18).pixmap(18, 18))
-        self._conn_badge.setText(f"等待连接 :{bound}")
-        self._conn_badge.setObjectName("StatusBadgeWarn")
         self._port_spin.setEnabled(False)
-        self._repolish(self._server_btn, self._conn_badge)
+        self._repolish(self._server_btn)
+        self._refresh_conn_badge()
         self._update_canvas_hud()
-        udp_hint = f" (UDP:{self._server.udp_port})" if self._server.udp_port else ""
-        self._status_left.setText(f"正在监听 {self._selected_ip()}:{bound}{udp_hint}")
+        udp_hint = f" · UDP:{self._server.udp_port}" if self._server.udp_port else ""
+        self._status_left.setText(
+            tr("status.listening", self._lang, ip=self._selected_ip(), port=bound, udp=udp_hint)
+        )
 
     def _on_video_config(self, sps_pps: bytes) -> None:
         if not self._server.connected_peer:
@@ -1020,9 +1146,7 @@ class MainWindow(QMainWindow):
         self._server.send_control(ControlCommand.set_codec("manual", "h264"))
         if self._remote_caps is not None:
             self._rebuild_codec_combo(self._remote_caps, "manual", "h264")
-        self._status_left.setText(
-            f"{failed_codec.upper()} 连续关键帧解码失败，已自动熔断回退至 H.264"
-        )
+        self._status_left.setText(tr("status.codec_fallback", self._lang, codec=failed_codec.upper()))
 
     def _on_client_connected(self, peer: str) -> None:
         self._rejected_codecs.clear()
@@ -1038,13 +1162,11 @@ class MainWindow(QMainWindow):
         self._camera_preempted = False
         self._reacquire_cam_btn.setVisible(False)
         self._wifi_icon_label.setPixmap(load_icon("wifi", PALETTE["live_text"], 18).pixmap(18, 18))
-        self._conn_badge.setText(f"已连接 {peer}")
-        self._conn_badge.setObjectName("StatusBadgeOk")
-        self._repolish(self._conn_badge)
+        self._refresh_conn_badge()
         self._set_remote_controls_enabled(True)
         self._update_proto_badge("tcp")
         self._update_canvas_hud()
-        self._status_left.setText(f"手机已接入：{peer}")
+        self._status_left.setText(tr("status.connected", self._lang, peer=peer))
 
     def _clear_remote_capabilities_ui(self) -> None:
         """Reset remote device combos and zoom presets on disconnect so stale device data never lingers."""
@@ -1055,8 +1177,8 @@ class MainWindow(QMainWindow):
             self._remote_fps_combo.clear()
             self._remote_br_combo.clear()
             self._codec_combo.clear()
-            self._codec_combo.addItem("自动 (按设备硬编硬解优选)", ("auto", "h264"))
-            self._codec_combo.addItem("H.264 (AVC)", ("manual", "h264"))
+            self._codec_combo.addItem(tr("adv.codec_auto", self._lang), ("auto", "h264"))
+            self._codec_combo.addItem("H.264", ("manual", "h264"))
             self._rebuild_zoom_preset_buttons([])
             self._remote_zoom_min = 1.0
             self._remote_zoom_max = 4.0
@@ -1066,7 +1188,7 @@ class MainWindow(QMainWindow):
             self._torch_btn.setChecked(False)
             self._torch_btn.setIcon(load_icon("flash-off", PALETTE["text_secondary"], 15))
             self._update_remote_rot_ui("auto", 0)
-            self._remote_info_lbl.setText("连接手机后自动识别当前镜头支持的分辨率、帧率与变焦范围")
+            self._remote_info_lbl.setText(tr("lens.info_idle", self._lang))
         finally:
             self._syncing_remote_ui = False
 
@@ -1084,17 +1206,22 @@ class MainWindow(QMainWindow):
         self._reset_link_metrics_ui()
         if self._server.is_running:
             self._wifi_icon_label.setPixmap(load_icon("wifi", PALETTE["accent"], 18).pixmap(18, 18))
-            self._conn_badge.setText(f"等待连接 :{self._server.bound_port}")
-            self._conn_badge.setObjectName("StatusBadgeWarn")
-            self._repolish(self._conn_badge)
-            self._status_left.setText(f"客户端已断开：{peer}，等待重连")
+            self._status_left.setText(tr("status.disconnected", self._lang, peer=peer))
+        self._refresh_conn_badge()
         self._update_canvas_hud()
 
     def _update_status_right_text(self) -> None:
         proto = self._active_transport.upper() if self._connected_device else "-"
         self._status_right.setText(
-            f"来源: {self._source_res_text} | {proto} {self._active_codec.upper()} | "
-            f"{self._latest_rx_mbps:.1f}Mbps | FPS: {self._rx_fps:.1f}"
+            tr(
+                "status.right_fmt",
+                self._lang,
+                res=self._source_res_text,
+                proto=proto,
+                codec=self._active_codec.upper(),
+                mbps=self._latest_rx_mbps,
+                fps=self._rx_fps,
+            )
         )
 
     def _on_hello(self, msg: HelloMessage) -> None:
@@ -1151,7 +1278,15 @@ class MainWindow(QMainWindow):
                 input_fps=msg.fps,
             )
         self._status_left.setText(
-            f"已连接: {msg.device} ({msg.width}x{msg.height} @ {msg.fps}fps {msg.active_transport.upper()})"
+            tr(
+                "status.hello",
+                self._lang,
+                device=msg.device,
+                w=msg.width,
+                h=msg.height,
+                fps=msg.fps,
+                proto=msg.active_transport.upper(),
+            )
         )
         logger.info(
             "[FIELD] HELLO device=%s res=%dx%d@%dfps codec=%s(%s) transport=%s(%s) br=%dkbps caps_codecs=%s decoder=%s",
@@ -1174,13 +1309,8 @@ class MainWindow(QMainWindow):
         if not self._connected_device:
             return
         if preempted:
-            self._conn_badge.setText("摄像头被占用 (待机测试图)")
-            self._conn_badge.setObjectName("StatusBadgeWarn")
-            self._status_left.setText("手机摄像头被其他应用占用，连接保持中，已自动切换至待机测试图")
-        else:
-            self._conn_badge.setText(f"已连接 {self._connected_device}")
-            self._conn_badge.setObjectName("StatusBadgeOk")
-        self._repolish(self._conn_badge)
+            self._status_left.setText(tr("status.preempted", self._lang))
+        self._refresh_conn_badge()
 
     def _update_proto_badge(self, active_transport: str) -> None:
         self._active_transport = "udp" if active_transport == "udp" else "tcp"
@@ -1260,10 +1390,8 @@ class MainWindow(QMainWindow):
                 )
             )
 
-            lens_label = "后置摄像头" if msg.facing == "back" else "前置摄像头"
-            self._remote_info_lbl.setText(
-                f"当前镜头: {lens_label} | 变焦 {self._remote_zoom_min:g}x~{self._remote_zoom_max:g}x"
-            )
+            self._remote_facing = "front" if msg.facing == "front" else "back"
+            self._refresh_remote_info_label()
         finally:
             self._syncing_remote_ui = False
 
@@ -1280,14 +1408,14 @@ class MainWindow(QMainWindow):
         is_auto = self._remote_rot_mode == "auto"
         self._remote_rot_mode_btn.setChecked(is_auto)
         if is_auto:
-            self._remote_rot_mode_btn.setText("方向：自动挡")
+            self._remote_rot_mode_btn.setText(tr("lens.orient_auto", self._lang))
             self._remote_rot_mode_btn.setIcon(load_icon("screen-rotation", PALETTE["text_primary"], 15))
-            self._remote_rot_step_btn.setText(f"当前 {self._remote_rot_deg}°")
+            self._remote_rot_step_btn.setText(tr("lens.orient_cur", self._lang, deg=self._remote_rot_deg))
             self._remote_rot_step_btn.setEnabled(False)
         else:
-            self._remote_rot_mode_btn.setText("方向：手动挡")
+            self._remote_rot_mode_btn.setText(tr("lens.orient_manual", self._lang))
             self._remote_rot_mode_btn.setIcon(load_icon("screen-lock-rotation", PALETTE["text_secondary"], 15))
-            self._remote_rot_step_btn.setText(f"手动 {self._remote_rot_deg}°")
+            self._remote_rot_step_btn.setText(tr("lens.orient_step", self._lang, deg=self._remote_rot_deg))
             self._remote_rot_step_btn.setEnabled(bool(self._connected_device))
 
     def _mark_remote_edit(self, key: str, duration: float = 0.85) -> None:
@@ -1352,7 +1480,7 @@ class MainWindow(QMainWindow):
 
     def _on_error(self, message: str) -> None:
         logger.warning("[FIELD] Stream error: %s", message)
-        self._status_left.setText(f"流警告: {message}")
+        self._status_left.setText(tr("status.stream_warn", self._lang, msg=message))
 
     # ------------------------------------------------------------------ Remote Phone Commands
     def _refresh_remote_fps_combo(self, width: int, height: int, preferred_fps: int) -> None:
@@ -1368,8 +1496,8 @@ class MainWindow(QMainWindow):
         self._remote_fps_combo.blockSignals(True)
         self._remote_fps_combo.clear()
         for fps in fps_list:
-            suffix = " (高速)" if fps > 60 else ""
-            self._remote_fps_combo.addItem(f"{fps} FPS{suffix}", fps)
+            label = tr("lens.fps_high_speed", self._lang, fps=fps) if fps > 60 else f"{fps} FPS"
+            self._remote_fps_combo.addItem(label, fps)
         self._select_combo_value(self._remote_fps_combo, preferred_fps)
         self._remote_fps_combo.blockSignals(False)
 
@@ -1395,7 +1523,9 @@ class MainWindow(QMainWindow):
         self._mark_remote_edit("stream_config", 1.2)
         cmd = ControlCommand.set_stream_config(width=w, height=h, fps=int(fps), bitrate_kbps=int(br))
         if self._server.send_control(cmd):
-            self._status_left.setText(f"已下发手机规格切换: {w}x{h} @ {fps}fps ({int(br)//1000}M)")
+            self._status_left.setText(
+                tr("status.remote_spec", self._lang, w=w, h=h, fps=int(fps), br=int(br) // 1000)
+            )
 
     def _rebuild_codec_combo(self, caps: DeviceCapabilities, codec_mode: str, active_codec: str) -> None:
         options = build_codec_intersection(
@@ -1411,17 +1541,28 @@ class MainWindow(QMainWindow):
         self._codec_combo.blockSignals(True)
         try:
             self._codec_combo.clear()
-            self._codec_combo.addItem(f"自动 (优选 {auto_choice.upper()})", ("auto", auto_choice))
+            self._codec_combo.addItem(
+                tr("adv.codec_auto_pick", self._lang, codec=codec_short_name(auto_choice)),
+                ("auto", auto_choice),
+            )
             model = self._codec_combo.model()
             for opt in options:
-                self._codec_combo.addItem(opt.label, ("manual", opt.name))
+                short_lbl = codec_option_short_label(
+                    opt.name,
+                    enabled=opt.enabled,
+                    hw_decode=opt.hw_decode,
+                    rejected=(opt.name in self._rejected_codecs),
+                    lang=self._lang,
+                )
+                self._codec_combo.addItem(short_lbl, ("manual", opt.name))
                 row_idx = self._codec_combo.count() - 1
                 if hasattr(model, "item"):
                     item = model.item(row_idx)
                     if item is not None:
                         item.setEnabled(opt.enabled)
-                        if opt.reason:
-                            item.setToolTip(opt.reason)
+                        tip = opt.reason if opt.reason else opt.label
+                        if tip:
+                            item.setToolTip(tip)
             if codec_mode == "auto":
                 self._codec_combo.setCurrentIndex(0)
             else:
@@ -1442,16 +1583,11 @@ class MainWindow(QMainWindow):
             return
         self._mark_remote_edit("codec", 1.2)
         self._server.send_control(ControlCommand.set_codec(mode, codec))
-        self._status_left.setText(f"已下发编码格式切换: {mode.upper()} -> {codec.upper()}")
+        self._status_left.setText(tr("status.remote_codec", self._lang, mode=mode.upper(), codec=codec.upper()))
 
     def _format_decoder_backend_text(self) -> str:
-        eng_labels = {
-            "rust_native": "Rust 高性能",
-            "rust_sw": "Rust 软解",
-            "compat_pyav": "PyAV 兼容",
-        }
         eng = getattr(self._decoder, "active_engine", "rust_native")
-        return f"解码后端: {eng_labels.get(eng, eng)} [{self._decoder.active_backend}]"
+        return decoder_backend_text(eng, self._decoder.active_backend, self._lang)
 
     def _sync_engine_combo_ui(self, engine: str) -> None:
         self._engine_combo.blockSignals(True)
@@ -1472,16 +1608,16 @@ class MainWindow(QMainWindow):
         if self._connected_device:
             self._server.send_control(ControlCommand.request_keyframe())
         self._schedule_hw_scale_reeval(immediate_clear_if_ineligible=False)
-        self._status_left.setText(f"正在切换解码引擎: {self._engine_combo.currentText()}...")
+        self._status_left.setText(tr("status.engine_switching", self._lang, label=self._engine_combo.currentText()))
 
     def _on_nvdec_hw_scale_toggled(self, checked: bool) -> None:
         self._cfg.nvdec_hw_scale = "auto" if checked else "off"
         if not checked:
             self._clear_hw_scale_immediately(request_kf=True)
-            self._status_left.setText("已关闭 NVIDIA NVDEC 硬件裁缩快路径，使用 Rust 全帧多核渲染")
+            self._status_left.setText(tr("status.nvdec_off", self._lang))
         else:
             self._schedule_hw_scale_reeval(immediate_clear_if_ineligible=True)
-            self._status_left.setText("已启用 NVIDIA NVDEC 硬件裁缩快路径 (画面稳定 1.2s 自动介入)")
+            self._status_left.setText(tr("status.nvdec_on", self._lang))
 
     def _compute_desired_hw_scale_spec(self) -> HwScaleSpec | None:
         src_w, src_h = self._stream_source_size
@@ -1552,7 +1688,7 @@ class MainWindow(QMainWindow):
         self._decoder_backend_lbl.setText(self._format_decoder_backend_text())
         if self._connected_device:
             self._server.send_control(ControlCommand.request_keyframe())
-        self._status_left.setText(f"解码引擎 {prev_engine} 异常，已自动降级为 {next_engine} ({reason})")
+        self._status_left.setText(tr("status.engine_fallback", self._lang, engine=next_engine))
 
     def _on_transport_mode_changed(self) -> None:
         if self._syncing_remote_ui:
@@ -1563,7 +1699,7 @@ class MainWindow(QMainWindow):
             return
         self._mark_remote_edit("transport", 1.0)
         self._server.send_control(ControlCommand.set_transport_mode(mode))
-        self._status_left.setText(f"已切换传输协议模式: {mode.upper()}")
+        self._status_left.setText(tr("status.remote_transport", self._lang, mode=mode.upper()))
 
     def _on_abr_toggled(self, checked: bool) -> None:
         if self._syncing_remote_ui or not self._connected_device:
@@ -1572,7 +1708,11 @@ class MainWindow(QMainWindow):
         mode = "auto" if checked else "manual"
         self._mark_remote_edit("bitrate_mode", 1.0)
         self._server.send_control(ControlCommand.set_bitrate_mode(mode, br))
-        self._status_left.setText("已开启自动动态码率 (ABR)" if checked else f"已切换为固定码率 {br // 1000}M")
+        self._status_left.setText(
+            tr("status.remote_abr_on", self._lang)
+            if checked
+            else tr("status.remote_abr_off", self._lang, br=br // 1000)
+        )
 
     def _on_remote_rot_mode_toggled(self) -> None:
         if self._syncing_remote_ui or not self._connected_device:
@@ -1661,7 +1801,9 @@ class MainWindow(QMainWindow):
             self._transform.rotation_deg = (self._transform.rotation_deg + 90) % 360
             rot = self._transform.rotation_deg
         self._cfg.rotation_deg = rot
-        self._rotate_btn.setText(f"本地旋转 ({rot}°)" if rot else "本地旋转 90°")
+        self._rotate_btn.setText(
+            tr("lens.rotate_deg", self._lang, deg=rot) if rot else tr("lens.rotate", self._lang)
+        )
         self._last_rendered_seq = -1
         self._schedule_hw_scale_reeval(immediate_clear_if_ineligible=True)
 
@@ -1677,9 +1819,7 @@ class MainWindow(QMainWindow):
         with self._transform_lock:
             self._vcam_mirror_h = bool(checked)
         self._status_left.setText(
-            "已开启虚拟摄像头独立镜像（仅虚拟摄像头输出镜像，预览与 OBS 保持正常）"
-            if checked
-            else "已关闭虚拟摄像头独立镜像（输出与桌面端预览方向一致）"
+            tr("status.vcam_mirror_on" if checked else "status.vcam_mirror_off", self._lang)
         )
 
     def _on_eco_toggled(self, checked: bool) -> None:
@@ -1710,7 +1850,7 @@ class MainWindow(QMainWindow):
         self._custom_w_spin.setValue(w)
         self._custom_h_spin.setValue(h)
         self._commit_output_resolution(w, h, reopen_if_running=True)
-        self._status_left.setText(f"已应用自定义虚拟摄像头分辨率: {w}x{h}")
+        self._status_left.setText(tr("status.custom_res_applied", self._lang, w=w, h=h))
 
     def _current_target_output_size(self) -> tuple[int, int]:
         data = self._res_combo.currentData()
@@ -1738,6 +1878,7 @@ class MainWindow(QMainWindow):
             return
 
         self._vcam_running = True
+        self._vcam_dev_info = dev_info
         self._vcam_thread = threading.Thread(
             target=self._vcam_push_loop,
             args=(w, h, fps),
@@ -1746,16 +1887,17 @@ class MainWindow(QMainWindow):
         )
         self._vcam_thread.start()
 
-        self._vcam_btn.setText("停止虚拟摄像头")
+        self._vcam_btn.setText(tr("out.vcam_stop", self._lang))
         self._vcam_btn.setObjectName("DangerBtn")
         self._vcam_btn.setIcon(load_icon("videocam-off-outline", "#FFFFFF", 16))
         self._repolish(self._vcam_btn)
         res_warn = backend_resolution_warning(self._vcam._backend_name or backend, w, h)
+        base_vcam_txt = tr("out.vcam_running", self._lang, dev=dev_info, w=w, h=h, fps=fps)
         if res_warn:
-            self._vcam_status_lbl.setText(f"输出中: {dev_info} | {w}x{h}@{fps}fps\n提示: {res_warn}")
+            self._vcam_status_lbl.setText(f"{base_vcam_txt}\n{res_warn}")
             self._status_left.setText(res_warn)
         else:
-            self._vcam_status_lbl.setText(f"输出中: {dev_info} | {w}x{h}@{fps}fps")
+            self._vcam_status_lbl.setText(base_vcam_txt)
         if self._vcam_mf_uac_btn is not None:
             self._vcam_mf_uac_btn.setVisible(self._vcam.uses_mf_channel and not self._vcam.is_mf_attached)
         self._res_combo.setEnabled(False)
@@ -1767,15 +1909,16 @@ class MainWindow(QMainWindow):
 
     def _stop_vcam(self) -> None:
         self._vcam_running = False
+        self._vcam_dev_info = ""
         if self._vcam_thread is not None:
             self._vcam_thread.join(timeout=2.0)
             self._vcam_thread = None
         self._vcam.close()
-        self._vcam_btn.setText("开启虚拟摄像头")
+        self._vcam_btn.setText(tr("out.vcam_start", self._lang))
         self._vcam_btn.setObjectName("SuccessBtn")
         self._vcam_btn.setIcon(load_icon("videocam-outline", "#FFFFFF", 16))
         self._repolish(self._vcam_btn)
-        self._vcam_status_lbl.setText("未开启输出")
+        self._vcam_status_lbl.setText(tr("out.vcam_idle", self._lang))
         if self._vcam_mf_uac_btn is not None:
             self._vcam_mf_uac_btn.setVisible(False)
         self._res_combo.setEnabled(True)
@@ -1853,14 +1996,13 @@ class MainWindow(QMainWindow):
         if self._obs_server.is_running:
             mode = str(self._obs_mode_combo.currentData() or "cropped_mjpg")
             url = self._obs_server.url_for(mode)
-            hint = "（网络缓存设为 0 MB）" if mode in ("raw_ts", "cropped_ts") else ""
-            parts.append(f"后台拉流：{url}{hint}")
+            parts.append(tr("out.obs_status_http", self._lang, url=url))
         if self._obs_shm_running:
-            parts.append(f"共享内存直连：{VCAM_DEFAULT_SHM_CHANNEL}")
+            parts.append(tr("out.obs_status_shm", self._lang, ch=VCAM_DEFAULT_SHM_CHANNEL))
         if parts:
-            self._obs_status_lbl.setText(" | ".join(parts))
+            self._obs_status_lbl.setText(" · ".join(parts))
         else:
-            self._obs_status_lbl.setText("未开启 · OBS 媒体源取消「本地文件」并设网络缓存 0 MB")
+            self._obs_status_lbl.setText(tr("out.obs_idle", self._lang))
 
     def _on_obs_mode_changed(self) -> None:
         mode = str(self._obs_mode_combo.currentData() or "cropped_mjpg")
@@ -1871,7 +2013,7 @@ class MainWindow(QMainWindow):
         if self._obs_server.is_running:
             self._obs_server.stop()
             self._obs_stream_btn.setChecked(False)
-            self._obs_stream_btn.setText("后台拉流")
+            self._obs_stream_btn.setText(tr("out.obs_stream_start", self._lang))
             self._obs_port_spin.setEnabled(True)
             self._refresh_obs_status_text()
             return
@@ -1888,10 +2030,10 @@ class MainWindow(QMainWindow):
         mode = str(self._obs_mode_combo.currentData() or "cropped_mjpg")
         url = self._obs_server.url_for(mode)
         self._obs_stream_btn.setChecked(True)
-        self._obs_stream_btn.setText("停止拉流")
+        self._obs_stream_btn.setText(tr("out.obs_stream_stop", self._lang))
         self._obs_port_spin.setEnabled(False)
         self._refresh_obs_status_text()
-        self._status_left.setText(f"OBS 后台拉流已启动：{url}")
+        self._status_left.setText(tr("status.obs_http_started", self._lang, url=url))
 
     def _copy_obs_stream_url(self) -> None:
         if not self._obs_server.is_running:
@@ -1901,22 +2043,17 @@ class MainWindow(QMainWindow):
         mode = str(self._obs_mode_combo.currentData() or "cropped_mjpg")
         url = self._obs_server.url_for(mode)
         QGuiApplication.clipboard().setText(url)
-        self._status_left.setText(f"已复制 OBS 拉流地址：{url}")
+        self._status_left.setText(tr("status.obs_http_copied", self._lang, url=url))
 
-    @staticmethod
-    def _backend_display_label(code: str) -> str:
-        if code == "vcam":
-            return "FrameVCam 经典驱动"
-        if code == "vcam_mf":
-            return "Win11 原生驱动 (MF)"
-        return code
+    def _backend_display_label(self, code: str) -> str:
+        return backend_label(code, getattr(self, "_lang", "zh"))
 
     def _refresh_backend_combo(self) -> None:
         current = str(self._backend_combo.currentData() or self._cfg.preferred_backend or "auto")
         self._backend_combo.blockSignals(True)
         try:
             self._backend_combo.clear()
-            self._backend_combo.addItem("自动", "auto")
+            self._backend_combo.addItem(tr("out.driver_auto", self._lang), "auto")
             for b in detect_available_backends():
                 self._backend_combo.addItem(self._backend_display_label(b), b)
             idx = self._backend_combo.findData(current)
@@ -1933,12 +2070,15 @@ class MainWindow(QMainWindow):
         self._refresh_backend_combo()
         if self._vcam_drv_reg_btn is not None:
             self._vcam_drv_reg_btn.setText(
-                "卸载经典驱动" if is_vcam_native_driver_registered() else "注册经典驱动"
+                tr(
+                    "out.drv_remove_classic" if is_vcam_native_driver_registered() else "out.drv_install_classic",
+                    self._lang,
+                )
             )
         if not ok:
-            QMessageBox.warning(self, "FrameVCam 经典驱动操作失败", msg)
+            QMessageBox.warning(self, "FrameVCam", msg)
         else:
-            QMessageBox.information(self, "FrameVCam 经典驱动", msg)
+            QMessageBox.information(self, "FrameVCam", msg)
 
     def _on_toggle_vcam_mf_driver(self) -> None:
         if is_vcam_mf_driver_registered():
@@ -1949,12 +2089,12 @@ class MainWindow(QMainWindow):
         self._refresh_backend_combo()
         if self._vcam_mf_reg_btn is not None:
             self._vcam_mf_reg_btn.setText(
-                "卸载 Win11 MF" if is_vcam_mf_driver_registered() else "注册 Win11 MF"
+                tr("out.drv_remove_mf" if is_vcam_mf_driver_registered() else "out.drv_install_mf", self._lang)
             )
         if not ok:
-            QMessageBox.warning(self, "Windows 11 原生驱动 (MF) 操作失败", msg)
+            QMessageBox.warning(self, "FrameVCam", msg)
         else:
-            QMessageBox.information(self, "Windows 11 原生驱动 (MF)", msg)
+            QMessageBox.information(self, "FrameVCam", msg)
 
     def _on_vcam_mf_uac_fallback(self) -> None:
         if not self._vcam_running or not self._vcam.uses_mf_channel:
@@ -1964,15 +2104,15 @@ class MainWindow(QMainWindow):
         if self._vcam_mf_uac_btn is not None:
             self._vcam_mf_uac_btn.setVisible(self._vcam_running and self._vcam.uses_mf_channel and not self._vcam.is_mf_attached)
         if not ok:
-            QMessageBox.warning(self, "UAC 预建 MF 纯内存通道失败", msg)
+            QMessageBox.warning(self, "FrameVCam", msg)
 
     def _on_toggle_obs_plugin_install(self) -> None:
-        dlg = ObsPluginDialog(self)
+        dlg = ObsPluginDialog(self, lang=self._lang)
         dlg.exec()
         if dlg.last_message:
             self._status_left.setText(dlg.last_message.splitlines()[0])
         self._obs_plugin_btn.setText(
-            "管理 OBS 插件" if is_obs_plugin_installed() else "安装 OBS 插件"
+            tr("out.obs_plugin_manage" if is_obs_plugin_installed() else "out.obs_plugin_install", self._lang)
         )
 
     def _toggle_obs_shm_direct(self) -> None:
@@ -1982,13 +2122,13 @@ class MainWindow(QMainWindow):
         rc = get_rust_core()
         if rc is None or not hasattr(rc, "RustShmVideoWriter"):
             self._obs_shm_btn.setChecked(False)
-            QMessageBox.warning(self, "OBS 插件直连不可用", "当前环境未加载 Rust 共享内存内核 (vcam_core)。")
+            QMessageBox.warning(self, "FrameVCam", "Rust shared memory kernel (vcam_core) unavailable.")
             return
         try:
             self._obs_shm_writer = rc.RustShmVideoWriter(VCAM_DEFAULT_SHM_CHANNEL)
         except Exception as exc:
             self._obs_shm_btn.setChecked(False)
-            QMessageBox.warning(self, "共享内存初始化失败", str(exc))
+            QMessageBox.warning(self, "FrameVCam", str(exc))
             return
 
         self._obs_shm_running = True
@@ -1999,9 +2139,9 @@ class MainWindow(QMainWindow):
         )
         self._obs_shm_thread.start()
         self._obs_shm_btn.setChecked(True)
-        self._obs_shm_btn.setText("停止直连")
+        self._obs_shm_btn.setText(tr("out.obs_shm_stop", self._lang))
         self._refresh_obs_status_text()
-        self._status_left.setText(f"OBS 共享内存直连已启动 ({VCAM_DEFAULT_SHM_CHANNEL})")
+        self._status_left.setText(tr("status.obs_shm_started", self._lang, ch=VCAM_DEFAULT_SHM_CHANNEL))
 
     def _stop_obs_shm_direct(self) -> None:
         self._obs_shm_running = False
@@ -2015,7 +2155,7 @@ class MainWindow(QMainWindow):
                 pass
             self._obs_shm_writer = None
         self._obs_shm_btn.setChecked(False)
-        self._obs_shm_btn.setText("共享内存直连")
+        self._obs_shm_btn.setText(tr("out.obs_shm_start", self._lang))
         self._refresh_obs_status_text()
 
     def _obs_shm_push_loop(self) -> None:
@@ -2061,13 +2201,13 @@ class MainWindow(QMainWindow):
             return
         with self._transform_lock:
             ow, oh = self._transform.out_width, self._transform.out_height
-        win = CleanFeedWindow(width=ow, height=oh)
+        win = CleanFeedWindow(width=ow, height=oh, lang=self._lang)
         win.window_closed.connect(self._on_clean_feed_closed)
         self._clean_feed_win = win
         win.show()
         self._clean_feed_btn.setChecked(True)
         self._last_rendered_seq = -1
-        self._status_left.setText("已打开纯净输出窗口 (FrameVCam Clean Feed)，双击可切换无边框")
+        self._status_left.setText(tr("status.clean_feed_opened", self._lang))
 
     def _on_clean_feed_closed(self) -> None:
         self._clean_feed_win = None
@@ -2092,14 +2232,14 @@ class MainWindow(QMainWindow):
             fps=30,
         )
         self._synthetic.start()
-        self._sim_btn.setText("停止本地模拟")
+        self._sim_btn.setText(tr("adv.sim_stop", self._lang))
         self._sim_btn.setIcon(load_icon("stop", PALETTE["text_primary"], 15))
 
     def _stop_synthetic_stream(self) -> None:
         if self._synthetic is not None:
             self._synthetic.stop()
             self._synthetic = None
-        self._sim_btn.setText("本地模拟推流")
+        self._sim_btn.setText(tr("adv.sim_start", self._lang))
         self._sim_btn.setIcon(load_icon("play-arrow", PALETTE["text_primary"], 15))
 
     # ------------------------------------------------------------------ Preview Timer & Shutdown

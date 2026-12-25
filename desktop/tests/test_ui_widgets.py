@@ -325,7 +325,7 @@ def test_ui_bugfix_regressions(qapp: QApplication) -> None:
 
     # Bug #1: Saved non-zero rotation_deg must be reflected in _rotate_btn label on startup
     win = MainWindow(config=AppConfig(port=0, rotation_deg=90))
-    assert "90" in win._rotate_btn.text() and "(" in win._rotate_btn.text()
+    assert "90" in win._rotate_btn.text() and "·" in win._rotate_btn.text()
 
     # Bug #2: _on_hello must keep _format_decoder_backend_text() format (no flicker/mismatch)
     win._on_client_connected("127.0.0.1:40000")
@@ -360,16 +360,16 @@ def test_ui_bugfix_regressions(qapp: QApplication) -> None:
     # Bug #3: OBS HTTP stream and SHM direct status must compose independently
     win._obs_shm_running = True
     win._refresh_obs_status_text()
-    assert "共享内存直连" in win._obs_status_lbl.text()
+    assert "共享内存" in win._obs_status_lbl.text()
     win._obs_server.start(port=0)
     try:
         win._refresh_obs_status_text()
         assert "后台拉流" in win._obs_status_lbl.text()
-        assert "共享内存直连" in win._obs_status_lbl.text()
+        assert "共享内存" in win._obs_status_lbl.text()
         # Stopping HTTP stream must NOT wipe SHM direct status
         win._obs_server.stop()
         win._refresh_obs_status_text()
-        assert "共享内存直连" in win._obs_status_lbl.text()
+        assert "共享内存" in win._obs_status_lbl.text()
         assert "未开启" not in win._obs_status_lbl.text()
     finally:
         win._obs_server.stop()
@@ -387,5 +387,140 @@ def test_ui_bugfix_regressions(qapp: QApplication) -> None:
     assert win._remote_fps_combo.count() == 0
     assert win._remote_br_combo.count() == 0
     assert len(win._zoom_preset_buttons) == 0
+    win.close()
+
+
+def test_zero_text_truncation_zh_and_en(qapp: QApplication) -> None:
+    """Enforce zero button/spinbox clipping across zh & en at both 1240x760 and 1024x660."""
+    from PySide6.QtGui import QFontDatabase
+    from PySide6.QtWidgets import QAbstractSpinBox, QPushButton, QSpinBox
+
+    from vcam_desktop.protocol import CodecCapabilityInfo, DeviceCapabilities, HelloMessage
+    from vcam_desktop.ui.obs_plugin_dialog import ObsPluginDialog
+    from vcam_desktop.ui.theme import apply_studio_theme
+
+    # Qt's Windows/CI offscreen QPA starts with an empty font database and falls back to
+    # a 12px-per-glyph fixed bitmap font. Load real system UI fonts when available so
+    # width assertions reflect true rendered metrics.
+    if not QFontDatabase.families():
+        for font_path in (
+            "C:/Windows/Fonts/msyh.ttc",
+            "C:/Windows/Fonts/segoeui.ttf",
+            "C:/Windows/Fonts/consola.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ):
+            if os.path.exists(font_path):
+                QFontDatabase.addApplicationFont(font_path)
+    apply_studio_theme(qapp)
+    has_real_fonts = bool(QFontDatabase.families())
+
+    for lang in ("zh", "en"):
+        win = MainWindow(config=AppConfig(port=0, language=lang))
+        win.show()
+        win._custom_res_row_widget.setVisible(True)
+        if win._output_panel.driver_section is not None:
+            win._output_panel.driver_section.set_expanded(True)
+        win._on_client_connected("192.168.1.42:54321")
+        win._on_hello(
+            HelloMessage(
+                device="Android Flagship Phone",
+                width=1920,
+                height=1080,
+                fps=60,
+                bitrate_kbps=16000,
+                active_transport="udp",
+                capabilities=DeviceCapabilities(
+                    resolutions=[(3840, 2160), (1920, 1080), (1280, 720)],
+                    fps=[30, 60, 120],
+                    bitrates_kbps=[6000, 16000],
+                    zoom_min=0.6,
+                    zoom_max=10.0,
+                    zoom_presets=[0.6, 1.0, 2.0, 3.2, 5.0],
+                    has_flash=True,
+                    codecs=[CodecCapabilityInfo("h264", True), CodecCapabilityInfo("hevc", True)],
+                ),
+            )
+        )
+        win._update_link_metrics_ui(14, 0.2)
+
+        # Every QSpinBox must hide up/down stepper arrows
+        for spin in win.findChildren(QSpinBox):
+            assert spin.buttonSymbols() == QAbstractSpinBox.ButtonSymbols.NoButtons
+
+        for w_px, h_px in ((1240, 760), (1024, 660)):
+            eff_w = w_px if has_real_fonts else max(w_px, win.minimumSizeHint().width())
+            win.resize(eff_w, h_px)
+            for tab_idx in range(win._side_tabs.count()):
+                win._side_tabs.setCurrentIndex(tab_idx)
+                qapp.processEvents()
+                # Check device name fits fully at 1240x760 without premature elision
+                if w_px == 1240:
+                    assert win._conn_badge.width() >= win._conn_badge.sizeHint().width() - 2
+                # Check protocol label inside MetricsPill never clips
+                assert win._proto_badge.width() >= win._proto_badge.sizeHint().width()
+                for btn in win.findChildren(QPushButton):
+                    if not btn.isVisible() or btn.objectName() in ("IconBtn", "CollapseHeaderBtn"):
+                        continue
+                    sh = btn.sizeHint()
+                    assert btn.width() + 2 >= sh.width(), (
+                        f"W_CLIP lang={lang} {eff_w}x{h_px} tab={tab_idx} "
+                        f"btn={btn.text()!r} actual={btn.width()} hint={sh.width()}"
+                    )
+                    assert btn.height() + 1 >= sh.height(), (
+                        f"H_CLIP lang={lang} {eff_w}x{h_px} tab={tab_idx} "
+                        f"btn={btn.text()!r} actual={btn.height()} hint={sh.height()}"
+                    )
+                for spin in win.findChildren(QSpinBox):
+                    if spin.isVisible():
+                        need_w = spin.fontMetrics().horizontalAdvance(str(spin.maximum())) + 16
+                        assert spin.width() >= need_w, (
+                            f"SPIN_CLIP lang={lang} {eff_w}x{h_px} val={spin.value()} "
+                            f"actual={spin.width()} need={need_w}"
+                        )
+
+        # Check bilingual dialogs construct cleanly
+        qr = QrConnectDialog("192.168.1.100", 9000, parent=win, lang=lang)
+        obs = ObsPluginDialog(parent=win, lang=lang)
+        qr.close()
+        obs.close()
+        win.close()
+
+
+def test_live_language_switch_preserves_state(qapp: QApplication) -> None:
+    """Clicking top-bar language toggle switches zh <-> en live without losing selections."""
+    win = MainWindow(config=AppConfig(port=0, language="zh", out_fps=60, fit_mode="stretch", decoder_engine="rust_sw"))
+    win.show()
+    qapp.processEvents()
+
+    assert win._lang == "zh"
+    assert win._server_btn.text() == "启动监听"
+    assert win._edit_mode_btn.text() == "裁剪"
+    assert win._lang_btn.text() == "EN"
+
+    # Toggle to English
+    win._lang_btn.click()
+    qapp.processEvents()
+    assert win._lang == "en"
+    assert win._cfg.language == "en"
+    assert win._server_btn.text() == "Start"
+    assert win._edit_mode_btn.text() == "Crop"
+    assert win._out_mode_btn.text() == "Preview"
+    assert win._lang_btn.text() == "中"
+    assert win._fps_combo.currentData() == 60
+    assert win._fit_combo.currentData() == "stretch"
+    assert win._engine_combo.currentData() == "rust_sw"
+    assert "Rust" in win._decoder_backend_lbl.text()
+
+    # Toggle back to Chinese
+    win._lang_btn.click()
+    qapp.processEvents()
+    assert win._lang == "zh"
+    assert win._server_btn.text() == "启动监听"
+    assert win._edit_mode_btn.text() == "裁剪"
+    assert win._fps_combo.currentData() == 60
+    assert win._fit_combo.currentData() == "stretch"
+    assert win._engine_combo.currentData() == "rust_sw"
     win.close()
 
