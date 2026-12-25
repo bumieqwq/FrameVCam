@@ -1348,12 +1348,17 @@ mod tests {
         let stages: &[(u32, u32)] = &[(1280, 720), (1920, 1080), (3840, 2160), (1080, 1920)];
         let done = Arc::new(AtomicU32::new(0));
         let ready = Arc::new(std::sync::Barrier::new(3));
+        let counts = Arc::new([
+            std::sync::atomic::AtomicUsize::new(0),
+            std::sync::atomic::AtomicUsize::new(0),
+        ]);
 
         let mut handles = Vec::new();
-        for _ in 0..2 {
+        for idx in 0..2 {
             let n = name.clone();
             let d = Arc::clone(&done);
             let r = Arc::clone(&ready);
+            let c = Arc::clone(&counts);
             handles.push(thread::spawn(move || {
                 let reader = ShmVideoReader::open(&n).expect("open reader");
                 r.wait();
@@ -1372,6 +1377,7 @@ mod tests {
                             assert_eq!(buf[expected - 1], tag, "torn frame detected at end");
                             last_seq = meta.seq;
                             frames_ok += 1;
+                            c[idx].store(frames_ok, Ordering::Release);
                         }
                         ShmReadOutcome::Inactive | ShmReadOutcome::Unchanged => {}
                     }
@@ -1381,7 +1387,12 @@ mod tests {
         }
 
         ready.wait();
-        for i in 0u64..40 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut i = 0u64;
+        while i < 40
+            || (counts.iter().any(|c| c.load(Ordering::Acquire) < 5)
+                && std::time::Instant::now() < deadline)
+        {
             let (w, h) = stages[(i as usize / 10) % stages.len()];
             let len = ShmPixelFormat::Nv12.expected_bytes(w, h);
             let tag = ((i * 7 + 13) & 0xFF) as u8;
@@ -1389,7 +1400,8 @@ mod tests {
             writer
                 .write_frame(&frame, w, h, 60, 1, ShmPixelFormat::Nv12, 0, false, i * 16_666_666)
                 .expect("write frame");
-            thread::sleep(Duration::from_millis(6));
+            thread::sleep(Duration::from_millis(if i < 40 { 8 } else { 15 }));
+            i += 1;
         }
 
         writer.set_inactive();
@@ -1545,11 +1557,13 @@ mod tests {
         ];
         let done = Arc::new(AtomicU32::new(0));
         let ready = Arc::new(std::sync::Barrier::new(9));
+        let total_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut handles = Vec::new();
         for _ in 0..8 {
             let n = name.clone();
             let d = Arc::clone(&done);
             let r = Arc::clone(&ready);
+            let tr = Arc::clone(&total_reads);
             handles.push(thread::spawn(move || {
                 let reader = ShmVideoReader::open(&n).expect("open storm reader");
                 r.wait();
@@ -1572,6 +1586,7 @@ mod tests {
                             last_expected_len = expected;
                             last_tag = tag;
                             frames_ok += 1;
+                            tr.fetch_add(1, Ordering::Relaxed);
                         }
                         ShmReadOutcome::Unchanged => {
                             // Verify S4 invariant: Unchanged MUST NEVER mutate or shrink caller's cached buf!
@@ -1580,10 +1595,10 @@ mod tests {
                                 assert_eq!(buf[0], last_tag);
                                 assert_eq!(buf[last_expected_len - 1], last_tag);
                             }
-                            std::hint::spin_loop();
+                            thread::yield_now();
                         }
                         ShmReadOutcome::Inactive => {
-                            std::hint::spin_loop();
+                            thread::yield_now();
                         }
                     }
                 }
@@ -1602,14 +1617,21 @@ mod tests {
             .collect();
 
         ready.wait();
-        for i in 0u64..180 {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut i = 0u64;
+        while i < 180
+            || (total_reads.load(Ordering::Relaxed) < 40 && std::time::Instant::now() < deadline)
+        {
             let (w, h, ref frame) = payloads[(i as usize) % payloads.len()];
             writer
                 .write_frame(frame, w, h, 120, 1, ShmPixelFormat::Nv12, 0, false, (i + 2) * 8_333_333)
                 .expect("write storm frame");
-            if i % 10 == 0 {
+            if i >= 180 {
+                thread::sleep(Duration::from_millis(5));
+            } else if i % 10 == 0 {
                 thread::sleep(Duration::from_millis(2));
             }
+            i += 1;
         }
 
         writer.set_inactive();
