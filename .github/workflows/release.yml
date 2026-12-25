@@ -355,10 +355,142 @@ jobs:
           name: dist-macos-intel
           path: release-dist/
 
+  build-linux-x64:
+    name: Build Linux x64 Desktop (AppImage / .deb / .rpm / tar.gz)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install nFPM (deb / rpm packager)
+        uses: burningalchemist/action-gh-nfpm@v1
+
+      - name: Fetch appimagetool and FUSE3-compatible type2-runtime
+        shell: bash
+        run: |
+          mkdir -p .linux-tools
+          curl -fSL -o .linux-tools/appimagetool \
+            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x .linux-tools/appimagetool
+          curl -fSL -o .linux-tools/runtime-x86_64 \
+            https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64
+
+      - name: Build & verify GLIBC<=2.35 bundle inside Ubuntu 22.04 container
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          docker run --rm \
+            -e VCAM_TAG="${TAG}" \
+            -e VCAM_MAX_GLIBC="2.35" \
+            -e VCAM_SKIP_NFPM="1" \
+            -e VCAM_SKIP_APPIMAGE="1" \
+            -v "${PWD}:/work" \
+            -w /work \
+            ubuntu:22.04 bash -euxo pipefail -c '
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends \
+                ca-certificates curl build-essential pkg-config binutils file \
+                software-properties-common \
+                libxcb-cursor0 libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1 \
+                libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+                libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 \
+                libwayland-client0 libwayland-egl1
+              add-apt-repository -y ppa:deadsnakes/ppa
+              apt-get update -qq
+              apt-get install -y -qq python3.12 python3.12-venv python3.12-dev
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+              export PATH="/root/.cargo/bin:${PATH}"
+              python3.12 -m venv /tmp/vcam-build-venv
+              . /tmp/vcam-build-venv/bin/activate
+              pip install --upgrade pip
+              pip install -r desktop/requirements-linux.txt pyinstaller "maturin>=1.7,<2.0"
+              pip install --no-deps -e desktop
+              VCAM_PYTHON="$(command -v python)" bash scripts/build_linux_packages.sh
+            '
+
+      - name: Package .deb, .rpm, and FUSE3 AppImage
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          SHORT_VER="${TAG#v}"
+          BUNDLE_DIR="${PWD}/desktop/dist/VCamDesktop"
+
+          VCAM_VERSION="${SHORT_VER}" nfpm package \
+            --config packaging/linux/nfpm.yaml \
+            --packager deb \
+            --target "release-dist/vcam-desktop-linux-amd64-${TAG}.deb"
+
+          VCAM_VERSION="${SHORT_VER}" nfpm package \
+            --config packaging/linux/nfpm.yaml \
+            --packager rpm \
+            --target "release-dist/vcam-desktop-linux-x86_64-${TAG}.rpm"
+
+          APPDIR="${PWD}/desktop/dist/FrameVCam.AppDir"
+          rm -rf "$APPDIR"
+          mkdir -p "${APPDIR}/usr/lib/framevcam" \
+            "${APPDIR}/usr/share/applications" \
+            "${APPDIR}/usr/share/metainfo" \
+            "${APPDIR}/usr/share/icons/hicolor/scalable/apps" \
+            "${APPDIR}/usr/share/icons/hicolor/256x256/apps"
+          cp -a "${BUNDLE_DIR}/." "${APPDIR}/usr/lib/framevcam/"
+          install -m 0755 packaging/linux/AppRun "${APPDIR}/AppRun"
+          cp packaging/linux/io.github.bumieqwq.FrameVCam.desktop "${APPDIR}/io.github.bumieqwq.FrameVCam.desktop"
+          cp packaging/linux/io.github.bumieqwq.FrameVCam.desktop "${APPDIR}/usr/share/applications/"
+          cp packaging/linux/io.github.bumieqwq.FrameVCam.metainfo.xml "${APPDIR}/usr/share/metainfo/"
+          cp packaging/linux/icons/io.github.bumieqwq.FrameVCam.png "${APPDIR}/io.github.bumieqwq.FrameVCam.png"
+          cp packaging/linux/icons/io.github.bumieqwq.FrameVCam.png "${APPDIR}/.DirIcon"
+          cp packaging/linux/icons/io.github.bumieqwq.FrameVCam.svg "${APPDIR}/usr/share/icons/hicolor/scalable/apps/"
+          cp packaging/linux/icons/io.github.bumieqwq.FrameVCam.png "${APPDIR}/usr/share/icons/hicolor/256x256/apps/"
+
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./.linux-tools/appimagetool \
+            --runtime-file "${PWD}/.linux-tools/runtime-x86_64" \
+            "$APPDIR" "release-dist/vcam-desktop-linux-x64-${TAG}.AppImage"
+          chmod +x "release-dist/vcam-desktop-linux-x64-${TAG}.AppImage"
+
+      - name: Multi-distro install smoke tests (Ubuntu 22.04 / Ubuntu 24.04 / Fedora 41)
+        shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          for img in ubuntu:22.04 ubuntu:24.04; do
+            docker run --rm -v "${PWD}/release-dist:/dist:ro" "$img" bash -eux -c "
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq
+              apt-get install -y -qq /dist/vcam-desktop-linux-amd64-${TAG}.deb
+              QT_QPA_PLATFORM=offscreen framevcam --smoke-test
+              QT_QPA_PLATFORM=offscreen APPIMAGE_EXTRACT_AND_RUN=1 /dist/vcam-desktop-linux-x64-${TAG}.AppImage --smoke-test
+            "
+          done
+          docker run --rm -v "${PWD}/release-dist:/dist:ro" fedora:41 bash -eux -c "
+            dnf install -y -q /dist/vcam-desktop-linux-x86_64-${TAG}.rpm
+            QT_QPA_PLATFORM=offscreen framevcam --smoke-test
+          "
+
+      - name: Upload Linux x64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-x64
+          path: release-dist/
+
   publish-release:
     name: Attest & Publish GitHub Release
     runs-on: ubuntu-latest
-    needs: [build-android, build-windows, build-macos-intel]
+    needs: [build-android, build-windows, build-macos-intel, build-linux-x64]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -383,7 +515,7 @@ jobs:
         working-directory: release-dist
         shell: bash
         run: |
-          sha256sum vcam-* > SHA256SUMS.txt
+          sha256sum vcam-* framevcam-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Attest build provenance (SLSA / Sigstore)
@@ -391,6 +523,7 @@ jobs:
         with:
           subject-path: |
             release-dist/vcam-*
+            release-dist/framevcam-*
             release-dist/SHA256SUMS.txt
 
       - name: Create or update GitHub Release
@@ -430,6 +563,11 @@ jobs:
           ### 下载说明
           - **Windows (x64)**：`vcam-desktop-windows-x64-{tag}.zip`（解压运行 `VCamDesktop.exe`，内置 OBS 插件与 FrameVCam 独立驱动）
           - **macOS (Intel x86_64)**：`vcam-desktop-macos-intel-{tag}.dmg`（适用于 macOS 12.7+，拖入「应用程序」使用）
+          - **Linux (x86_64)**：
+            - 通用便携单文件：`vcam-desktop-linux-x64-{tag}.AppImage`（内置静态 FUSE3 运行时，Ubuntu 24.04+ 免装 `libfuse2`）
+            - Ubuntu / Debian：`vcam-desktop-linux-amd64-{tag}.deb`
+            - Fedora / RHEL：`vcam-desktop-linux-x86_64-{tag}.rpm`
+            - 便携压缩包 / 源码包：`vcam-desktop-linux-x64-{tag}.tar.gz`、`framevcam-{tag}-src.tar.gz`（含 Arch `PKGBUILD` 与 `Makefile`）
           - **Android 客户端**：`vcam-android-{tag}.apk`（适用于 Android 7.0+）
           - **完整性校验**：`SHA256SUMS.txt`
 

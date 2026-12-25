@@ -1,0 +1,51 @@
+# Maintainer: FrameVCam Contributors <https://github.com/bumieqwq/FrameVCam>
+pkgname=framevcam-bin
+pkgver=0.12.1
+pkgrel=1
+pkgdesc="Open-source Android-to-PC virtual webcam with live crop and native Rust OBS plugin (prebuilt bundle)"
+arch=('x86_64')
+url="https://github.com/bumieqwq/FrameVCam"
+license=('GPL-3.0-or-later')
+provides=('framevcam')
+conflicts=('framevcam')
+depends=(
+  'xcb-util-cursor'
+  'libglvnd'
+  'libxkbcommon'
+  'libxkbcommon-x11'
+  'dbus'
+  'fontconfig'
+  'xcb-util-wm'
+  'xcb-util-image'
+  'xcb-util-keysyms'
+  'xcb-util-renderutil'
+)
+optdepends=(
+  'v4l2loopback-dkms: V4L2 loopback kernel module for legacy virtual camera consumers'
+  'android-udev: Non-root udev permissions for Android USB debugging'
+  'obs-studio: Native shared-memory OBS Studio source plugin'
+)
+options=('!strip')
+source=("vcam-desktop-linux-x64-v${pkgver}.tar.gz::https://github.com/bumieqwq/FrameVCam/releases/download/v${pkgver}/vcam-desktop-linux-x64-v${pkgver}.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  local src_root="${srcdir}/VCamDesktop"
+  install -dm755 "${pkgdir}/opt/framevcam" "${pkgdir}/usr/bin"
+  cp -a "${src_root}/." "${pkgdir}/opt/framevcam/"
+  ln -sf /opt/framevcam/VCamDesktop "${pkgdir}/usr/bin/framevcam"
+  ln -sf /opt/framevcam/VCamDesktop "${pkgdir}/usr/bin/vcam-desktop"
+
+  install -Dm644 "${src_root}/share/applications/io.github.bumieqwq.FrameVCam.desktop" \
+    "${pkgdir}/usr/share/applications/io.github.bumieqwq.FrameVCam.desktop"
+  install -Dm644 "${src_root}/share/metainfo/io.github.bumieqwq.FrameVCam.metainfo.xml" \
+    "${pkgdir}/usr/share/metainfo/io.github.bumieqwq.FrameVCam.metainfo.xml"
+  install -Dm644 "${src_root}/share/icons/hicolor/scalable/apps/io.github.bumieqwq.FrameVCam.svg" \
+    "${pkgdir}/usr/share/icons/hicolor/scalable/apps/io.github.bumieqwq.FrameVCam.svg"
+  install -Dm644 "${src_root}/share/icons/hicolor/256x256/apps/io.github.bumieqwq.FrameVCam.png" \
+    "${pkgdir}/usr/share/icons/hicolor/256x256/apps/io.github.bumieqwq.FrameVCam.png"
+  install -Dm644 "${src_root}/share/udev/51-framevcam-android.rules" \
+    "${pkgdir}/usr/lib/udev/rules.d/51-framevcam-android.rules"
+  install -Dm644 "${src_root}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 "${src_root}/THIRD_PARTY_NOTICES.md" "${pkgdir}/usr/share/licenses/${pkgname}/THIRD_PARTY_NOTICES.md"
+}

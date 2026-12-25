@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.bumieqwq.FrameVCam</id>
+  <name>FrameVCam</name>
+  <summary>Open-source Android virtual webcam with live crop and OBS plugin</summary>
+  <summary xml:lang="zh-CN">开源免费无水印安卓手机虚拟摄像头与 OBS 低延迟采集套件</summary>
+  <metadata_license>FSFAP</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <developer id="io.github.bumieqwq">
+    <name>FrameVCam Contributors</name>
+  </developer>
+  <description>
+    <p>
+      FrameVCam turns your Android phone into a high-frame-rate, zero-watermark PC virtual webcam
+      over Wi-Fi or USB wired ADB, featuring an interactive ROI crop canvas, H.264/HEVC/AV1 decoding,
+      a high-performance Rust media core, and a native shared-memory OBS Studio plugin.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.bumieqwq.FrameVCam.desktop</launchable>
+  <url type="homepage">https://github.com/bumieqwq/FrameVCam</url>
+  <url type="bugtracker">https://github.com/bumieqwq/FrameVCam/issues</url>
+  <url type="vcs-browser">https://github.com/bumieqwq/FrameVCam</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>FrameVCam Desktop Studio interface with live ROI crop canvas</caption>
+      <image>https://raw.githubusercontent.com/bumieqwq/FrameVCam/main/assets/screenshots/desktop.png</image>
+    </screenshot>
+  </screenshots>
+  <categories>
+    <category>AudioVideo</category>
+    <category>Video</category>
+    <category>Utility</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+  <provides>
+    <binary>framevcam</binary>
+  </provides>
+</component>

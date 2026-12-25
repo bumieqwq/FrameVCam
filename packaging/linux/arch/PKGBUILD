@@ -1,0 +1,94 @@
+# Maintainer: FrameVCam Contributors <https://github.com/bumieqwq/FrameVCam>
+pkgname=framevcam
+pkgver=0.12.1
+pkgrel=1
+pkgdesc="Open-source Android-to-PC virtual webcam with live crop and native Rust OBS plugin"
+arch=('x86_64')
+url="https://github.com/bumieqwq/FrameVCam"
+license=('GPL-3.0-or-later')
+depends=(
+  'python>=3.11'
+  'pyside6'
+  'python-av'
+  'python-numpy'
+  'python-pillow'
+  'python-qrcode'
+)
+makedepends=(
+  'rust'
+  'cargo'
+  'maturin'
+  'python-build'
+  'python-installer'
+  'python-setuptools'
+  'python-wheel'
+)
+optdepends=(
+  'v4l2loopback-dkms: V4L2 loopback kernel module for legacy virtual camera consumers'
+  'python-pyvirtualcam: Python V4L2 virtual camera backend (AUR)'
+  'android-tools: USB wired ADB reverse tunnel support'
+  'android-udev: Non-root udev permissions for Android USB debugging'
+  'obs-studio: Native shared-memory OBS Studio source plugin'
+)
+source=("framevcam-v${pkgver}-src.tar.gz::https://github.com/bumieqwq/FrameVCam/releases/download/v${pkgver}/framevcam-v${pkgver}-src.tar.gz")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "${srcdir}/framevcam-v${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "${srcdir}/framevcam-v${pkgver}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+
+  # 1. Build native OBS Studio shared-memory plugin
+  cargo build --release --frozen -p vcam-obs-plugin
+
+  # 2. Build Rust PyO3 extension wheel for system Python
+  rm -rf target/wheels
+  maturin build --release --frozen --interpreter python -m crates/vcam-core-py/Cargo.toml --out target/wheels
+
+  # 3. Build pure-Python desktop package wheel
+  python -m build --wheel --no-isolation desktop
+}
+
+check() {
+  cd "${srcdir}/framevcam-v${pkgver}"
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen -p vcam-proto -p vcam-media-native -p vcam-obs-plugin
+}
+
+package() {
+  cd "${srcdir}/framevcam-v${pkgver}"
+  python -m installer --destdir="${pkgdir}" target/wheels/vcam_core-*.whl
+  python -m installer --destdir="${pkgdir}" desktop/dist/vcam_desktop-*.whl
+
+  # Provide canonical framevcam launcher symlink
+  install -dm755 "${pkgdir}/usr/bin"
+  ln -sf vcam-desktop "${pkgdir}/usr/bin/framevcam"
+
+  # Install OBS Studio native SHM plugin into system & vendor paths
+  install -Dm755 target/release/libvcam_obs.so "${pkgdir}/usr/lib/obs-plugins/vcam_obs.so"
+  local site_pkg
+  site_pkg="$(python -c 'import sysconfig; print(sysconfig.get_path("purelib").lstrip("/"))')"
+  install -Dm755 target/release/libvcam_obs.so "${pkgdir}/${site_pkg}/vcam_desktop/vendor/obs_plugin/libvcam_obs.so"
+
+  # Freedesktop integration, udev rules, docs, and license
+  install -Dm644 packaging/linux/io.github.bumieqwq.FrameVCam.desktop \
+    "${pkgdir}/usr/share/applications/io.github.bumieqwq.FrameVCam.desktop"
+  install -Dm644 packaging/linux/io.github.bumieqwq.FrameVCam.metainfo.xml \
+    "${pkgdir}/usr/share/metainfo/io.github.bumieqwq.FrameVCam.metainfo.xml"
+  install -Dm644 packaging/linux/icons/io.github.bumieqwq.FrameVCam.svg \
+    "${pkgdir}/usr/share/icons/hicolor/scalable/apps/io.github.bumieqwq.FrameVCam.svg"
+  install -Dm644 packaging/linux/icons/io.github.bumieqwq.FrameVCam.png \
+    "${pkgdir}/usr/share/icons/hicolor/256x256/apps/io.github.bumieqwq.FrameVCam.png"
+  install -Dm644 packaging/linux/51-framevcam-android.rules \
+    "${pkgdir}/usr/lib/udev/rules.d/51-framevcam-android.rules"
+  install -Dm644 packaging/linux/v4l2loopback-framevcam.conf.example \
+    "${pkgdir}/usr/share/doc/framevcam/v4l2loopback-framevcam.conf.example"
+  install -Dm644 LICENSE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 THIRD_PARTY_NOTICES.md "${pkgdir}/usr/share/licenses/${pkgname}/THIRD_PARTY_NOTICES.md"
+}

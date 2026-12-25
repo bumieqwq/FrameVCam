@@ -1,0 +1,114 @@
+name: "framevcam"
+arch: "amd64"
+platform: "linux"
+version: "${VCAM_VERSION}"
+release: "1"
+section: "video"
+priority: "optional"
+maintainer: "FrameVCam Contributors <https://github.com/bumieqwq/FrameVCam>"
+description: |
+  Open-source Android-to-PC virtual webcam & OBS capture suite.
+  Turns an Android phone into a high-FPS, zero-watermark virtual webcam over
+  Wi-Fi or USB ADB with live ROI crop, H.264/HEVC/AV1 decoding, a Rust SIMD
+  media kernel, and a native shared-memory OBS Studio plugin.
+vendor: "FrameVCam"
+homepage: "https://github.com/bumieqwq/FrameVCam"
+license: "GPL-3.0-or-later"
+
+contents:
+  # Self-contained runtime bundle (Python 3.12 + PySide6 + PyAV + Rust vcam_core + libvcam_obs.so + adb)
+  - src: "./desktop/dist/VCamDesktop/**"
+    dst: "/opt/framevcam"
+
+  # CLI entry symlinks
+  - src: "/opt/framevcam/VCamDesktop"
+    dst: "/usr/bin/framevcam"
+    type: symlink
+  - src: "/opt/framevcam/VCamDesktop"
+    dst: "/usr/bin/vcam-desktop"
+    type: symlink
+
+  # Freedesktop desktop integration
+  - src: "./packaging/linux/io.github.bumieqwq.FrameVCam.desktop"
+    dst: "/usr/share/applications/io.github.bumieqwq.FrameVCam.desktop"
+    file_info:
+      mode: 0644
+  - src: "./packaging/linux/io.github.bumieqwq.FrameVCam.metainfo.xml"
+    dst: "/usr/share/metainfo/io.github.bumieqwq.FrameVCam.metainfo.xml"
+    file_info:
+      mode: 0644
+  - src: "./packaging/linux/icons/io.github.bumieqwq.FrameVCam.svg"
+    dst: "/usr/share/icons/hicolor/scalable/apps/io.github.bumieqwq.FrameVCam.svg"
+    file_info:
+      mode: 0644
+  - src: "./packaging/linux/icons/io.github.bumieqwq.FrameVCam.png"
+    dst: "/usr/share/icons/hicolor/256x256/apps/io.github.bumieqwq.FrameVCam.png"
+    file_info:
+      mode: 0644
+
+  # udev rules for non-root USB ADB & v4l2loopback example config
+  - src: "./packaging/linux/51-framevcam-android.rules"
+    dst: "/usr/lib/udev/rules.d/51-framevcam-android.rules"
+    file_info:
+      mode: 0644
+  - src: "./packaging/linux/v4l2loopback-framevcam.conf.example"
+    dst: "/usr/share/doc/framevcam/v4l2loopback-framevcam.conf.example"
+    file_info:
+      mode: 0644
+
+  # GPL-3.0 license & third-party notices
+  - src: "./LICENSE"
+    dst: "/usr/share/licenses/framevcam/LICENSE"
+    file_info:
+      mode: 0644
+  - src: "./THIRD_PARTY_NOTICES.md"
+    dst: "/usr/share/licenses/framevcam/THIRD_PARTY_NOTICES.md"
+    file_info:
+      mode: 0644
+
+scripts:
+  postinstall: "./packaging/linux/scripts/postinstall.sh"
+  postremove: "./packaging/linux/scripts/postremove.sh"
+
+overrides:
+  deb:
+    depends:
+      - libxcb-cursor0
+      - libegl1
+      - libgl1
+      - libxkbcommon0
+      - libdbus-1-3
+      - libfontconfig1
+      - libxkbcommon-x11-0
+      - libxcb-icccm4
+      - libxcb-image0
+      - libxcb-keysyms1
+      - libxcb-randr0
+      - libxcb-render-util0
+      - libxcb-shape0
+      - libxcb-xinerama0
+    recommends:
+      - v4l2loopback-dkms
+      - v4l-utils
+      - android-sdk-platform-tools-common
+    suggests:
+      - obs-studio
+  rpm:
+    depends:
+      - xcb-util-cursor
+      - mesa-libEGL
+      - mesa-libGL
+      - libxkbcommon
+      - dbus-libs
+      - fontconfig
+      - libxkbcommon-x11
+      - xcb-util-wm
+      - xcb-util-image
+      - xcb-util-keysyms
+      - xcb-util-renderutil
+    recommends:
+      - android-udev-rules
+      - v4l-utils
+    suggests:
+      - v4l2loopback
+      - obs-studio

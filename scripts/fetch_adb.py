@@ -104,16 +104,20 @@ def extract_minimal_adb(zip_bytes: bytes, spec: PlatformToolsSpec, dest_dir: Pat
     return written
 
 
-def fetch_and_install(target: str, dest_dir: Path) -> list[Path]:
+def fetch_and_install(target: str, dest_dir: Path, *, local_zip: Path | None = None) -> list[Path]:
     if target not in SPECS:
         raise ValueError(f"Unknown target platform: {target!r} (expected one of {sorted(SPECS)})")
     spec = SPECS[target]
-    print(f"[fetch_adb] Downloading Android Platform-Tools r{PLATFORM_TOOLS_VERSION} ({target})...")
-    req = urllib.request.Request(spec.url, headers={"User-Agent": "vcam-fetch-adb/1.0"})
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        if resp.status != 200:
-            raise RuntimeError(f"HTTP {resp.status} downloading {spec.url}")
-        archive_bytes = resp.read()
+    if local_zip is not None:
+        print(f"[fetch_adb] Reading local Platform-Tools r{PLATFORM_TOOLS_VERSION} ({target}) from {local_zip}...")
+        archive_bytes = local_zip.read_bytes()
+    else:
+        print(f"[fetch_adb] Downloading Android Platform-Tools r{PLATFORM_TOOLS_VERSION} ({target})...")
+        req = urllib.request.Request(spec.url, headers={"User-Agent": "vcam-fetch-adb/1.0"})
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"HTTP {resp.status} downloading {spec.url}")
+            archive_bytes = resp.read()
 
     verify_sha256(archive_bytes, spec.sha256)
     print(f"[fetch_adb] SHA256 verified OK ({spec.sha256[:16]}...)")
@@ -141,10 +145,16 @@ def main() -> int:
         default=default_dest,
         help="Destination directory (default: desktop/src/vcam_desktop/vendor/adb)",
     )
+    parser.add_argument(
+        "--local-zip",
+        type=Path,
+        default=None,
+        help="Optional pre-downloaded Platform-Tools zip (still SHA256-verified)",
+    )
     args = parser.parse_args()
 
     target = args.platform or detect_target_platform()
-    fetch_and_install(target, args.dest)
+    fetch_and_install(target, args.dest, local_zip=args.local_zip)
     return 0
 
 
