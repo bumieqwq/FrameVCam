@@ -475,6 +475,7 @@ mod tests {
     fn gate_c_obs_ffi_abi_layout_and_mock_host_4k_e2e_disconnect() {
         // 1. Verify key OBS C ABI invariants
         assert_eq!(obs_module_ver(), make_semantic_version(28, 0, 0));
+        assert_eq!(OBS_ICON_TYPE_CAMERA, 9);
         assert_eq!(VIDEO_FORMAT_NV12, 2);
         assert_eq!(OBS_SOURCE_ASYNC_VIDEO, 5);
         assert_eq!(std::mem::offset_of!(ObsSourceInfo, id), 0);
@@ -483,12 +484,27 @@ mod tests {
         assert_eq!(std::mem::offset_of!(ObsSourceInfo, get_name), 16);
         assert_eq!(std::mem::offset_of!(ObsSourceInfo, create), 24);
         assert_eq!(std::mem::offset_of!(ObsSourceInfo, destroy), 32);
+        assert_eq!(std::mem::offset_of!(ObsSourceInfo, icon_type), 288);
         assert_eq!(std::mem::offset_of!(ObsSourceFrame, data), 0);
         assert_eq!(std::mem::offset_of!(ObsSourceFrame, linesize), 64);
         assert_eq!(std::mem::offset_of!(ObsSourceFrame, width), 96);
         assert_eq!(std::mem::offset_of!(ObsSourceFrame, height), 100);
         assert_eq!(std::mem::offset_of!(ObsSourceFrame, timestamp), 104);
         assert_eq!(std::mem::offset_of!(ObsSourceFrame, format), 112);
+        assert_eq!(std::mem::offset_of!(ObsSourceFrame, color_matrix), 116);
+        assert_eq!(std::mem::offset_of!(ObsSourceFrame, full_range), 180);
+        assert_eq!(std::mem::offset_of!(ObsSourceFrame, max_luminance), 182);
+        assert_eq!(std::mem::offset_of!(ObsSourceFrame, color_range_min), 184);
+        assert_eq!(std::mem::offset_of!(ObsSourceFrame, color_range_max), 196);
+        assert_eq!(std::mem::offset_of!(ObsSourceFrame, flip), 208);
+        assert_eq!(std::mem::offset_of!(ObsSourceFrame, flags), 209);
+        assert_eq!(std::mem::offset_of!(ObsSourceFrame, trc), 210);
+        #[cfg(all(unix, target_pointer_width = "64"))]
+        {
+            assert_eq!(std::mem::offset_of!(ObsSourceFrame, refs), 216);
+            assert_eq!(std::mem::offset_of!(ObsSourceFrame, prev_frame), 224);
+            assert_eq!(std::mem::size_of::<ObsSourceFrame>(), 232);
+        }
 
         // 2. Setup mock libobs host and SHM writer
         let ch_name = format!("VCamObsMockTest_{}", std::process::id());
