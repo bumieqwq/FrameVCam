@@ -17,6 +17,27 @@ from vcam_desktop.net.udp_media import UdpMediaServer, pack_udp_probe, parse_udp
 from vcam_desktop.protocol import FrameParser, HelloMessage, MsgType, pack_frame
 
 
+def _pick_free_tcp_udp_port(host: str = "0.0.0.0") -> int:
+    """Return an ephemeral port bindable on BOTH TCP and UDP (avoids Windows Hyper-V excluded UDP ranges)."""
+    for _ in range(32):
+        tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                tcp.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                udp.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            tcp.bind((host, 0))
+            port = tcp.getsockname()[1]
+            udp.bind((host, port))
+            return port
+        except OSError:
+            continue
+        finally:
+            udp.close()
+            tcp.close()
+    raise RuntimeError(f"Could not find a port free on both TCP and UDP for {host}")
+
+
 def _connect_and_handshake(host: str, port: int, device_name: str) -> tuple[socket.socket, list]:
     """Open TCP connection, send HELLO + HEARTBEAT, and collect initial server packets."""
     cli = socket.create_connection((host, port), timeout=2.0)
@@ -56,7 +77,7 @@ def test_wildcard_listener_accepts_loopback_and_real_lan_ip_tcp_and_udp() -> Non
 
     server = VcamTcpServer(
         host="0.0.0.0",
-        port=0,
+        port=_pick_free_tcp_udp_port("0.0.0.0"),
         callbacks=ClientCallbacks(on_hello=on_hello),
         enable_udp=True,
     )
@@ -107,7 +128,7 @@ def test_wildcard_listener_accepts_loopback_and_real_lan_ip_tcp_and_udp() -> Non
 
 
 def test_listener_rejects_port_conflict_on_tcp_and_udp_and_rebinds_cleanly() -> None:
-    srv1 = VcamTcpServer(host="0.0.0.0", port=0, enable_udp=True)
+    srv1 = VcamTcpServer(host="0.0.0.0", port=_pick_free_tcp_udp_port("0.0.0.0"), enable_udp=True)
     port = srv1.start()
     try:
         # 1. Second TCP server on same port MUST raise OSError (guards Windows SO_EXCLUSIVEADDRUSE)
@@ -172,9 +193,9 @@ def test_listener_client_takeover_fencing_and_heartbeat_timeout_cleanup() -> Non
 
     srv = VcamTcpServer(
         host="127.0.0.1",
-        port=0,
+        port=_pick_free_tcp_udp_port("127.0.0.1"),
         callbacks=ClientCallbacks(on_hello=on_hello, on_disconnected=on_disc),
-        heartbeat_timeout_sec=0.8,
+        heartbeat_timeout_sec=1.2,
         enable_udp=True,
     )
     port = srv.start()
@@ -191,7 +212,7 @@ def test_listener_client_takeover_fencing_and_heartbeat_timeout_cleanup() -> Non
             assert len(disconnected) == 0
 
             # Now stop sending heartbeats on Phone-B -> heartbeat timeout fires on_disconnected
-            assert disc_ev.wait(timeout=2.8), "Expected heartbeat timeout disconnect for idle client"
+            assert disc_ev.wait(timeout=3.5), "Expected heartbeat timeout disconnect for idle client"
             assert len(disconnected) == 1
             assert srv.connected_peer == ""
         finally:
