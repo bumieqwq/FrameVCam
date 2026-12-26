@@ -79,6 +79,7 @@ def test_gate_l3_source_tarball_strips_private_files_and_enforces_lf(tmp_path: P
     assert mod.should_include_rel_path("packaging/linux/arch/PKGBUILD") is True
     assert mod.should_include_rel_path("docs/architecture.md") is False
     assert mod.should_include_rel_path("AGENTS.md") is False
+    assert mod.should_include_rel_path("scripts/build_source_tarball.py") is True
     assert mod.should_include_rel_path("test-staging/README.md") is False
     assert mod.should_include_rel_path("scripts/internal_release_tool.py") is False
     assert mod.should_include_rel_path("scripts/field_test_tool.py") is False
