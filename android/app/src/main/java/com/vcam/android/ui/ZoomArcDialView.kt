@@ -111,7 +111,7 @@ class ZoomArcDialView @JvmOverloads constructor(
             }
             MotionEvent.ACTION_MOVE -> {
                 val dx = event.x - dragStartX
-                // Dragging right-to-left zooms IN (matches native mobile camera wheel physics)
+                // Dragging right-to-left zooms IN (matches Xiaomi/iOS camera wheel physics)
                 val sensitivity = (width.coerceAtLeast(240) * 0.85f)
                 val nextNorm = (dragStartNorm - dx / sensitivity).coerceIn(0f, 1f)
                 val nextZoom = normalizedToZoom(nextNorm, zoomMin, zoomMax)
