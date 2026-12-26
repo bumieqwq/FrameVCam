@@ -270,6 +270,7 @@ class MainWindow(QMainWindow):
         self._obs_shm_writer = None
         self._obs_shm_thread: threading.Thread | None = None
         self._clean_feed_win: CleanFeedWindow | None = None
+        self._qr_dialog: QrConnectDialog | None = None
         self._remote_caps: DeviceCapabilities | None = None
 
         self._connected_device = ""
@@ -691,6 +692,17 @@ class MainWindow(QMainWindow):
         else:
             self._status_right.setText(tr("status.right_idle", norm))
         self._update_canvas_hud()
+        if self._qr_dialog is not None:
+            try:
+                port = self._server.bound_port if (self._server.is_running and self._server.bound_port > 0) else int(self._port_spin.value())
+                self._qr_dialog.update_connection(
+                    host=self._selected_ip(),
+                    port=port,
+                    interfaces=self._interfaces,
+                    lang=norm,
+                )
+            except RuntimeError:
+                self._qr_dialog = None
 
     def _refresh_conn_badge(self) -> None:
         if self._connected_device:
@@ -939,15 +951,55 @@ class MainWindow(QMainWindow):
         if not self._server.is_running:
             self._toggle_server()
         self._refresh_ips()
+        host = self._selected_ip()
+        port = self._server.bound_port if (self._server.is_running and self._server.bound_port > 0) else int(self._port_spin.value())
+        if self._qr_dialog is not None:
+            try:
+                self._qr_dialog.update_connection(
+                    host=host,
+                    port=port,
+                    interfaces=self._interfaces,
+                    lang=self._lang,
+                )
+                self._qr_dialog.show()
+                self._qr_dialog.raise_()
+                self._qr_dialog.activateWindow()
+                return
+            except RuntimeError:
+                self._qr_dialog = None
+
         dlg = QrConnectDialog(
-            host=self._selected_ip(),
-            port=self._port_spin.value(),
+            host=host,
+            port=port,
             parent=self,
             interfaces=self._interfaces,
             lang=self._lang,
         )
+        self._qr_dialog = dlg
         dlg.host_selected.connect(self._select_ip)
-        dlg.exec()
+        dlg.finished.connect(lambda _code, d=dlg: self._on_qr_dialog_finished(d))
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
+    def _close_qr_dialog(self) -> None:
+        dlg = self._qr_dialog
+        if dlg is None:
+            return
+        self._qr_dialog = None
+        try:
+            dlg.close()
+            dlg.deleteLater()
+        except RuntimeError:
+            pass
+
+    def _on_qr_dialog_finished(self, dlg: QrConnectDialog) -> None:
+        if self._qr_dialog is dlg:
+            self._qr_dialog = None
+        try:
+            dlg.deleteLater()
+        except RuntimeError:
+            pass
 
     def _setup_usb_wired(self) -> None:
         if self._usb_setup_busy:
@@ -1248,6 +1300,8 @@ class MainWindow(QMainWindow):
         )
 
     def _on_hello(self, msg: HelloMessage) -> None:
+        # Auto-dismiss QR connection window as soon as a phone completes HELLO handshake.
+        self._close_qr_dialog()
         self._remote_edit_guard_until.pop("stream_config", None)
         new_size = (msg.width, msg.height)
         if self._last_source_size != (0, 0) and self._last_source_size != new_size:
@@ -2394,6 +2448,7 @@ class MainWindow(QMainWindow):
         if self._clean_feed_win is not None:
             self._clean_feed_win.close()
             self._clean_feed_win = None
+        self._close_qr_dialog()
         self._adb_monitor.stop()
         self._stop_obs_shm_direct()
         self._obs_server.stop()

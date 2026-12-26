@@ -38,45 +38,47 @@ class QrConnectDialog(QDialog):
         interfaces: list[NetworkInterface] | None = None,
         lang: str = "zh",
     ) -> None:
-        super().__init__(parent)
+        # Use an independent non-modal top-level window (Qt parent=None) so Linux GNOME/Mutter
+        # (`attach-modal-dialogs`) and Wayland `xdg_toplevel::set_parent` never fuse the QR window
+        # onto the main window titlebar, allowing free dragging on all desktop environments.
+        super().__init__(
+            None,
+            Qt.WindowType.Window
+            | Qt.WindowType.WindowTitleHint
+            | Qt.WindowType.WindowCloseButtonHint
+            | Qt.WindowType.WindowSystemMenuHint,
+        )
+        self._owner = parent
+        self._centered_once = False
         self._lang = normalize_lang(lang)
         self._port = int(port)
         self._interfaces = interfaces if interfaces is not None else get_network_interfaces()
         self._host = host.strip() or (self._interfaces[0].ip if self._interfaces else "127.0.0.1")
 
-        self.setWindowTitle(tr("qr.window_title", self._lang))
-        self.setModal(True)
+        self.setModal(False)
+        self.setWindowModality(Qt.WindowModality.NonModal)
         self.setFixedWidth(400)
-        if parent is None:
-            self.setStyleSheet(DARK_STYLESHEET)
+        self.setStyleSheet(DARK_STYLESHEET)
+        if parent is not None and hasattr(parent, "windowIcon"):
+            icon = parent.windowIcon()
+            if not icon.isNull():
+                self.setWindowIcon(icon)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 18)
         layout.setSpacing(12)
 
-        title = QLabel(tr("qr.title", self._lang))
-        title.setObjectName("DialogTitle")
-        title.setWordWrap(True)
-        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(title)
+        self._title_lbl = QLabel()
+        self._title_lbl.setObjectName("DialogTitle")
+        self._title_lbl.setWordWrap(True)
+        self._title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self._title_lbl)
 
         nic_row = QHBoxLayout()
         nic_row.setSpacing(8)
-        nic_row.addWidget(QLabel(tr("qr.nic", self._lang)))
+        self._nic_lbl = QLabel()
+        nic_row.addWidget(self._nic_lbl)
         self._nic_combo = QComboBox()
-        for iface in self._interfaces:
-            self._nic_combo.addItem(iface.format_label(self._lang), iface.ip)
-
-        matched = False
-        for i in range(self._nic_combo.count()):
-            if self._nic_combo.itemData(i) == self._host:
-                self._nic_combo.setCurrentIndex(i)
-                matched = True
-                break
-        if not matched:
-            self._nic_combo.insertItem(0, tr("qr.cur_addr", self._lang, ip=self._host), self._host)
-            self._nic_combo.setCurrentIndex(0)
-
         self._nic_combo.currentIndexChanged.connect(self._on_nic_changed)
         nic_row.addWidget(self._nic_combo, 1)
         layout.addLayout(nic_row)
@@ -95,26 +97,26 @@ class QrConnectDialog(QDialog):
         self._addr_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(self._addr_label)
 
-        hint = QLabel(tr("qr.hint", self._lang))
-        hint.setObjectName("MutedLabel")
-        hint.setWordWrap(True)
-        hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout.addWidget(hint)
+        self._hint_lbl = QLabel()
+        self._hint_lbl.setObjectName("MutedLabel")
+        self._hint_lbl.setWordWrap(True)
+        self._hint_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self._hint_lbl)
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(8)
-        self._copy_btn = QPushButton(tr("qr.copy", self._lang))
+        self._copy_btn = QPushButton()
         self._copy_btn.setIcon(load_icon("content-copy", PALETTE["text_primary"], 16))
         self._copy_btn.setIconSize(icon_size(16))
         self._copy_btn.clicked.connect(self._copy_address)
 
-        close_btn = QPushButton(tr("qr.close", self._lang))
-        close_btn.setIcon(load_icon("close", PALETTE["text_secondary"], 16))
-        close_btn.setIconSize(icon_size(16))
-        close_btn.clicked.connect(self.accept)
+        self._close_btn = QPushButton()
+        self._close_btn.setIcon(load_icon("close", PALETTE["text_secondary"], 16))
+        self._close_btn.setIconSize(icon_size(16))
+        self._close_btn.clicked.connect(self.accept)
 
         btn_row.addWidget(self._copy_btn, 1)
-        btn_row.addWidget(close_btn, 1)
+        btn_row.addWidget(self._close_btn, 1)
         layout.addLayout(btn_row)
 
         self._copy_reset_timer = QTimer(self)
@@ -122,12 +124,96 @@ class QrConnectDialog(QDialog):
         self._copy_reset_timer.setInterval(1800)
         self._copy_reset_timer.timeout.connect(self._restore_copy_button)
 
+        self._apply_language_texts()
+        self._populate_interfaces()
         self._refresh_qr()
         apply_windows_dark_titlebar(self)
 
     @property
     def selected_host(self) -> str:
         return self._host
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if not self._centered_once:
+            self._centered_once = True
+            self._center_over_owner()
+
+    def _center_over_owner(self) -> None:
+        owner = self._owner
+        if owner is None or not hasattr(owner, "frameGeometry"):
+            return
+        try:
+            owner_rect = owner.frameGeometry()
+            if owner_rect.isEmpty():
+                return
+            self.adjustSize()
+            geo = self.frameGeometry()
+            geo.moveCenter(owner_rect.center())
+            screen = owner.screen() if hasattr(owner, "screen") else QGuiApplication.primaryScreen()
+            if screen is not None:
+                avail = screen.availableGeometry()
+                x = max(avail.left(), min(geo.left(), avail.right() - geo.width()))
+                y = max(avail.top(), min(geo.top(), avail.bottom() - geo.height()))
+                self.move(x, y)
+            else:
+                self.move(geo.topLeft())
+        except Exception:
+            pass
+
+    def _apply_language_texts(self) -> None:
+        self.setWindowTitle(tr("qr.window_title", self._lang))
+        self._title_lbl.setText(tr("qr.title", self._lang))
+        self._nic_lbl.setText(tr("qr.nic", self._lang))
+        self._hint_lbl.setText(tr("qr.hint", self._lang))
+        self._close_btn.setText(tr("qr.close", self._lang))
+        if not self._copy_reset_timer.isActive():
+            self._copy_btn.setText(tr("qr.copy", self._lang))
+        else:
+            self._copy_btn.setText(tr("qr.copied", self._lang))
+
+    def _populate_interfaces(self) -> None:
+        self._nic_combo.blockSignals(True)
+        try:
+            self._nic_combo.clear()
+            for iface in self._interfaces:
+                self._nic_combo.addItem(iface.format_label(self._lang), iface.ip)
+
+            matched = False
+            for i in range(self._nic_combo.count()):
+                if self._nic_combo.itemData(i) == self._host:
+                    self._nic_combo.setCurrentIndex(i)
+                    matched = True
+                    break
+            if not matched:
+                self._nic_combo.insertItem(0, tr("qr.cur_addr", self._lang, ip=self._host), self._host)
+                self._nic_combo.setCurrentIndex(0)
+        finally:
+            self._nic_combo.blockSignals(False)
+
+    def update_connection(
+        self,
+        host: str,
+        port: int,
+        interfaces: list[NetworkInterface] | None = None,
+        lang: str | None = None,
+    ) -> None:
+        """Refresh host/port/NIC list and UI language in place when the non-modal QR window is reused."""
+        if lang is not None:
+            self._lang = normalize_lang(lang)
+        self._port = int(port)
+        if interfaces is not None:
+            self._interfaces = interfaces
+        cleaned = host.strip()
+        if cleaned:
+            self._host = cleaned
+        elif self._interfaces:
+            self._host = self._interfaces[0].ip
+        else:
+            self._host = "127.0.0.1"
+        self._apply_language_texts()
+        self._populate_interfaces()
+        self._refresh_qr()
 
     def _on_nic_changed(self) -> None:
         ip = self._nic_combo.currentData()
