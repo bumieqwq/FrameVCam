@@ -156,12 +156,12 @@ def test_listener_rejects_port_conflict_on_tcp_and_udp_and_rebinds_cleanly() -> 
 
 
 def test_specific_host_bind_and_udp_conflict_graceful_tcp_only_fallback() -> None:
-    # Pre-occupy an ephemeral UDP port exclusively
+    # Pre-occupy a port that is free on both TCP and UDP exclusively on UDP
+    busy_udp_port = _pick_free_tcp_udp_port("127.0.0.1")
     blocker = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
         blocker.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-    blocker.bind(("127.0.0.1", 0))
-    busy_udp_port = blocker.getsockname()[1]
+    blocker.bind(("127.0.0.1", busy_udp_port))
 
     srv = VcamTcpServer(host="127.0.0.1", port=busy_udp_port, enable_udp=True)
     try:
