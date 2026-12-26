@@ -107,7 +107,7 @@ data class CameraCapabilityProfile(
  */
 object CameraCapabilities {
 
-    // All standard 16:9 tiers use 16-byte aligned dimensions for strict Snapdragon/MediaTek compatibility
+    // All standard 16:9 tiers use 16-byte aligned dimensions for strict SoC encoder compatibility
     private val STANDARD_16_9_TIERS = listOf(
         VideoResolution(848, 480, "480p"),
         VideoResolution(1280, 720, "720p"),
@@ -173,7 +173,7 @@ object CameraCapabilities {
             }
         }
 
-        // Probe extended regular-session high-FPS tables when exposed by device HAL
+        // Probe extended regular-session 60 FPS stream tables when exposed by the device HAL
         val streamBasedTable = readVendorIntArray(chars, "org.quic.camera2.streamBasedFPS.info.StreamBasedFPSTable")
         val customHfrTable = readVendorIntArray(chars, "org.quic.camera2.customhfrfps.info.CustomHFRFpsTable")
         val vendorRegularByRes = parseExtendedRegularFpsTables(streamBasedTable, customHfrTable)
@@ -249,7 +249,7 @@ object CameraCapabilities {
 
     /**
      * Parses extended stream-based FPS tables ([w, h, minFps, maxFps] tuples) and
-     * extended HFR tables ([w, h, maxFps, flags] tuples) for regular-session high FPS.
+     * extended HFR tables ([w, h, maxFps, flags] tuples) for regular-session high FPS (e.g. 60 FPS).
      */
     fun parseExtendedRegularFpsTables(
         streamBasedTable: IntArray?,
@@ -290,7 +290,7 @@ object CameraCapabilities {
 
     /**
      * Pure-Kotlin helper computing valid FPS options per resolution by combining regular AE ranges,
-     * extended regular FPS tables, high-speed video ranges, and hardware AVC encoder limits.
+     * extended regular FPS tables (e.g. 60 FPS), high-speed video ranges, and hardware AVC encoder limits.
      */
     fun buildPerResolutionFpsMap(
         resolutions: List<VideoResolution>,

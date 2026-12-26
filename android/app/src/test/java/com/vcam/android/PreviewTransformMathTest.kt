@@ -25,7 +25,7 @@ class PreviewTransformMathTest {
             640 to 480,    // VGA 4:3
         )
         val viewports = listOf(
-            1080 to 2400,  // 20:9 modern flagship (Xiaomi / Pixel)
+            1080 to 2400,  // 20:9 modern flagship
             1080 to 2340,  // 19.5:9
             1080 to 1920,  // 16:9 classic
             975 to 1733,   // emulator viewfinder stage

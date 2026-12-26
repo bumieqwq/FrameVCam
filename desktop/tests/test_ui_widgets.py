@@ -261,7 +261,7 @@ def test_no_widget_crush_across_states_and_compact_window(qapp: QApplication) ->
     win._on_client_connected("192.168.1.99:55555")
     win._on_hello(
         HelloMessage(
-            device="Android Flagship Special Edition Long Name",
+            device="Android Flagship Phone Special Edition Long Name",
             width=1920,
             height=1080,
             fps=60,
