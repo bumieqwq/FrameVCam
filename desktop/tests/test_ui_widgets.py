@@ -547,3 +547,128 @@ def test_live_language_switch_preserves_state(qapp: QApplication) -> None:
     assert win._engine_combo.currentData() == "rust_sw"
     win.close()
 
+
+def test_qr_dialog_independent_nonmodal_window_for_linux_dragging(qapp: QApplication) -> None:
+    """QR dialog must be an independent non-modal top-level Window so Linux GNOME/Mutter never locks it to MainWindow."""
+    from vcam_desktop.net import NetworkInterface
+
+    win = MainWindow(config=AppConfig(port=0))
+    win.show()
+    qapp.processEvents()
+    win_start_pos = win.pos()
+
+    ifaces = [
+        NetworkInterface("wlp3s0", "192.168.1.100", False),
+        NetworkInterface("lo", "127.0.0.1", False),
+    ]
+    dlg = QrConnectDialog("192.168.1.100", 9000, parent=win, interfaces=ifaces, lang="zh")
+    try:
+        # Critical Linux invariants: no Qt parent (prevents WM_TRANSIENT_FOR / xdg_toplevel.set_parent),
+        # non-modal (prevents GNOME Mutter attach-modal-dialogs sheet fusion), and standard draggable Window flags.
+        assert dlg.parent() is None
+        assert not dlg.isModal()
+        assert dlg.windowModality() == Qt.WindowModality.NonModal
+        flags = dlg.windowFlags()
+        assert bool(flags & Qt.WindowType.Window)
+        assert bool(flags & Qt.WindowType.WindowTitleHint)
+        assert bool(flags & Qt.WindowType.WindowCloseButtonHint)
+        assert bool(dlg.styleSheet().strip())
+
+        dlg.show()
+        qapp.processEvents()
+        orig_dlg_pos = dlg.pos()
+        target_x, target_y = orig_dlg_pos.x() + 140, orig_dlg_pos.y() + 90
+        dlg.move(target_x, target_y)
+        qapp.processEvents()
+
+        assert dlg.pos().x() == target_x and dlg.pos().y() == target_y
+        assert win.pos() == win_start_pos
+    finally:
+        dlg.close()
+        win.close()
+        qapp.processEvents()
+
+
+def test_qr_dialog_singleton_reuse_and_auto_close_on_hello_connect(qapp: QApplication) -> None:
+    """QR dialog reuses a single non-modal instance, syncs language, ignores raw TCP probes, auto-closes on HELLO, and closes with MainWindow."""
+    import socket
+    import time
+
+    from vcam_desktop.protocol import HelloMessage, MsgType, pack_frame
+
+    win = MainWindow(config=AppConfig(port=0, language="zh"))
+    win.show()
+    qapp.processEvents()
+    try:
+        # 1. Open QR dialog non-blockingly and verify singleton reuse on second click
+        win._open_qr_dialog()
+        qapp.processEvents()
+        first_dlg = win._qr_dialog
+        assert first_dlg is not None
+        assert first_dlg.isVisible()
+        assert not first_dlg.isModal()
+        assert first_dlg.parent() is None
+
+        win._open_qr_dialog()
+        qapp.processEvents()
+        assert win._qr_dialog is first_dlg
+
+        # 2. Live language switch updates the open QR window in place
+        win.set_language("en")
+        qapp.processEvents()
+        assert first_dlg.windowTitle() == "Scan QR to Connect"
+        win.set_language("zh")
+        qapp.processEvents()
+        assert first_dlg.windowTitle() == "扫码连接手机"
+
+        # 3. Raw TCP accept without HELLO handshake must NOT dismiss the QR dialog
+        win._on_client_connected("192.168.1.99:54321")
+        qapp.processEvents()
+        assert win._qr_dialog is first_dlg
+        assert first_dlg.isVisible()
+
+        # 4. Real loopback TCP HELLO handshake triggers sig_hello -> _on_hello and auto-closes QR dialog
+        assert win._server.is_running and win._server.bound_port > 0
+        cli = socket.create_connection(("127.0.0.1", win._server.bound_port), timeout=2.0)
+        try:
+            hello = HelloMessage(
+                device="ScanPhone",
+                width=1280,
+                height=720,
+                fps=30,
+                bitrate_kbps=6000,
+                rotation=0,
+            )
+            cli.sendall(pack_frame(MsgType.HELLO, hello.to_bytes()))
+            deadline = time.monotonic() + 3.0
+            while win._qr_dialog is not None and time.monotonic() < deadline:
+                qapp.processEvents()
+                time.sleep(0.01)
+            assert win._qr_dialog is None, "QR dialog did not auto-close after HELLO handshake"
+            assert win._connected_device == "ScanPhone"
+        finally:
+            cli.close()
+            qapp.processEvents()
+
+        # 5. Re-opening QR dialog works cleanly, and closing MainWindow cascades close & deletion to the QR window
+        win._open_qr_dialog()
+        qapp.processEvents()
+        second_dlg = win._qr_dialog
+        assert second_dlg is not None
+        assert second_dlg is not first_dlg
+        assert second_dlg.isVisible()
+        second_destroyed = [False]
+        second_dlg.destroyed.connect(lambda: second_destroyed.__setitem__(0, True))
+
+        win.close()
+        qapp.processEvents()
+        assert win._qr_dialog is None
+        try:
+            assert not second_dlg.isVisible()
+        except RuntimeError:
+            # C++ QrConnectDialog was already destroyed by deleteLater() -> zero orphan window / zero leak
+            assert second_destroyed[0] is True
+    finally:
+        win.close()
+        qapp.processEvents()
+
