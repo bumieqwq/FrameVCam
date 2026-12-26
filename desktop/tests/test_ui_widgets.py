@@ -29,11 +29,18 @@ def qapp() -> QApplication:
 
 
 def test_material_symbols_svg_rendering(qapp: QApplication) -> None:
+    from vcam_desktop.ui.icons import load_app_icon
+
     pm = load_pixmap("crop", "#38BDF8", 24)
     assert not pm.isNull()
     assert pm.width() == 48  # 2x HiDPI
     icon = load_icon("qr-code-2", "#FFFFFF", 20)
     assert not icon.isNull()
+
+    app_icon = load_app_icon()
+    assert not app_icon.isNull()
+    assert not app_icon.pixmap(64, 64).isNull()
+    assert not app_icon.pixmap(256, 256).isNull()
 
 
 def test_crop_canvas_aspect_and_frame_rendering(qapp: QApplication) -> None:

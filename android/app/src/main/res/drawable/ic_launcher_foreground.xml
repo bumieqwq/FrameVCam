@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Master 256x256 artwork scaled 0.30x into 66dp Adaptive Icon safe zone (33..75) -->
+    <group
+        android:scaleX="0.30"
+        android:scaleY="0.30"
+        android:translateX="15.6"
+        android:translateY="15.6">
+        <!-- Crop frame corner brackets (#3B82F6) -->
+        <path
+            android:pathData="M58,92V66a8,8 0 0,1 8,-8h26"
+            android:strokeColor="#FF3B82F6"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeWidth="10" />
+        <path
+            android:pathData="M164,58h26a8,8 0 0,1 8,8v26"
+            android:strokeColor="#FF3B82F6"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeWidth="10" />
+        <path
+            android:pathData="M58,164v26a8,8 0 0,0 8,8h26"
+            android:strokeColor="#FF3B82F6"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeWidth="10" />
+        <path
+            android:pathData="M164,198h26a8,8 0 0,0 8,-8v-26"
+            android:strokeColor="#FF3B82F6"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round"
+            android:strokeWidth="10" />
+        <!-- Camera lens body -->
+        <path
+            android:fillColor="#FF17191F"
+            android:pathData="M90,88h76a14,14 0 0,1 14,14v52a14,14 0 0,1 -14,14h-76a14,14 0 0,1 -14,-14v-52a14,14 0 0,1 14,-14z"
+            android:strokeColor="#FFF1F3F5"
+            android:strokeWidth="7" />
+        <path
+            android:fillColor="#FF090A0D"
+            android:pathData="M128,104a24,24 0 1,0 0,48a24,24 0 1,0 0,-48z"
+            android:strokeColor="#FF60A5FA"
+            android:strokeWidth="7" />
+        <path
+            android:fillColor="#FF3B82F6"
+            android:pathData="M128,119a9,9 0 1,0 0,18a9,9 0 1,0 0,-18z" />
+        <!-- Live status indicator dot -->
+        <path
+            android:fillColor="#FF4ADE80"
+            android:pathData="M163,100a5,5 0 1,0 0,10a5,5 0 1,0 0,-10z" />
+    </group>
+</vector>

@@ -33,7 +33,7 @@ from vcam_desktop.net.obs_plugin_installer import (
     uninstall_obs_plugin,
 )
 from vcam_desktop.ui.i18n import normalize_lang, tr
-from vcam_desktop.ui.icons import icon_size, load_icon
+from vcam_desktop.ui.icons import icon_size, load_app_icon, load_icon
 from vcam_desktop.ui.theme import DARK_STYLESHEET, PALETTE, apply_windows_dark_titlebar
 
 
@@ -44,6 +44,7 @@ class ObsPluginDialog(QDialog):
         super().__init__(parent)
         self._lang = normalize_lang(lang)
         self.setWindowTitle(tr("obs_dlg.window_title", self._lang))
+        self.setWindowIcon(load_app_icon())
         self.setModal(True)
         self.setMinimumWidth(600)
         self.resize(640, 500)

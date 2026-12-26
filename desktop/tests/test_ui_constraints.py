@@ -64,3 +64,39 @@ def test_zero_emoji_in_desktop_and_android_sources() -> None:
                     violations.append(f"{file_path.relative_to(REPO_ROOT)}:{idx} -> {match.group(0)!r}")
 
     assert not violations, "Emoji characters are forbidden in UI/source files:\n" + "\n".join(violations)
+
+
+def test_unified_brand_app_icons_present_across_platforms() -> None:
+    """Verify the unified Obsidian Minimal FrameVCam app icon is synced across Linux, Desktop, Windows, macOS, and Android."""
+    master_svg = REPO_ROOT / "packaging" / "linux" / "icons" / "io.github.bumieqwq.FrameVCam.svg"
+    linux_png = REPO_ROOT / "packaging" / "linux" / "icons" / "io.github.bumieqwq.FrameVCam.png"
+    desktop_svg = DESKTOP_ICONS / "app_icon.svg"
+    desktop_png = DESKTOP_ICONS / "app_icon.png"
+    desktop_1024 = DESKTOP_ICONS / "app_icon_1024.png"
+    desktop_ico = DESKTOP_ICONS / "app_icon.ico"
+
+    for p in (master_svg, linux_png, desktop_svg, desktop_png, desktop_1024, desktop_ico):
+        assert p.is_file() and p.stat().st_size > 500, f"Missing or empty brand icon asset: {p}"
+
+    # Desktop SVG must match the Linux master SVG verbatim
+    assert desktop_svg.read_text(encoding="utf-8") == master_svg.read_text(encoding="utf-8")
+    # Windows ICO header magic: 00 00 01 00
+    assert desktop_ico.read_bytes()[:4] == b"\x00\x00\x01\x00"
+
+    # Android Adaptive Icon (API 26+) + legacy API 24-25 vector fallback + manifest wiring
+    android_res = REPO_ROOT / "android" / "app" / "src" / "main" / "res"
+    for rel in (
+        "drawable/ic_launcher_background.xml",
+        "drawable/ic_launcher_foreground.xml",
+        "drawable/ic_launcher_monochrome.xml",
+        "mipmap-anydpi-v26/ic_launcher.xml",
+        "mipmap-anydpi-v26/ic_launcher_round.xml",
+        "mipmap-anydpi/ic_launcher.xml",
+        "mipmap-anydpi/ic_launcher_round.xml",
+    ):
+        p = android_res / rel
+        assert p.is_file(), f"Missing Android brand launcher resource: {p}"
+
+    manifest = (REPO_ROOT / "android" / "app" / "src" / "main" / "AndroidManifest.xml").read_text(encoding="utf-8")
+    assert 'android:icon="@mipmap/ic_launcher"' in manifest
+    assert 'android:roundIcon="@mipmap/ic_launcher_round"' in manifest

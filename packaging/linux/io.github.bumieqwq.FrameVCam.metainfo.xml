@@ -35,4 +35,11 @@
   <provides>
     <binary>framevcam</binary>
   </provides>
+  <releases>
+    <release version="0.13.0" date="2026-12-26">
+      <description>
+        <p>Full Linux multi-distro support (.deb, .rpm, FUSE3 AppImage, Arch PKGBUILD, Flatpak, source tarball), rootless PipeWire virtual camera, OBS Studio 32.1 plugin support, unified Obsidian Minimal brand icon, and independent non-modal QR dialog.</p>
+      </description>
+    </release>
+  </releases>
 </component>

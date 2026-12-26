@@ -1,6 +1,6 @@
 # Maintainer: FrameVCam Contributors <https://github.com/bumieqwq/FrameVCam>
 pkgname=framevcam
-pkgver=0.12.1
+pkgver=0.13.0
 pkgrel=1
 pkgdesc="Open-source Android-to-PC virtual webcam with live crop and native Rust OBS plugin"
 arch=('x86_64')
