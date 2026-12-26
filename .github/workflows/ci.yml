@@ -3,33 +3,125 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - "assets/**"
+      - ".github/workflows/release.yml"
+      - "packaging/flatpak/**"
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - "assets/**"
+      - ".github/workflows/release.yml"
+      - "packaging/flatpak/**"
   workflow_dispatch:
+    inputs:
+      platform:
+        description: "Target platform(s) to test"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - windows
+          - macos
+          - linux
+          - android
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Detect Affected Platforms
+    runs-on: ubuntu-latest
+    outputs:
+      desktop_matrix: ${{ steps.filter.outputs.desktop_matrix }}
+      has_desktop: ${{ steps.filter.outputs.has_desktop }}
+      run_android: ${{ steps.filter.outputs.run_android }}
+    steps:
+      - name: Checkout repository (shallow history for path diff)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute affected platform matrix
+        id: filter
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json, os, re, subprocess
+
+          event = os.environ.get("GITHUB_EVENT_NAME", "")
+          dispatch_plat = os.environ.get("DISPATCH_PLATFORM", "all")
+
+          run_win = run_mac = run_lin = run_and = False
+          if event == "workflow_dispatch":
+              run_win = dispatch_plat in ("all", "windows")
+              run_mac = dispatch_plat in ("all", "macos")
+              run_lin = dispatch_plat in ("all", "linux")
+              run_and = dispatch_plat in ("all", "android")
+          else:
+              base = os.environ.get("DIFF_BASE", "").strip()
+              head = os.environ.get("GITHUB_SHA", "HEAD").strip() or "HEAD"
+              changed = []
+              if base and not set(base) <= {"0"}:
+                  proc = subprocess.run(
+                      ["git", "diff", "--name-only", base, head],
+                      capture_output=True,
+                      text=True,
+                  )
+                  if proc.returncode == 0:
+                      changed = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+              if not changed:
+                  # Fallback (initial push / force-push without reachable base): run full matrix
+                  run_win = run_mac = run_lin = run_and = True
+              else:
+                  for f in changed:
+                      if re.match(r"^(Cargo\.(toml|lock)|\.github/workflows/ci\.yml)$", f):
+                          run_win = run_mac = run_lin = True
+                      if f.startswith("android/"):
+                          run_and = True
+                      if re.match(r"^(desktop/|crates/vcam-(proto|media-native|core-py|obs-plugin|vcam-dshow)/|native/vcam-mf-source/|scripts/(fetch_adb|sync_brand_icons|sync_icons)\.py$)", f):
+                          run_win = True
+                      if re.match(r"^(desktop/|crates/vcam-(proto|media-native|core-py|obs-plugin)/|scripts/(fetch_adb|verify_macos_bundle|sync_brand_icons|sync_icons)\.py$)", f):
+                          run_mac = True
+                      if re.match(r"^(desktop/|crates/vcam-(proto|media-native|core-py|obs-plugin|vcam-pipewire)/|packaging/linux/|scripts/(fetch_adb|build_source_tarball|verify_linux_bundle|sync_brand_icons|sync_icons)\.py$|scripts/build_linux_packages\.sh$)", f):
+                          run_lin = True
+
+          include = []
+          if run_win:
+              include.append({"name": "Windows x64", "os": "windows-latest", "python-version": "3.12", "req-file": "requirements-win.txt"})
+          if run_mac:
+              include.append({"name": "macOS Intel", "os": "macos-15-intel", "python-version": "3.11", "req-file": "requirements-mac12.txt"})
+          if run_lin:
+              include.append({"name": "Linux x64", "os": "ubuntu-24.04", "python-version": "3.12", "req-file": "requirements-linux.txt"})
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"desktop_matrix={json.dumps({'include': include})}\n")
+              fh.write(f"has_desktop={'true' if include else 'false'}\n")
+              fh.write(f"run_android={'true' if run_and else 'false'}\n")
+          print("Affected matrix:", {"desktop": [x["name"] for x in include], "android": run_and})
+          PY
+        env:
+          DISPATCH_PLATFORM: ${{ inputs.platform || 'all' }}
+          DIFF_BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+
   desktop-test:
     name: Desktop Tests (${{ matrix.name }})
+    needs: changes
+    if: ${{ needs.changes.outputs.has_desktop == 'true' }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - name: Windows x64
-            os: windows-latest
-            python-version: "3.12"
-            req-file: requirements-win.txt
-          - name: macOS Intel
-            os: macos-15-intel
-            python-version: "3.11"
-            req-file: requirements-mac12.txt
-          - name: Linux x64
-            os: ubuntu-24.04
-            python-version: "3.12"
-            req-file: requirements-linux.txt
+      matrix: ${{ fromJson(needs.changes.outputs.desktop_matrix) }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -116,6 +208,8 @@ jobs:
 
   android-test:
     name: Android Unit Tests & Build
+    needs: changes
+    if: ${{ needs.changes.outputs.run_android == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
