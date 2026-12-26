@@ -107,7 +107,7 @@ data class CameraCapabilityProfile(
  */
 object CameraCapabilities {
 
-    // All standard 16:9 tiers use 16-byte aligned dimensions for strict SoC encoder compatibility
+    // All standard 16:9 tiers use 16-byte aligned dimensions for strict Snapdragon/MediaTek compatibility
     private val STANDARD_16_9_TIERS = listOf(
         VideoResolution(848, 480, "480p"),
         VideoResolution(1280, 720, "720p"),
@@ -173,7 +173,7 @@ object CameraCapabilities {
             }
         }
 
-        // Probe extended regular-session 60 FPS stream tables when exposed by the device HAL
+        // Probe Qualcomm/OEM Camera2 extended 60 FPS stream tables when exposed by the device HAL
         val streamBasedTable = readVendorIntArray(chars, "org.quic.camera2.streamBasedFPS.info.StreamBasedFPSTable")
         val customHfrTable = readVendorIntArray(chars, "org.quic.camera2.customhfrfps.info.CustomHFRFpsTable")
         val vendorRegularByRes = parseExtendedRegularFpsTables(streamBasedTable, customHfrTable)
@@ -248,7 +248,7 @@ object CameraCapabilities {
     }
 
     /**
-     * Parses extended stream-based FPS tables ([w, h, minFps, maxFps] tuples) and
+     * Parses Qualcomm/OEM extended stream-based FPS tables ([w, h, minFps, maxFps] tuples) and
      * extended HFR tables ([w, h, maxFps, flags] tuples) for regular-session high FPS (e.g. 60 FPS).
      */
     fun parseExtendedRegularFpsTables(
