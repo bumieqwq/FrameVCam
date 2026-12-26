@@ -25,15 +25,15 @@ class ScreenLayoutMathTest {
     )
 
     private val screenProfiles = listOf(
-        // 1. 20:9 Center Punch-Hole Flagship (Xiaomi / Pixel / Galaxy)
+        // 1. 20:9 Center Punch-Hole Flagship (standard 1080x2400)
         DeviceProfile("20:9_center_punchhole", 1080, 2400, 3.0f, InsetsI(top = 114)),
-        // 2. 20:9 High-DPI 1.5K Punch-Hole (Xiaomi / Redmi / OnePlus)
+        // 2. 20:9 High-DPI 1.5K Punch-Hole
         DeviceProfile("20:9_1.5k_punchhole", 1220, 2712, 3.0f, InsetsI(top = 126)),
-        // 3. 21:9 Ultra-Tall Punch-Hole (Sony Xperia / Motorola)
+        // 3. 21:9 Ultra-Tall Punch-Hole
         DeviceProfile("21:9_ultratall_punchhole", 1080, 2520, 3.0f, InsetsI(top = 108)),
-        // 4. 19.5:9 Wide Pill / Dynamic Island Cutout (Xiaomi Civi / Honor)
+        // 4. 19.5:9 Wide Pill / Dynamic Island Cutout
         DeviceProfile("19.5:9_wide_pill", 1080, 2340, 3.0f, InsetsI(top = 132)),
-        // 5. 20:9 Corner Punch-Hole (OPPO / OnePlus)
+        // 5. 20:9 Corner Punch-Hole
         DeviceProfile("20:9_corner_punchhole", 1080, 2400, 3.0f, InsetsI(top = 108)),
         // 6. 18:9 Compact Narrow 360dp Phone
         DeviceProfile("18:9_compact", 720, 1440, 2.0f, InsetsI(top = 56)),
