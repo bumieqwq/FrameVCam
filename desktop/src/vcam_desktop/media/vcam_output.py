@@ -1024,6 +1024,8 @@ class VirtualCamOutput:
         with self._lock:
             self.close()
             pref = (preferred_backend or "auto").strip().lower()
+            if pref == "v4l2":
+                pref = "v4l2loopback"
             if pref == "vcam":
                 return self._open_native_vcam(width, height, fps, use_dshow=True, use_mf=False)
             if pref == "vcam_mf":

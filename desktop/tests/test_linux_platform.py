@@ -376,3 +376,37 @@ def test_gate_l4_live_pipewire_video_source_node_registration() -> None:
     finally:
         pw.close()
 
+
+def test_gate_l4_linux_v4l2_alias_normalizes_to_v4l2loopback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression L-S5: preferred_backend='v4l2' must normalize to pyvirtualcam's 'v4l2loopback' key."""
+    import types
+
+    seen_backends: list[str | None] = []
+
+    class _FakePixelFormat:
+        RGB = "rgb"
+        NV12 = "nv12"
+        UYVY = "uyvy"
+        I420 = "i420"
+
+    class _FakeCamera:
+        def __init__(self, **kwargs) -> None:
+            seen_backends.append(kwargs.get("backend"))
+            self.backend = kwargs.get("backend") or "v4l2loopback"
+            self.device = "/dev/video10"
+
+        def close(self) -> None:
+            pass
+
+    fake_pv = types.SimpleNamespace(PixelFormat=_FakePixelFormat, Camera=_FakeCamera)
+    monkeypatch.setattr("vcam_desktop.media.vcam_output.sys.platform", "linux")
+    monkeypatch.setitem(sys.modules, "pyvirtualcam", fake_pv)
+
+    out = VirtualCamOutput()
+    info = out.open(640, 480, 30, preferred_backend="v4l2", prefer_native_format=False)
+    assert "v4l2loopback" in info.lower()
+    assert seen_backends == ["v4l2loopback"]
+    out.close()
+

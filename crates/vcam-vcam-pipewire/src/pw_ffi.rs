@@ -303,7 +303,22 @@ unsafe extern "C" fn on_process(userdata: *mut c_void) {
             let max_len = d0.maxsize as usize;
             let dst = std::slice::from_raw_parts_mut(d0.data as *mut u8, max_len);
             let copied = if shared.active.load(Ordering::Acquire) {
-                if let Ok(guard) = shared.latest_frame.lock() {
+                // Non-blocking RT lock: send_frame only holds latest_frame for an O(1) Vec header swap (~15ns).
+                let mut guard_opt = None;
+                for _ in 0..4 {
+                    match shared.latest_frame.try_lock() {
+                        Ok(g) => {
+                            guard_opt = Some(g);
+                            break;
+                        }
+                        Err(std::sync::TryLockError::WouldBlock) => std::hint::spin_loop(),
+                        Err(std::sync::TryLockError::Poisoned(p)) => {
+                            guard_opt = Some(p.into_inner());
+                            break;
+                        }
+                    }
+                }
+                if let Some(guard) = guard_opt {
                     if !guard.is_empty() {
                         let n = guard.len().min(max_len);
                         dst[..n].copy_from_slice(&guard[..n]);
@@ -314,7 +329,9 @@ unsafe extern "C" fn on_process(userdata: *mut c_void) {
                         n
                     }
                 } else {
-                    0
+                    let n = shared.standby_frame.len().min(max_len);
+                    dst[..n].copy_from_slice(&shared.standby_frame[..n]);
+                    n
                 }
             } else {
                 let n = shared.standby_frame.len().min(max_len);
@@ -341,6 +358,7 @@ pub struct LinuxPipeWireHandle {
     stream: *mut c_void,
     _events: Box<PwStreamEvents>,
     shared: *mut StreamShared,
+    stage_buf: Vec<u8>,
     closed: bool,
 }
 
@@ -372,7 +390,7 @@ impl LinuxPipeWireHandle {
             node_id: AtomicU32::new(PW_ID_ANY),
             active: AtomicBool::new(false),
             frames_pushed: AtomicU64::new(0),
-            latest_frame: Mutex::new(Vec::new()),
+            latest_frame: Mutex::new(vec![0u8; expected_bytes]),
             standby_frame,
             last_error: Mutex::new(String::new()),
         });
@@ -506,6 +524,7 @@ impl LinuxPipeWireHandle {
             stream,
             _events: events,
             shared: shared_ptr,
+            stage_buf: vec![0u8; expected_bytes],
             closed: false,
         })
     }
@@ -521,10 +540,14 @@ impl LinuxPipeWireHandle {
                 actual: data.len(),
             });
         }
+        // Copy payload into pre-allocated staging buffer OUTSIDE the RT mutex, then swap O(1).
+        if self.stage_buf.len() != shared.expected_bytes {
+            self.stage_buf.resize(shared.expected_bytes, 0);
+        }
+        self.stage_buf.copy_from_slice(&data[..shared.expected_bytes]);
         {
             let mut guard = shared.latest_frame.lock().unwrap_or_else(|e| e.into_inner());
-            guard.clear();
-            guard.extend_from_slice(&data[..shared.expected_bytes]);
+            std::mem::swap(&mut *guard, &mut self.stage_buf);
         }
         shared.active.store(true, Ordering::Release);
 
@@ -619,6 +642,8 @@ impl LinuxPipeWireHandle {
         self.stream = std::ptr::null_mut();
         self.thread_loop = std::ptr::null_mut();
         self.shared = std::ptr::null_mut();
+        self.stage_buf.clear();
+        self.stage_buf.shrink_to_fit();
     }
 }
 
