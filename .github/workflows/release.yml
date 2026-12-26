@@ -413,23 +413,29 @@ jobs:
             -w /work \
             ubuntu:22.04 bash -euxo pipefail -c '
               export DEBIAN_FRONTEND=noninteractive
+              HOST_UID_GID="$(stat -c "%u:%g" /work)"
+              trap "chown -R \"${HOST_UID_GID}\" /work/target /work/desktop/dist /work/desktop/build /work/release-dist /work/desktop/src/vcam_desktop/vendor 2>/dev/null || true" EXIT
               apt-get update -qq
               apt-get install -y -qq --no-install-recommends \
-                ca-certificates curl build-essential pkg-config binutils file \
-                software-properties-common \
+                ca-certificates curl gnupg build-essential pkg-config binutils file \
                 libxcb-cursor0 libegl1 libgl1 libxkbcommon0 libdbus-1-3 libfontconfig1 \
                 libxkbcommon-x11-0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
                 libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 \
                 libwayland-client0 libwayland-egl1
-              add-apt-repository -y ppa:deadsnakes/ppa
+              mkdir -p /etc/apt/keyrings
+              curl -fsSL --retry 3 --retry-delay 2 \
+                "https://keyserver.ubuntu.com/pks/lookup?op=get&search=0xF23C5A6CF475977595C89F51BA6932366A755776" \
+                | gpg --dearmor -o /etc/apt/keyrings/deadsnakes.gpg
+              echo "deb [signed-by=/etc/apt/keyrings/deadsnakes.gpg] https://ppa.launchpadcontent.net/deadsnakes/ppa/ubuntu jammy main" \
+                > /etc/apt/sources.list.d/deadsnakes.list
               apt-get update -qq
-              apt-get install -y -qq python3.12 python3.12-venv python3.12-dev
+              apt-get install -y -qq --no-install-recommends python3.12 python3.12-venv python3.12-dev
               curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
               export PATH="/root/.cargo/bin:${PATH}"
               python3.12 -m venv /tmp/vcam-build-venv
               . /tmp/vcam-build-venv/bin/activate
               pip install --upgrade pip
-              pip install -r desktop/requirements-linux.txt pyinstaller "maturin>=1.7,<2.0"
+              pip install -r desktop/requirements-linux.txt pyinstaller pytest "maturin>=1.7,<2.0"
               pip install --no-deps -e desktop
               VCAM_PYTHON="$(command -v python)" bash scripts/build_linux_packages.sh
             '
