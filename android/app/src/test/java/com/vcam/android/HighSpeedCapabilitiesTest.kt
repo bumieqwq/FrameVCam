@@ -35,7 +35,7 @@ class HighSpeedCapabilitiesTest {
             encoderMaxFpsForSize = encoderMax,
         )
 
-        // [15,30] supports 24 & 30; [30,120] unlocks 120 (must NOT falsely support 90!)
+        // [15,30] supports 24 & 30; [30,120] enables 120 (must NOT falsely enable 90!)
         assertEquals(listOf(24, 30, 60, 120, 240), map["1280x720"])
         assertEquals(listOf(24, 30, 60, 120), map["1920x1080"])
         assertEquals(listOf(24, 30, 60), map["3840x2160"])
