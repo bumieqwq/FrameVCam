@@ -1170,6 +1170,7 @@ impl PyPipeWireVirtualCam {
     #[new]
     #[pyo3(signature = (width = 1280, height = 720, fps = 30, pixel_format = "nv12", device_name = "FrameVCam"))]
     fn new(
+        py: Python<'_>,
         width: u32,
         height: u32,
         fps: u32,
@@ -1177,7 +1178,9 @@ impl PyPipeWireVirtualCam {
         device_name: &str,
     ) -> PyResult<Self> {
         let fmt = PipeWireVideoFormat::parse(pixel_format);
-        let cam = PipeWireVirtualCam::open(device_name, width, height, fps, fmt)
+        let name_owned = device_name.to_string();
+        let cam = py
+            .detach(move || PipeWireVirtualCam::open(&name_owned, width, height, fps, fmt))
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         Ok(Self {
             inner: Mutex::new(cam),
@@ -1195,8 +1198,8 @@ impl PyPipeWireVirtualCam {
     }
 
     #[getter]
-    fn node_id(&self) -> Option<u32> {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).node_id()
+    fn node_id(&self, py: Python<'_>) -> Option<u32> {
+        py.detach(|| self.inner.lock().unwrap_or_else(|e| e.into_inner()).node_id())
     }
 
     #[getter]
@@ -1227,13 +1230,23 @@ impl PyPipeWireVirtualCam {
         .map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
 
-    fn set_inactive(&self) {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).set_inactive();
+    fn set_inactive(&self, py: Python<'_>) {
+        py.detach(|| {
+            self.inner.lock().unwrap_or_else(|e| e.into_inner()).set_inactive();
+        });
     }
 
-    fn close(&self) {
-        self.inner.lock().unwrap_or_else(|e| e.into_inner()).close();
+    fn close(&self, py: Python<'_>) {
+        py.detach(|| {
+            self.inner.lock().unwrap_or_else(|e| e.into_inner()).close();
+        });
     }
+}
+
+/// Remove a POSIX named shared memory segment (`/dev/shm/<name>`); no-op on Windows.
+#[pyfunction]
+fn rust_unlink_shm(name: &str) -> PyResult<()> {
+    vcam_proto::shm::unlink_shm(name).map_err(|e| PyRuntimeError::new_err(e.to_string()))
 }
 
 /// Probe whether Linux PipeWire user-space virtual camera (`libpipewire-0.3` + `pipewire-0`) is active.
@@ -1318,6 +1331,7 @@ fn vcam_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rust_transform_nv12_to_vcam, m)?)?;
     m.add_function(wrap_pyfunction!(win11_mf_vcam_supported, m)?)?;
     m.add_function(wrap_pyfunction!(pipewire_vcam_supported, m)?)?;
+    m.add_function(wrap_pyfunction!(rust_unlink_shm, m)?)?;
     m.add_function(wrap_pyfunction!(rust_core_info, m)?)?;
     Ok(())
 }

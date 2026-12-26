@@ -25,8 +25,8 @@ pub const OBS_SOURCE_DO_NOT_DUPLICATE: u32 = 1 << 7;
 // Source type enum from libobs/obs-source.h
 pub const OBS_SOURCE_TYPE_INPUT: c_int = 0;
 
-// Icon type enum from libobs/obs-source.h (OBS_ICON_TYPE_CAMERA = 8)
-pub const OBS_ICON_TYPE_CAMERA: c_int = 8;
+// Icon type enum from libobs/obs-source.h (0=UNKNOWN .. 8=GAME_CAPTURE, 9=CAMERA)
+pub const OBS_ICON_TYPE_CAMERA: c_int = 9;
 
 // Text property type (OBS_TEXT_DEFAULT = 0)
 pub const OBS_TEXT_DEFAULT: c_int = 0;
@@ -279,38 +279,73 @@ mod dyn_resolve {
     #[cfg(not(target_os = "macos"))]
     const RTLD_DEFAULT: *mut c_void = std::ptr::null_mut();
 
+    const RTLD_LAZY: c_int = 1;
+    #[cfg(target_os = "macos")]
+    const RTLD_NOLOAD: c_int = 0x10;
+    #[cfg(not(target_os = "macos"))]
+    const RTLD_NOLOAD: c_int = 0x04;
+
     extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlclose(handle: *mut c_void) -> c_int;
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *const c_void;
+    }
+
+    unsafe fn resolve_from_handle(handle: *mut c_void) -> Option<ObsApi> {
+        let sym = |name: &str| -> *const c_void {
+            let c = CString::new(name).unwrap();
+            dlsym(handle, c.as_ptr())
+        };
+        let reg = sym("obs_register_source_s");
+        let out = sym("obs_source_output_video");
+        if reg.is_null() || out.is_null() {
+            return None;
+        }
+        let opt_ptr = |p: *const c_void| if p.is_null() { None } else { Some(p) };
+        Some(ObsApi {
+            obs_register_source_s: std::mem::transmute(reg),
+            obs_source_output_video: std::mem::transmute(out),
+            obs_properties_create: opt_ptr(sym("obs_properties_create"))
+                .map(|p| std::mem::transmute(p)),
+            obs_properties_add_text: opt_ptr(sym("obs_properties_add_text"))
+                .map(|p| std::mem::transmute(p)),
+            obs_data_get_string: opt_ptr(sym("obs_data_get_string"))
+                .map(|p| std::mem::transmute(p)),
+            obs_data_set_default_string: opt_ptr(sym("obs_data_set_default_string"))
+                .map(|p| std::mem::transmute(p)),
+            video_format_get_parameters_for_format: opt_ptr(sym(
+                "video_format_get_parameters_for_format",
+            ))
+            .map(|p| std::mem::transmute(p)),
+        })
     }
 
     pub fn resolve_host_api() -> Option<ObsApi> {
         unsafe {
-            let sym = |name: &str| -> *const c_void {
-                let c = CString::new(name).unwrap();
-                dlsym(RTLD_DEFAULT, c.as_ptr())
-            };
-            let reg = sym("obs_register_source_s");
-            let out = sym("obs_source_output_video");
-            if reg.is_null() || out.is_null() {
-                return None;
+            if let Some(api) = resolve_from_handle(RTLD_DEFAULT) {
+                return Some(api);
             }
-            let opt_ptr = |p: *const c_void| if p.is_null() { None } else { Some(p) };
-            Some(ObsApi {
-                obs_register_source_s: std::mem::transmute(reg),
-                obs_source_output_video: std::mem::transmute(out),
-                obs_properties_create: opt_ptr(sym("obs_properties_create"))
-                    .map(|p| std::mem::transmute(p)),
-                obs_properties_add_text: opt_ptr(sym("obs_properties_add_text"))
-                    .map(|p| std::mem::transmute(p)),
-                obs_data_get_string: opt_ptr(sym("obs_data_get_string"))
-                    .map(|p| std::mem::transmute(p)),
-                obs_data_set_default_string: opt_ptr(sym("obs_data_set_default_string"))
-                    .map(|p| std::mem::transmute(p)),
-                video_format_get_parameters_for_format: opt_ptr(sym(
-                    "video_format_get_parameters_for_format",
-                ))
-                .map(|p| std::mem::transmute(p)),
-            })
+            // Fallback when host OBS loaded libobs with RTLD_LOCAL (observed on some Linux packages)
+            #[cfg(target_os = "macos")]
+            let candidates: &[&str] = &["libobs.0.dylib", "libobs.framework/libobs"];
+            #[cfg(not(target_os = "macos"))]
+            let candidates: &[&str] = &["libobs.so.0", "libobs.so"];
+            for lib_name in candidates {
+                let Ok(c_name) = CString::new(*lib_name) else {
+                    continue;
+                };
+                let h = dlopen(c_name.as_ptr(), RTLD_LAZY | RTLD_NOLOAD);
+                if h.is_null() {
+                    continue;
+                }
+                let resolved = resolve_from_handle(h);
+                // Keep refcount balanced; host OBS keeps libobs resident for process lifetime.
+                dlclose(h);
+                if resolved.is_some() {
+                    return resolved;
+                }
+            }
+            None
         }
     }
 }

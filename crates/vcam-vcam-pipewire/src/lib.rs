@@ -231,4 +231,53 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    #[ignore = "stress test; run locally with `cargo test -p vcam-vcam-pipewire -- --ignored`"]
+    fn gate_l4_pipewire_multires_lifecycle_and_concurrency_storm() {
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(!is_pipewire_runtime_available());
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if !is_pipewire_runtime_available() {
+                return;
+            }
+            let modes: &[(u32, u32, u32, PipeWireVideoFormat)] = &[
+                (640, 480, 30, PipeWireVideoFormat::Nv12),
+                (1280, 720, 60, PipeWireVideoFormat::Nv12),
+                (1920, 1080, 60, PipeWireVideoFormat::Nv12),
+                (3840, 2160, 60, PipeWireVideoFormat::Nv12),
+                (1080, 1920, 60, PipeWireVideoFormat::Nv12),
+            ];
+            let payloads: Vec<Vec<u8>> = modes
+                .iter()
+                .enumerate()
+                .map(|(idx, &(w, h, _, fmt))| vec![((idx * 41 + 29) & 0xFF) as u8; fmt.frame_bytes(w, h)])
+                .collect();
+
+            for cycle in 0..40usize {
+                let m = cycle % modes.len();
+                let (w, h, fps, fmt) = modes[m];
+                let mut cam = PipeWireVirtualCam::open("FrameVCam-Storm", w, h, fps, fmt)
+                    .expect("storm open PipeWire cam");
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                while cam.node_id().is_none() && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                assert!(cam.node_id().is_some(), "cycle {cycle}: PipeWire node_id never assigned");
+                for _ in 0..10 {
+                    cam.send_frame(&payloads[m]).expect("storm send_frame");
+                }
+                cam.set_inactive();
+                cam.close();
+                // Double-close must be idempotent and safe
+                cam.close();
+                assert_eq!(cam.state_name(), "closed");
+                assert!(cam.node_id().is_none());
+            }
+        }
+    }
 }

@@ -665,6 +665,7 @@ mod os_shm {
     #[cfg_attr(target_os = "linux", link(name = "rt"))]
     extern "C" {
         fn shm_open(name: *const c_char, oflag: c_int, ...) -> c_int;
+        fn shm_unlink(name: *const c_char) -> c_int;
     }
 
     extern "C" {
@@ -678,8 +679,21 @@ mod os_shm {
             offset: i64,
         ) -> *mut c_void;
         fn munmap(addr: *mut c_void, length: usize) -> c_int;
-        fn close(fd: c_int) -> c_int;
         fn kill(pid: c_int, sig: c_int) -> c_int;
+    }
+
+    pub fn unlink_shm(name: &str) -> io::Result<()> {
+        let cname = to_posix_name(name)?;
+        let rc = unsafe { shm_unlink(cname.as_ptr()) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            Ok(())
+        } else {
+            Err(err)
+        }
     }
 
     pub fn is_process_alive(pid: u32) -> bool {
@@ -721,40 +735,56 @@ mod os_shm {
 
     impl ShmMapping {
         pub fn create_or_open(name: &str, len: usize) -> io::Result<Self> {
+            use std::os::unix::io::{AsRawFd, FromRawFd};
             let cname = to_posix_name(name)?;
             // Create exclusively first so ftruncate runs only once (macOS returns EINVAL on repeated ftruncate)
-            let mut fd = unsafe { shm_open(cname.as_ptr(), O_CREAT | O_EXCL | O_RDWR, 0o600u32) };
-            if fd >= 0 {
-                if unsafe { ftruncate(fd, len as i64) } != 0 {
+            let raw_fd = unsafe { shm_open(cname.as_ptr(), O_CREAT | O_EXCL | O_RDWR, 0o600u32) };
+            let file = if raw_fd >= 0 {
+                let f = unsafe { std::fs::File::from_raw_fd(raw_fd) };
+                if unsafe { ftruncate(f.as_raw_fd(), len as i64) } != 0 {
                     let err = io::Error::last_os_error();
+                    drop(f);
+                    // Clean up 0-byte segment so subsequent openers never encounter an undersized file
                     unsafe {
-                        close(fd);
+                        shm_unlink(cname.as_ptr());
                     }
                     return Err(err);
                 }
+                f
             } else {
                 let err = io::Error::last_os_error();
                 if err.kind() != io::ErrorKind::AlreadyExists {
                     return Err(err);
                 }
-                fd = unsafe { shm_open(cname.as_ptr(), O_RDWR, 0u32) };
-                if fd < 0 {
+                let existing_fd = unsafe { shm_open(cname.as_ptr(), O_RDWR, 0u32) };
+                if existing_fd < 0 {
                     return Err(io::Error::last_os_error());
                 }
-            }
+                let f = unsafe { std::fs::File::from_raw_fd(existing_fd) };
+                // Guard against SIGBUS if an older or interrupted process left an undersized segment
+                if f.metadata()?.len() < len as u64 {
+                    if unsafe { ftruncate(f.as_raw_fd(), len as i64) } != 0
+                        || f.metadata()?.len() < len as u64
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "Existing POSIX SHM object smaller than SHM_TOTAL_BYTES",
+                        ));
+                    }
+                }
+                f
+            };
             let view = unsafe {
                 mmap(
                     std::ptr::null_mut(),
                     len,
                     PROT_READ | PROT_WRITE,
                     MAP_SHARED,
-                    fd,
+                    file.as_raw_fd(),
                     0,
                 )
             };
-            unsafe {
-                close(fd);
-            }
+            drop(file);
             if view == MAP_FAILED || view.is_null() {
                 return Err(io::Error::last_os_error());
             }
@@ -765,15 +795,31 @@ mod os_shm {
         }
 
         pub fn open_readonly(name: &str, len: usize) -> io::Result<Self> {
+            use std::os::unix::io::{AsRawFd, FromRawFd};
             let cname = to_posix_name(name)?;
             let fd = unsafe { shm_open(cname.as_ptr(), O_RDONLY, 0u32) };
             if fd < 0 {
                 return Err(io::Error::last_os_error());
             }
-            let view = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ, MAP_SHARED, fd, 0) };
-            unsafe {
-                close(fd);
+            let file = unsafe { std::fs::File::from_raw_fd(fd) };
+            // Validate size before mmap so readers never SIGBUS on a half-created or truncated segment
+            if file.metadata()?.len() < len as u64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "POSIX SHM object smaller than SHM_TOTAL_BYTES",
+                ));
             }
+            let view = unsafe {
+                mmap(
+                    std::ptr::null_mut(),
+                    len,
+                    PROT_READ,
+                    MAP_SHARED,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            drop(file);
             if view == MAP_FAILED || view.is_null() {
                 return Err(io::Error::last_os_error());
             }
@@ -784,10 +830,18 @@ mod os_shm {
         }
 
         pub fn open_readwrite(name: &str, len: usize) -> io::Result<Self> {
+            use std::os::unix::io::{AsRawFd, FromRawFd};
             let cname = to_posix_name(name)?;
             let fd = unsafe { shm_open(cname.as_ptr(), O_RDWR, 0u32) };
             if fd < 0 {
                 return Err(io::Error::last_os_error());
+            }
+            let file = unsafe { std::fs::File::from_raw_fd(fd) };
+            if file.metadata()?.len() < len as u64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "POSIX SHM object smaller than SHM_TOTAL_BYTES",
+                ));
             }
             let view = unsafe {
                 mmap(
@@ -795,13 +849,11 @@ mod os_shm {
                     len,
                     PROT_READ | PROT_WRITE,
                     MAP_SHARED,
-                    fd,
+                    file.as_raw_fd(),
                     0,
                 )
             };
-            unsafe {
-                close(fd);
-            }
+            drop(file);
             if view == MAP_FAILED || view.is_null() {
                 return Err(io::Error::last_os_error());
             }
@@ -895,6 +947,19 @@ mod os_shm {
                 munmap(self.ptr.as_ptr() as *mut c_void, self.len);
             }
         }
+    }
+}
+
+/// Remove a named shared memory object on POSIX (`/dev/shm/<name>`); no-op on Windows.
+pub fn unlink_shm(name: &str) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        os_shm::unlink_shm(name)
+    }
+    #[cfg(windows)]
+    {
+        let _ = name;
+        Ok(())
     }
 }
 
@@ -1646,6 +1711,52 @@ mod tests {
         for h in handles {
             total_ok += h.join().expect("reader thread panicked");
         }
+        drop(writer);
+        let _ = unlink_shm(&name);
         assert!(total_ok >= 40, "expected >=40 tear-free reads across 8 readers, got {total_ok}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shm_posix_undersized_segment_rejected_without_sigbus() {
+        use std::ffi::CString;
+        let name = format!("VCamTrunc_{}", std::process::id());
+        let _ = unlink_shm(&name);
+        let cname = CString::new(format!("/{name}")).unwrap();
+        #[cfg_attr(target_os = "linux", link(name = "rt"))]
+        extern "C" {
+            fn shm_open(name: *const std::ffi::c_char, oflag: std::ffi::c_int, ...) -> std::ffi::c_int;
+            fn close(fd: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        #[cfg(target_os = "macos")]
+        let oflag = 0x0200 | 0x0800 | 2;
+        #[cfg(not(target_os = "macos"))]
+        let oflag = 0x0040 | 0x0080 | 2;
+        let fd = unsafe { shm_open(cname.as_ptr(), oflag, 0o600u32) };
+        assert!(fd >= 0, "failed to create 0-byte test shm");
+        unsafe { close(fd) };
+
+        // Reader MUST cleanly return UnexpectedEof instead of mapping & triggering SIGBUS
+        let err = ShmVideoReader::open(&name).err().expect("0-byte shm must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+
+        // Writer reopening undersized segment expands it safely and lets reader attach
+        let mut writer = ShmVideoWriter::create_or_open(&name).expect("writer expands undersized shm");
+        let reader = ShmVideoReader::open(&name).expect("reader opens expanded shm");
+        let payload = vec![0x3Cu8; ShmPixelFormat::Nv12.expected_bytes(320, 240)];
+        let seq = writer
+            .write_frame(&payload, 320, 240, 30, 1, ShmPixelFormat::Nv12, 0, false, 1234)
+            .expect("write after expand");
+        let mut out = Vec::new();
+        match reader.try_read_latest(0, &mut out) {
+            ShmReadOutcome::Frame(meta) => {
+                assert_eq!(meta.seq, seq);
+                assert_eq!(out[0], 0x3C);
+            }
+            other => panic!("expected frame after writer expansion, got {:?}", other),
+        }
+        drop(reader);
+        drop(writer);
+        let _ = unlink_shm(&name);
     }
 }
