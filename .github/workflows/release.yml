@@ -132,6 +132,7 @@ jobs:
         run: |
           pyinstaller --noconfirm --clean --onedir --windowed `
             --name VCamDesktop `
+            --icon "src\vcam_desktop\assets\icons\app_icon.ico" `
             --paths src `
             --add-data "src\vcam_desktop\assets\icons;vcam_desktop\assets\icons" `
             --add-binary "src\vcam_desktop\vendor\adb\adb.exe;vcam_desktop\vendor\adb" `
@@ -266,8 +267,21 @@ jobs:
           VERSION="${{ steps.meta.outputs.tag }}"
           SHORT_VERSION="${VERSION#v}"
 
+          # Generate Apple-native Retina .icns from master 1024px brand PNG
+          ICONSET_DIR="build/FrameVCam.iconset"
+          rm -rf "$ICONSET_DIR" build/FrameVCam.icns
+          mkdir -p "$ICONSET_DIR"
+          SRC_PNG="src/vcam_desktop/assets/icons/app_icon_1024.png"
+          for sz in 16 32 128 256 512; do
+            sips -z "$sz" "$sz" "$SRC_PNG" --out "${ICONSET_DIR}/icon_${sz}x${sz}.png" >/dev/null
+            sz2=$((sz * 2))
+            sips -z "$sz2" "$sz2" "$SRC_PNG" --out "${ICONSET_DIR}/icon_${sz}x${sz}@2x.png" >/dev/null
+          done
+          iconutil -c icns "$ICONSET_DIR" -o build/FrameVCam.icns
+
           pyinstaller --noconfirm --clean --onedir --windowed \
             --name VCamDesktop \
+            --icon build/FrameVCam.icns \
             --osx-bundle-identifier com.vcam.desktop \
             --paths src \
             --add-data "src/vcam_desktop/assets/icons:vcam_desktop/assets/icons" \

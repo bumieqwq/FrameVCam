@@ -2,7 +2,7 @@
 
 English | [简体中文](README.md)
 
-An open-source, no-watermark Android virtual webcam for **Windows 10/11**, **macOS 12.7+ Intel**, and **Linux (Ubuntu / Fedora / Arch / AppImage / Flatpak / source tarball)** — a free DroidCam / Iriun alternative with **USB & Wi-Fi**, **up to 4K60 / 1080p120**, **live ROI cropping**, **standalone Windows drivers & rootless Linux PipeWire virtual camera**, and a **low-latency Rust OBS Studio plugin**.
+An open-source, no-watermark Android virtual webcam for **Windows 10/11**, **macOS 12.7+ Intel**, and **major Linux distributions** — a free DroidCam / Iriun alternative with **USB & Wi-Fi**, **up to 4K60 / 1080p120**, **live ROI cropping**, **standalone Windows drivers & rootless Linux PipeWire virtual camera**, and a **low-latency Rust OBS Studio plugin**.
 
 [![CI](https://github.com/bumieqwq/FrameVCam/actions/workflows/ci.yml/badge.svg)](https://github.com/bumieqwq/FrameVCam/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/bumieqwq/FrameVCam)](https://github.com/bumieqwq/FrameVCam/releases)
@@ -77,7 +77,7 @@ Because FrameVCam is maintained independently with a limited set of test devices
 ## Requirements
 
 - **Phone**: Android 7.0 or newer.
-- **Computer**: Windows 10/11 (x64), macOS 12.7+ (Intel x86_64), or Linux (x86_64: Ubuntu 22.04+ / Debian 12+ / Fedora 41+ / Arch Linux).
+- **Computer**: Windows 10/11 (x64), macOS 12.7+ (Intel x86_64), or major Linux distributions (x86_64).
 - **Virtual Camera**:
   - **Windows**: Use the built-in one-click **FrameVCam** driver.
   - **Linux**: Built-in **PipeWire Native** virtual camera (zero root, Secure-Boot & Flatpak safe, works directly with Firefox, Chrome, and OBS 30+) plus **`v4l2loopback`** fallback for legacy V4L2-only apps.
@@ -104,7 +104,7 @@ Because FrameVCam is maintained independently with a limited set of test devices
 ## Verify Release Artifacts
 
 ```bash
-gh attestation verify vcam-desktop-windows-x64-v0.11.2.zip --repo bumieqwq/FrameVCam
+gh attestation verify vcam-desktop-windows-x64-v0.13.0.zip --repo bumieqwq/FrameVCam
 ```
 
 ## Build from Source
