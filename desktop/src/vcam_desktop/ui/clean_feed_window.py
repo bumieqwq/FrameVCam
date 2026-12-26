@@ -8,8 +8,8 @@ from PySide6.QtGui import QCloseEvent, QColor, QImage, QMouseEvent, QPainter
 from PySide6.QtWidgets import QWidget
 
 from vcam_desktop.ui.i18n import normalize_lang, tr
-from vcam_desktop.ui.icons import load_icon
-from vcam_desktop.ui.theme import PALETTE, apply_windows_dark_titlebar
+from vcam_desktop.ui.icons import load_app_icon
+from vcam_desktop.ui.theme import apply_windows_dark_titlebar
 
 
 class CleanFeedWindow(QWidget):
@@ -24,7 +24,7 @@ class CleanFeedWindow(QWidget):
         super().__init__(parent)
         self._lang = normalize_lang(lang)
         self.setWindowTitle(tr("clean_feed.window_title", self._lang))
-        self.setWindowIcon(load_icon("videocam-outline", PALETTE["accent"], 24))
+        self.setWindowIcon(load_app_icon())
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent, True)
         self.setMinimumSize(320, 180)
         self.resize(max(320, min(1280, width)), max(180, min(720, height)))

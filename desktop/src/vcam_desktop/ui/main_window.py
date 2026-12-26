@@ -87,7 +87,7 @@ from vcam_desktop.ui.i18n import (
     normalize_lang,
     tr,
 )
-from vcam_desktop.ui.icons import load_icon
+from vcam_desktop.ui.icons import load_app_icon, load_icon
 from vcam_desktop.ui.obs_plugin_dialog import ObsPluginDialog
 from vcam_desktop.ui.panels import (
     AdvancedPanel,
@@ -189,7 +189,7 @@ class MainWindow(QMainWindow):
         self._vcam_dev_info = ""
 
         self.setWindowTitle(tr("app.window_title", self._lang))
-        self.setWindowIcon(load_icon("videocam-outline", PALETTE["accent"], 24))
+        self.setWindowIcon(load_app_icon())
         self.setMinimumSize(960, 620)
         self.resize(1240, 760)
         self.setStyleSheet(DARK_STYLESHEET)

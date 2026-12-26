@@ -15,6 +15,7 @@ from vcam_desktop.debug_telemetry import TelemetryRecorder, env_flag, setup_debu
 from vcam_desktop.media.codec_probe import probe_desktop_codecs
 from vcam_desktop.net.usb_adb import find_adb_binary
 from vcam_desktop.rust_bridge import get_rust_core, rust_enabled
+from vcam_desktop.ui.icons import load_app_icon
 from vcam_desktop.ui.main_window import MainWindow
 from vcam_desktop.ui.theme import apply_studio_theme
 
@@ -63,11 +64,20 @@ def main() -> int:
             recorder.path if recorder is not None else None,
         )
 
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("io.github.bumieqwq.FrameVCam")
+        except Exception:
+            pass
+
     app = QApplication(sys.argv)
     app.setApplicationName("FrameVCam")
     app.setOrganizationName("FrameVCam")
     if sys.platform.startswith("linux"):
         app.setDesktopFileName("io.github.bumieqwq.FrameVCam")
+    app.setWindowIcon(load_app_icon())
     apply_studio_theme(app)
 
     window = MainWindow(telemetry_recorder=recorder)

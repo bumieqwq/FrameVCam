@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 from vcam_desktop.net import NetworkInterface, get_network_interfaces
 from vcam_desktop.protocol import build_connect_uri
 from vcam_desktop.ui.i18n import normalize_lang, tr
-from vcam_desktop.ui.icons import icon_size, load_icon
+from vcam_desktop.ui.icons import icon_size, load_app_icon, load_icon
 from vcam_desktop.ui.theme import DARK_STYLESHEET, PALETTE, apply_windows_dark_titlebar
 from vcam_desktop.ui.widgets import repolish
 
@@ -59,10 +59,10 @@ class QrConnectDialog(QDialog):
         self.setWindowModality(Qt.WindowModality.NonModal)
         self.setFixedWidth(400)
         self.setStyleSheet(DARK_STYLESHEET)
-        if parent is not None and hasattr(parent, "windowIcon"):
-            icon = parent.windowIcon()
-            if not icon.isNull():
-                self.setWindowIcon(icon)
+        if parent is not None and hasattr(parent, "windowIcon") and not parent.windowIcon().isNull():
+            self.setWindowIcon(parent.windowIcon())
+        else:
+            self.setWindowIcon(load_app_icon())
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(20, 18, 20, 18)

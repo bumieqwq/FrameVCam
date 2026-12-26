@@ -2,7 +2,7 @@
 
 [English](README_EN.md) | 简体中文
 
-开源免费无水印的安卓手机虚拟摄像头，支持 **Windows 10/11**、**macOS 12.7+ Intel** 与 **主流 Linux 发行版（Ubuntu / Fedora / Arch / AppImage / Flatpak / 源码）**、**USB 有线与 Wi-Fi 无线**、**最高 4K60 / 1080p120**、**实时自由裁剪**、**独立虚拟摄像头驱动（含 Linux PipeWire 原生免 Root 节点）** 以及 **OBS 原生低延迟插件**，DroidCam / Iriun 开源替代。
+开源免费无水印的安卓手机虚拟摄像头，支持 **Windows 10/11**、**macOS 12.7+ Intel** 与 **主流 Linux 发行版**、**USB 有线与 Wi-Fi 无线**、**最高 4K60 / 1080p120**、**实时自由裁剪**、**独立虚拟摄像头驱动（含 Linux PipeWire 原生免 Root 节点）** 以及 **OBS 原生低延迟插件**，DroidCam / Iriun 开源替代。
 
 [![CI](https://github.com/bumieqwq/FrameVCam/actions/workflows/ci.yml/badge.svg)](https://github.com/bumieqwq/FrameVCam/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/bumieqwq/FrameVCam)](https://github.com/bumieqwq/FrameVCam/releases)
@@ -77,7 +77,7 @@
 ## 环境要求
 
 - **手机端**：Android 7.0 及以上。
-- **电脑端**：Windows 10/11 (x64)、macOS 12.7+ (Intel x86_64) 或 Linux (x86_64：Ubuntu 22.04+ / Debian 12+ / Fedora 41+ / Arch Linux)。
+- **电脑端**：Windows 10/11 (x64)、macOS 12.7+ (Intel x86_64) 或主流 Linux 发行版 (x86_64)。
 - **虚拟摄像头**：
   - **Windows**：推荐使用内置一键注册的 **FrameVCam** 驱动。
   - **Linux**：支持 **PipeWire 原生虚拟摄像头**（免 Root、免内核模块、兼容 Secure Boot 与 Flatpak，Chrome/Firefox/OBS 30+ 直接识别）以及 **`v4l2loopback`**（兼容老旧仅扫 `/dev/video*` 的应用）。
@@ -104,7 +104,7 @@
 ## 校验构建产物
 
 ```bash
-gh attestation verify vcam-desktop-windows-x64-v0.11.2.zip --repo bumieqwq/FrameVCam
+gh attestation verify vcam-desktop-windows-x64-v0.13.0.zip --repo bumieqwq/FrameVCam
 ```
 
 ## 从源码运行
