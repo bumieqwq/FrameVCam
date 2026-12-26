@@ -908,8 +908,11 @@ class StudioProxyStyle(QProxyStyle):
 
     def __init__(self, base_style: QStyle | str | None = None) -> None:
         if base_style is None:
-            base_style = QStyleFactory.create("Fusion")
-        super().__init__(base_style)
+            # Construct Fusion in C++ by name instead of QStyleFactory.create("Fusion")
+            # to avoid PySide6 6.6 Shiboken QStyle* wrapper aliasing on macOS.
+            super().__init__("Fusion")
+        else:
+            super().__init__(base_style)
 
     def drawPrimitive(self, element, option, painter, widget=None) -> None:
         if element == QStyle.PrimitiveElement.PE_FrameFocusRect:
@@ -938,7 +941,8 @@ def apply_studio_theme(app: QApplication) -> None:
     """Install Obsidian Minimal dark palette, StudioProxyStyle, and stylesheet on QApplication."""
     # Disable legacy Win32 scroll-slide combo animation that clips translucent popup first frames
     app.setEffectEnabled(Qt.UIEffect.UI_AnimateCombo, False)
-    app.setStyle(StudioProxyStyle())
+    if not isinstance(app.style(), StudioProxyStyle):
+        app.setStyle(StudioProxyStyle())
     app.setPalette(build_dark_palette())
     app.setStyleSheet(DARK_STYLESHEET)
 
