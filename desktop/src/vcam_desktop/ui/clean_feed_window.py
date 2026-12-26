@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QWidget
 
 from vcam_desktop.ui.i18n import normalize_lang, tr
 from vcam_desktop.ui.icons import load_app_icon
-from vcam_desktop.ui.theme import apply_windows_dark_titlebar
+from vcam_desktop.ui.theme import PALETTE, apply_windows_dark_titlebar
 
 
 class CleanFeedWindow(QWidget):
