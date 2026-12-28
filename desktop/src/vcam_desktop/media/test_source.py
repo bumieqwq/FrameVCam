@@ -12,6 +12,14 @@ import time
 import numpy as np
 from PIL import Image, ImageDraw
 
+from vcam_desktop.net.security import (
+    PlainSocketChannel,
+    SocketChannel,
+    b64url_decode,
+    b64url_encode,
+    drive_client_tls_handshake,
+    generate_ephemeral_client_identity,
+)
 from vcam_desktop.protocol import (
     DeviceCapabilities,
     FrameParser,
@@ -21,6 +29,7 @@ from vcam_desktop.protocol import (
     encode_rotation_flags,
     pack_frame,
 )
+from vcam_desktop.rust_bridge import get_rust_core
 
 logger = logging.getLogger(__name__)
 
@@ -121,7 +130,7 @@ def _generate_test_frame(
 
 
 class SyntheticH264Streamer:
-    """Encodes animated frames to H.264 Annex-B over VCAM v1 TCP and supports live hot-reconfig."""
+    """Encodes animated frames to H.264 Annex-B over VCAM v1/v2 TCP and supports live hot-reconfig."""
 
     def __init__(
         self,
@@ -133,6 +142,11 @@ class SyntheticH264Streamer:
         bitrate_kbps: int = 6000,
         codec: str = "h264",
         high_motion: bool = True,
+        encrypted: bool = False,
+        expected_server_fingerprint: str | None = None,
+        qr_token: str | None = None,
+        pairing_code: str | None = None,
+        client_identity: tuple[bytes, bytes, bytes, str, str] | None = None,
     ) -> None:
         self._host = host
         self._port = port
@@ -142,6 +156,11 @@ class SyntheticH264Streamer:
         self._bitrate_kbps = bitrate_kbps
         self._codec = "hevc" if codec.lower() in ("hevc", "h265") else "h264"
         self._high_motion = high_motion
+        self._encrypted = encrypted
+        self._expected_server_fp = expected_server_fingerprint
+        self._qr_token = qr_token
+        self._pairing_code = pairing_code
+        self._client_identity = client_identity
         self._rotation = 0
         self._rotation_mode = "auto"
         self._facing = "back"
@@ -247,11 +266,11 @@ class SyntheticH264Streamer:
         codec.open()
         return codec, w, h
 
-    def _reader_loop(self, sock: socket.socket) -> None:
+    def _reader_loop(self, chan: SocketChannel) -> None:
         parser = FrameParser()
         while self._running:
             try:
-                chunk = sock.recv(4096)
+                chunk = chan.recv(4096)
             except TimeoutError:
                 continue
             except OSError:
@@ -300,26 +319,102 @@ class SyntheticH264Streamer:
                     self._zoom = 1.0
                 self._reconfig_needed = True
 
+    def _perform_v2_auth(self, chan: SocketChannel) -> None:
+        tls_sess = getattr(chan, "tls_session", None)
+        if tls_sess is None:
+            raise OSError("Missing TLS session on encrypted channel")
+        rc = get_rust_core()
+        hw_aes = bool(rc.rust_has_hardware_aes()) if rc is not None and hasattr(rc, "rust_has_hardware_aes") else False
+        parser = FrameParser()
+        spake_cli = None
+        if self._qr_token:
+            auth_hello: dict[str, object] = {
+                "mode": "qr",
+                "device": "VCam-TestSource",
+                "hw_aes": hw_aes,
+                "dialed_port": self._port,
+                "qr_token": self._qr_token,
+            }
+        elif self._pairing_code:
+            ekm_auth = bytes(tls_sess.export_auth_ekm())
+            spake_cli = rc.RustSpake2Client(self._pairing_code.encode("utf-8"), ekm_auth)
+            auth_hello = {
+                "mode": "code_spake2",
+                "device": "VCam-TestSource",
+                "hw_aes": hw_aes,
+                "dialed_port": self._port,
+                "pa": b64url_encode(bytes(spake_cli.public_message())),
+            }
+        else:
+            auth_hello = {
+                "mode": "approve",
+                "device": "VCam-TestSource",
+                "hw_aes": hw_aes,
+                "dialed_port": self._port,
+            }
+        chan.sendall(pack_frame(MsgType.AUTH_HELLO, json.dumps(auth_hello, separators=(",", ":")).encode("utf-8")))
+        deadline = time.monotonic() + 5.0
+        while self._running and time.monotonic() < deadline:
+            try:
+                chunk = chan.recv(4096)
+            except TimeoutError:
+                continue
+            if not chunk:
+                raise OSError("Server closed during VCAM v2 auth")
+            for pkt in parser.feed(chunk):
+                if pkt.msg_type == MsgType.AUTH_STEP and spake_cli is not None:
+                    obj = json.loads(pkt.payload.decode("utf-8"))
+                    ca, _k = spake_cli.finish(b64url_decode(str(obj["pb"])), b64url_decode(str(obj["cb"])))
+                    chan.sendall(
+                        pack_frame(
+                            MsgType.AUTH_STEP,
+                            json.dumps({"ca": b64url_encode(bytes(ca))}, separators=(",", ":")).encode("utf-8"),
+                        )
+                    )
+                elif pkt.msg_type == MsgType.AUTH_RESULT:
+                    obj = json.loads(pkt.payload.decode("utf-8"))
+                    st = str(obj.get("status", ""))
+                    if st == "ok":
+                        return
+                    if st == "pending_approval":
+                        continue
+                    raise OSError(f"VCAM v2 auth rejected: {obj.get('reason', st)}")
+        raise OSError("VCAM v2 auth timed out")
+
     def _run(self) -> None:
         import av
 
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        chan: SocketChannel | None = None
         try:
             sock.settimeout(3.0)
             sock.connect((self._host, self._port))
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            sock.settimeout(0.5)
 
-            reader = threading.Thread(target=self._reader_loop, args=(sock,), daemon=True)
+            if self._encrypted:
+                ident = self._client_identity or generate_ephemeral_client_identity("VCam-TestSource")
+                chan = drive_client_tls_handshake(
+                    sock,
+                    ident[0],
+                    ident[1],
+                    expected_server_fingerprint=self._expected_server_fp,
+                )
+                chan.settimeout(0.5)
+                self._perform_v2_auth(chan)
+            else:
+                sock.settimeout(0.5)
+                chan = PlainSocketChannel(sock)
+
+            reader = threading.Thread(target=self._reader_loop, args=(chan,), daemon=True)
             reader.start()
 
-            sock.sendall(pack_frame(MsgType.HELLO, self._build_hello().to_bytes()))
+            chan.sendall(pack_frame(MsgType.HELLO, self._build_hello().to_bytes()))
 
             with self._state_lock:
                 cur_w, cur_h, cur_fps, cur_codec = self._width, self._height, self._fps, self._codec
             codec, enc_w, enc_h = self._open_encoder(av, cur_w, cur_h, cur_fps, cur_codec)
             if codec.extradata:
-                sock.sendall(pack_frame(MsgType.VIDEO_CONFIG, bytes(codec.extradata)))
+                chan.sendall(pack_frame(MsgType.VIDEO_CONFIG, bytes(codec.extradata)))
 
             frame_idx = 0
             last_status = time.monotonic()
@@ -344,9 +439,9 @@ class SyntheticH264Streamer:
 
                 if need_reconfig:
                     codec, enc_w, enc_h = self._open_encoder(av, cur_w, cur_h, cur_fps, cur_codec)
-                    sock.sendall(pack_frame(MsgType.HELLO, self._build_hello().to_bytes()))
+                    chan.sendall(pack_frame(MsgType.HELLO, self._build_hello().to_bytes()))
                     if codec.extradata:
-                        sock.sendall(pack_frame(MsgType.VIDEO_CONFIG, bytes(codec.extradata)))
+                        chan.sendall(pack_frame(MsgType.VIDEO_CONFIG, bytes(codec.extradata)))
                     frame_idx = 0
 
                 t0 = time.monotonic()
@@ -371,7 +466,7 @@ class SyntheticH264Streamer:
                     if not data:
                         continue
                     flags = encode_rotation_flags(cur_rot, keyframe=bool(pkt.is_keyframe))
-                    sock.sendall(pack_frame(MsgType.VIDEO_FRAME, data, flags=flags))
+                    chan.sendall(pack_frame(MsgType.VIDEO_FRAME, data, flags=flags))
 
                 now = time.monotonic()
                 if status_dirty or now - last_status >= 1.5:
@@ -389,7 +484,7 @@ class SyntheticH264Streamer:
                         rtt_ms=8,
                         loss_pct=0.0,
                     )
-                    sock.sendall(pack_frame(MsgType.STATUS, st.to_bytes()))
+                    chan.sendall(pack_frame(MsgType.STATUS, st.to_bytes()))
                     last_status = now
 
                 frame_idx += 1
@@ -401,7 +496,10 @@ class SyntheticH264Streamer:
             logger.warning("Synthetic H.264 streamer stopped: %s", exc)
         finally:
             self._running = False
-            try:
-                sock.close()
-            except OSError:
-                pass
+            if chan is not None:
+                chan.close()
+            else:
+                try:
+                    sock.close()
+                except OSError:
+                    pass

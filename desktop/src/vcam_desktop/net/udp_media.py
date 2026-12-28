@@ -21,6 +21,20 @@ UDP_MAGIC = b"VU"
 UDP_HEADER_FMT = "!2sHIHHHH"
 UDP_HEADER_SIZE = struct.calcsize(UDP_HEADER_FMT)  # 16 bytes
 MAX_UDP_DATAGRAM = 2048
+DEFAULT_MAX_FRAG_PAYLOAD = 1080  # Tunnel-safe MTU (<=1280B over WireGuard/Tailscale/IPv6 + AEAD)
+
+
+def normalize_peer_ip(ip: str) -> str:
+    """Normalize IPv4-mapped IPv6 addresses (`::ffff:192.0.2.1`) and strip IPv6 zone suffixes."""
+    cleaned = str(ip or "").strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    if "%" in cleaned:
+        cleaned = cleaned.split("%", 1)[0]
+    low = cleaned.lower()
+    if low.startswith("::ffff:") and "." in cleaned:
+        return cleaned[7:]
+    return cleaned
 
 
 @dataclass(slots=True)
@@ -54,7 +68,7 @@ def fragment_udp_frame(
     frame_seq: int,
     flags: int,
     payload: bytes,
-    max_frag_payload: int = 1180,
+    max_frag_payload: int = DEFAULT_MAX_FRAG_PAYLOAD,
 ) -> list[bytes]:
     if not payload:
         return []
@@ -136,6 +150,20 @@ class UdpMediaAssembler:
         self._used_rust_raw = False
         if self._rust is not None:
             self._rust.reset(self._session_id)
+
+    def set_max_frame_age(self, age_sec: float) -> None:
+        self._max_age = max(0.040, min(0.250, float(age_sec)))
+
+    def update_rtt_ms(self, rtt_ms: int) -> None:
+        """Dynamically adapt frame reassembly expiry window for LAN vs remote WAN/tunnel RTT."""
+        if rtt_ms <= 0:
+            return
+        adaptive = max(0.060, min(0.220, (float(rtt_ms) / 1000.0) * 2.0 + 0.040))
+        self.set_max_frame_age(adaptive)
+
+    @property
+    def max_frame_age_sec(self) -> float:
+        return self._max_age
 
     @property
     def loss_pct(self) -> float:
@@ -270,15 +298,25 @@ class UdpMediaServer:
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._assembler = UdpMediaAssembler()
+        self._vu2_assembler = None
+        self._vu2_active = False
+        self._vu2_session_id = 0
+        self._vu2_cipher_name = ""
         self._session_id = 0
         self._session_active = False
+        self._expected_peer_ip: str = ""
         self._bound_port = 0
+        self._is_dual_stack = False
 
     @property
     def bound_host(self) -> str:
         if self._sock is not None:
             return str(self._sock.getsockname()[0])
         return ""
+
+    @property
+    def is_dual_stack(self) -> bool:
+        return self._is_dual_stack
 
     @property
     def bound_port(self) -> int:
@@ -289,41 +327,143 @@ class UdpMediaServer:
         return self._running
 
     @property
+    def is_encrypted_vu2(self) -> bool:
+        with self._lock:
+            return self._vu2_active
+
+    @property
+    def vu2_auth_failures(self) -> int:
+        with self._lock:
+            if self._vu2_assembler is not None:
+                return int(self._vu2_assembler.auth_failures)
+            return 0
+
+    @property
     def loss_pct(self) -> float:
         with self._lock:
+            if self._vu2_active and self._vu2_assembler is not None:
+                return float(self._vu2_assembler.compute_loss_pct(time.monotonic()))
             return self._assembler.loss_pct
 
-    def set_session(self, session_id: int) -> None:
+    def update_rtt_ms(self, rtt_ms: int) -> None:
         with self._lock:
+            self._assembler.update_rtt_ms(rtt_ms)
+            if self._vu2_assembler is not None and rtt_ms > 0:
+                adaptive = max(0.060, min(0.220, (float(rtt_ms) / 1000.0) * 2.0 + 0.040))
+                self._vu2_assembler.set_max_frame_age(adaptive)
+
+    def set_session(self, session_id: int, peer_ip: str | None = None) -> None:
+        with self._lock:
+            self._vu2_active = False
+            self._vu2_assembler = None
+            self._vu2_session_id = 0
+            self._vu2_cipher_name = ""
             self._session_id = session_id & 0xFFFF
             self._session_active = self._session_id != 0
+            self._expected_peer_ip = normalize_peer_ip(peer_ip) if peer_ip else ""
             self._assembler.reset(self._session_id)
+
+    def set_vu2_session(
+        self,
+        session_id: int,
+        cipher_name: str,
+        ekm_media44: bytes,
+        peer_ip: str | None = None,
+    ) -> None:
+        rc = get_rust_core()
+        if rc is None or not hasattr(rc, "RustVu2Assembler"):
+            raise RuntimeError("RustVu2Assembler unavailable in vcam_core")
+        asm = rc.RustVu2Assembler(int(session_id), str(cipher_name), bytes(ekm_media44), 0.08, 0.40)
+        with self._lock:
+            self._session_id = 0
+            self._session_active = False
+            self._assembler.reset(0)
+            self._vu2_assembler = asm
+            self._vu2_session_id = int(session_id)
+            self._vu2_cipher_name = str(cipher_name)
+            self._vu2_active = True
+            self._expected_peer_ip = normalize_peer_ip(peer_ip) if peer_ip else ""
 
     def clear_session(self) -> None:
         """Invalidate active UDP media session so trailing post-disconnect datagrams are dropped."""
         with self._lock:
             self._session_id = 0
             self._session_active = False
+            self._vu2_active = False
+            self._vu2_assembler = None
+            self._vu2_session_id = 0
+            self._vu2_cipher_name = ""
+            self._expected_peer_ip = ""
             self._assembler.reset(0)
 
-    def start(self, host: str, port: int) -> int:
-        self.stop()
+    def _open_udp_socket(self, host: str, port: int) -> tuple[socket.socket, bool]:
+        cleaned = host.strip()
+        if cleaned.startswith("[") and cleaned.endswith("]"):
+            cleaned = cleaned[1:-1]
+
+        def _configure_common(s: socket.socket) -> None:
+            # Unicast UDP has no TIME_WAIT state; use SO_EXCLUSIVEADDRUSE on Windows and avoid
+            # SO_REUSEADDR on macOS/BSD so port conflicts fail fast instead of silently sharing ports.
+            if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            try:
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+            except OSError:
+                pass
+
+        if cleaned == "::":
+            try:
+                sock6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+                _configure_common(sock6)
+                sock6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+                sock6.bind(("::", port))
+                return sock6, True
+            except OSError as exc:
+                try:
+                    sock6.close()
+                except Exception:
+                    pass
+                # Re-raise real port-in-use conflicts; only fallback on IPv6 unsupported errors
+                if getattr(exc, "errno", None) in (48, 98, 10048, 10013):
+                    raise
+                sock4 = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                _configure_common(sock4)
+                try:
+                    sock4.bind(("0.0.0.0", port))
+                except OSError:
+                    sock4.close()
+                    raise
+                return sock4, False
+
+        if ":" in cleaned:
+            sock6 = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+            _configure_common(sock6)
+            try:
+                sock6.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            except OSError:
+                pass
+            try:
+                sock6.bind((cleaned, port))
+            except OSError:
+                sock6.close()
+                raise
+            return sock6, False
+
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        # Unicast UDP has no TIME_WAIT state; use SO_EXCLUSIVEADDRUSE on Windows and avoid
-        # SO_REUSEADDR on macOS/BSD so port conflicts fail fast instead of silently sharing ports.
-        if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        _configure_common(sock)
         try:
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
-        except OSError:
-            pass
-        try:
-            sock.bind((host, port))
+            sock.bind((cleaned or "0.0.0.0", port))
         except OSError:
             sock.close()
             raise
+        return sock, False
+
+    def start(self, host: str, port: int) -> int:
+        self.stop()
+        sock, dual = self._open_udp_socket(host, port)
         sock.settimeout(0.4)
         self._sock = sock
+        self._is_dual_stack = dual
         self._bound_port = int(sock.getsockname()[1])
         self._running = True
         self._thread = threading.Thread(target=self._recv_loop, name="vcam-udp-recv", daemon=True)
@@ -343,6 +483,7 @@ class UdpMediaServer:
             self._thread.join(timeout=1.5)
             self._thread = None
         self._bound_port = 0
+        self._is_dual_stack = False
 
     def _recv_loop(self) -> None:
         while self._running and self._sock is not None:
@@ -352,6 +493,40 @@ class UdpMediaServer:
                 continue
             except OSError:
                 break
+
+            sender_ip = normalize_peer_ip(addr[0]) if addr else ""
+
+            # Encrypted VU2 mode strictly rejects plaintext VU packets and verifies AEAD + replay + peer IP
+            with self._lock:
+                vu2_mode = self._vu2_active
+                expected_ip = self._expected_peer_ip
+                vu2_asm = self._vu2_assembler
+
+            if vu2_mode:
+                if vu2_asm is None or len(data) < 36 or data[:2] != b"V2":
+                    continue
+                if expected_ip and sender_ip != expected_ip:
+                    continue
+                # VU2 header bytes 18..20 hold frag_cnt (0 == encrypted PROBE)
+                if data[18] == 0 and data[19] == 0:
+                    with self._lock:
+                        ack = self._vu2_assembler.handle_probe(data) if self._vu2_assembler is not None else None
+                    if ack is not None:
+                        try:
+                            self._sock.sendto(ack, addr)
+                        except OSError:
+                            pass
+                    continue
+                with self._lock:
+                    if not self._vu2_active or self._vu2_assembler is None:
+                        continue
+                    frame_tuple, need_pli = self._vu2_assembler.feed_raw(data, time.monotonic())
+                if frame_tuple is not None and self._on_video_frame is not None:
+                    _seq, payload, rot, kf = frame_tuple
+                    self._on_video_frame(bytes(payload), int(rot), bool(kf))
+                if need_pli and self._on_request_keyframe is not None:
+                    self._on_request_keyframe()
+                continue
 
             if len(data) < UDP_HEADER_SIZE or data[:2] != UDP_MAGIC:
                 continue
@@ -363,7 +538,12 @@ class UdpMediaServer:
                     with self._lock:
                         active = self._session_active
                         expected_sid = self._session_id
-                    if active and dgram.session_id == expected_sid:
+                        expected_ip = self._expected_peer_ip
+                    if (
+                        active
+                        and dgram.session_id == expected_sid
+                        and (not expected_ip or sender_ip == expected_ip)
+                    ):
                         try:
                             self._sock.sendto(data[:UDP_HEADER_SIZE], addr)
                         except OSError:
@@ -372,6 +552,8 @@ class UdpMediaServer:
 
             with self._lock:
                 if not self._session_active:
+                    continue
+                if self._expected_peer_ip and sender_ip != self._expected_peer_ip:
                     continue
                 frame, need_pli = self._assembler.feed_raw(data)
 

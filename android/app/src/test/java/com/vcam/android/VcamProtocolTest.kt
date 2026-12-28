@@ -212,4 +212,28 @@ class VcamProtocolTest {
         assertTrue(H264Encoder.startsWithBytes(idrWithSps, sps))
         assertFalse(H264Encoder.startsWithBytes(idrOnly, sps))
     }
+
+    @Test
+    fun parseConnectTargetSupportsIpv6AndV2SecurityParams() {
+        val ipv6Plain = VcamProtocol.parseConnectTarget("[fd7a:115c:a1e0::10]:9000")
+        assertNotNull(ipv6Plain)
+        assertEquals("fd7a:115c:a1e0::10", ipv6Plain!!.host)
+        assertEquals(9000, ipv6Plain.port)
+        assertEquals(1, ipv6Plain.version)
+
+        assertNull(VcamProtocol.parseConnectTarget("fd7a:115c:a1e0::10"))
+
+        val v2Qr = VcamProtocol.parseConnectTarget(
+            "vcam://connect?v=2&host=fd7a%3A115c%3Aa1e0%3A%3A10&port=9443&fp=FpHash_12345&tok=PairTok_9876",
+        )
+        assertNotNull(v2Qr)
+        assertEquals("fd7a:115c:a1e0::10", v2Qr!!.host)
+        assertEquals(9443, v2Qr.port)
+        assertEquals(2, v2Qr.version)
+        assertEquals("FpHash_12345", v2Qr.fingerprint)
+        assertEquals("PairTok_9876", v2Qr.token)
+
+        assertTrue(StreamClient.isLoopbackHost("::1"))
+        assertTrue(StreamClient.isLoopbackHost("[::1]"))
+    }
 }

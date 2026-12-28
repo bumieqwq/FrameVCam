@@ -88,3 +88,37 @@ def test_udp_media_server_probe_and_frame_delivery():
             cli.close()
     finally:
         srv.stop()
+
+
+def test_udp_peer_ip_filtering_and_rtt_adaptive_window():
+    asm = UdpMediaAssembler(max_frame_age_sec=0.06, pli_cooldown_sec=0.2)
+    asm.update_rtt_ms(10)
+    assert abs(asm.max_frame_age_sec - 0.06) < 1e-6
+    asm.update_rtt_ms(80)
+    assert abs(asm.max_frame_age_sec - 0.20) < 1e-6
+    asm.update_rtt_ms(250)
+    assert abs(asm.max_frame_age_sec - 0.22) < 1e-6
+
+    received = []
+    srv = UdpMediaServer(on_video_frame=lambda d, r, k: received.append(d))
+    port = srv.start("127.0.0.1", 0)
+    # Lock session to a different peer IP (RFC 5737) -> local 127.0.0.1 packets must be dropped
+    srv.set_session(888, peer_ip="192.0.2.99")
+    try:
+        cli = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        cli.settimeout(0.3)
+        try:
+            cli.sendto(pack_udp_probe(888, 1234), ("127.0.0.1", port))
+            try:
+                cli.recvfrom(256)
+                raise AssertionError("Probe from wrong peer IP must not receive ACK")
+            except TimeoutError:
+                pass
+            for pkt in fragment_udp_frame(888, frame_seq=1, flags=0, payload=b"SPOOF" * 20):
+                cli.sendto(pkt, ("127.0.0.1", port))
+            assert received == []
+        finally:
+            cli.close()
+    finally:
+        srv.stop()
+

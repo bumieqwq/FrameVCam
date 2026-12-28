@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
+import ipaddress
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, quote, urlparse
 
 
 @dataclass(slots=True)
@@ -402,29 +403,116 @@ class ControlCommand:
         return cls("reacquire_camera", {})
 
 
-def build_connect_uri(host: str, port: int) -> str:
-    return f"vcam://connect?host={host.strip()}&port={int(port)}"
+@dataclass(slots=True, frozen=True)
+class ConnectUri:
+    """Parsed VCAM connection target supporting IPv4, IPv6, hostnames, and v2 security params."""
+
+    host: str
+    port: int
+    version: int = 1
+    fingerprint: str = ""
+    token: str = ""
 
 
-def parse_connect_uri(raw: str) -> tuple[str, int] | None:
+def is_ipv6_literal(host: str) -> bool:
+    cleaned = host.strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
+    if ":" not in cleaned:
+        return False
+    try:
+        ipaddress.IPv6Address(cleaned)
+        return True
+    except ipaddress.AddressValueError:
+        return False
+
+
+def strip_ipv6_brackets(host: str) -> str:
+    cleaned = host.strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        return cleaned[1:-1].strip()
+    return cleaned
+
+
+def format_host_port(host: str, port: int) -> str:
+    cleaned = strip_ipv6_brackets(host)
+    if ":" in cleaned:
+        return f"[{cleaned}]:{int(port)}"
+    return f"{cleaned}:{int(port)}"
+
+
+def build_connect_uri(
+    host: str,
+    port: int,
+    *,
+    version: int = 1,
+    fingerprint: str = "",
+    token: str = "",
+) -> str:
+    cleaned_host = strip_ipv6_brackets(host)
+    encoded_host = quote(cleaned_host, safe=".:-")
+    p = int(port)
+    if version >= 2 or fingerprint or token:
+        parts = [f"v={max(2, int(version))}", f"host={encoded_host}", f"port={p}"]
+        if fingerprint.strip():
+            parts.append(f"fp={quote(fingerprint.strip(), safe='-_')}")
+        if token.strip():
+            parts.append(f"tok={quote(token.strip(), safe='-_')}")
+        return "vcam://connect?" + "&".join(parts)
+    return f"vcam://connect?host={cleaned_host}&port={p}"
+
+
+def parse_connect_uri_v2(raw: str) -> ConnectUri | None:
     text = raw.strip()
     if not text:
         return None
     if text.startswith("vcam://"):
         parsed = urlparse(text)
         qs = parse_qs(parsed.query)
-        host = (qs.get("host") or [""])[0].strip()
+        host = strip_ipv6_brackets((qs.get("host") or [""])[0])
         port_str = (qs.get("port") or [""])[0].strip()
+        if not host or not port_str.isdigit():
+            return None
+        port = int(port_str)
+        if not (1 <= port <= 65535):
+            return None
+        ver_str = (qs.get("v") or ["1"])[0].strip()
+        version = int(ver_str) if ver_str.isdigit() else 1
+        fp = (qs.get("fp") or [""])[0].strip()
+        tok = (qs.get("tok") or [""])[0].strip()
+        if fp or tok:
+            version = max(version, 2)
+        return ConnectUri(host=host, port=port, version=version, fingerprint=fp, token=tok)
+
+    # Bracketed IPv6 literal: [fd7a:115c:a1e0::1]:9000
+    if text.startswith("["):
+        close_idx = text.find("]")
+        if close_idx <= 1:
+            return None
+        host = text[1:close_idx].strip()
+        rest = text[close_idx + 1 :].strip()
+        if not rest.startswith(":"):
+            return None
+        port_str = rest[1:].strip()
         if host and port_str.isdigit():
             port = int(port_str)
             if 1 <= port <= 65535:
-                return host, port
+                return ConnectUri(host=host, port=port, version=1)
         return None
-    if ":" in text:
-        host, port_str = text.rsplit(":", 1)
+
+    # Reject bare unbracketed IPv6 without port (contains >= 2 colons)
+    if text.count(":") == 1:
+        host, port_str = text.split(":", 1)
         host = host.strip()
         if host and port_str.strip().isdigit():
             port = int(port_str.strip())
             if 1 <= port <= 65535:
-                return host, port
+                return ConnectUri(host=host, port=port, version=1)
     return None
+
+
+def parse_connect_uri(raw: str) -> tuple[str, int] | None:
+    parsed = parse_connect_uri_v2(raw)
+    if parsed is None:
+        return None
+    return parsed.host, parsed.port

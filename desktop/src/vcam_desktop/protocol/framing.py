@@ -28,6 +28,9 @@ class MsgType(IntEnum):
     HEARTBEAT = 0x04
     CONTROL = 0x05
     STATUS = 0x06
+    AUTH_HELLO = 0x07
+    AUTH_STEP = 0x08
+    AUTH_RESULT = 0x09
 
 
 def encode_rotation_flags(rotation_deg: int, keyframe: bool = False) -> int:

@@ -36,8 +36,9 @@ An open-source, no-watermark Android virtual webcam for **Windows 10/11**, **mac
   - Drag to crop in real time, switch between match-input and match-output crop modes, rotate in 90° steps, mirror virtual camera output horizontally, customize output resolution and FPS, toggle Theater Mode (`F`), and hot-switch Chinese/English live.
 - **High-Performance Rust Core & Multi-Codec Support**
   - Supports **H.264, HEVC, and AV1** with live hot-switching and automatic fallback across **Rust HW, Rust SW, and Compatibility** decode modes.
-- **Wi-Fi QR & USB Wired Plug-and-Play**
-  - Offline QR pairing with packet-loss recovery over Wi-Fi, plus bundled official USB tooling with multi-device selection and auto-reconnect.
+- **TLS 1.3 mTLS Security, 3 Pairing Flows & Tunnel-Ready Connectivity**
+  - Encrypted by default with **TLS 1.3 true mTLS** (Rust `rustls` on Desktop + **Google Conscrypt** on Android 7.0–16) and hardware-adaptive **VU2 AEAD UDP encryption** (`AES-128-GCM` HW preferred, automatic `ChaCha20-Poly1305` fallback for legacy devices). Supports **QR direct pin**, **6-digit SPAKE2 connect code** (inactive by default, 5-min TTL, permanently invalidates after 5 failures without IP banning), and **Desktop click-to-approve** with 6-digit SAS verification.
+  - Dual-stack IPv4/IPv6 listener ready for Tailscale, ZeroTier, WireGuard, FRP, or public IP links with Windows Firewall tunnel diagnostics; session-only loopback & global plaintext toggles require warning confirmation and auto-restore encryption on restart; bundled USB tooling supports multi-device selection and auto-reconnect.
 - **Fullscreen Immersive Android Camera App**
   - Edge-to-edge fullscreen viewfinder with collapsed system bars and collapsible clean HUD, compact 2-tab settings panel, orientation-following soft keyboard in landscape, multi-lens switching, continuous arc zoom dial, high-zoom minimap, torch, rotation lock, and live bitrate control up to 40 Mbps.
 - **Open Source & Verifiable**
@@ -104,7 +105,7 @@ Because FrameVCam is maintained independently with a limited set of test devices
 ## Verify Release Artifacts
 
 ```bash
-gh attestation verify vcam-desktop-windows-x64-v0.13.0.zip --repo bumieqwq/FrameVCam
+gh attestation verify vcam-desktop-windows-x64-v0.14.0.zip --repo bumieqwq/FrameVCam
 ```
 
 ## Build from Source

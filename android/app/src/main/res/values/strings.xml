@@ -60,4 +60,17 @@
     <string name="cd_scan_qr">Scan QR code</string>
     <string name="cd_stream_toggle">Start or stop streaming</string>
     <string name="cd_switch_camera">Switch camera</string>
+    <string name="label_security">Security &amp; Pairing</string>
+    <string name="hint_pairing_code">6-digit code (blank = PC approve)</string>
+    <string name="sec_encrypted_on">TLS 1.3</string>
+    <string name="sec_encrypted_off">Plaintext</string>
+    <string name="sec_warn_plain_title">Disable Encryption?</string>
+    <string name="sec_warn_plain_body">Video and control traffic will be sent unencrypted. This applies only to the current session and automatically restores TLS 1.3 encryption when the app restarts.</string>
+    <string name="btn_confirm_plain">Disable Temporarily</string>
+    <string name="btn_cancel">Cancel</string>
+    <string name="status_waiting_approval">Approve on PC · %1$s</string>
+    <string name="approval_waiting_title">Waiting for Desktop Approval</string>
+    <string name="approval_waiting_sas">Verify Code: %1$s</string>
+    <string name="approval_waiting_sub">Confirm this 6-digit code matches Desktop before allowing</string>
+    <string name="approval_cancel">Cancel</string>
 </resources>

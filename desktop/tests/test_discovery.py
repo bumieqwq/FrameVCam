@@ -186,3 +186,31 @@ def test_windows_native_get_adapters_addresses_live_smoke() -> None:
     assert len(full) == len({i.ip for i in full})  # deduplicated
     assert full[-1].ip == "127.0.0.1"
     assert full[-1].category == "loopback"
+
+
+def test_ipv6_tunnel_discovery_filters_link_local_and_keeps_tailscale_ula() -> None:
+    from vcam_desktop.net.discovery import parse_linux_ip_addr
+
+    sample = """
+1: lo    inet 127.0.0.1/8 scope host lo
+1: lo    inet6 ::1/128 scope host
+2: eth0    inet 192.168.1.10/24 brd 192.168.1.255 scope global eth0
+2: eth0    inet6 fe80::1234:abcd/64 scope link
+2: eth0    inet6 2001:db8:1::10/64 scope global
+3: tailscale0    inet 100.64.0.10/32 scope global tailscale0
+3: tailscale0    inet6 fd7a:115c:a1e0::10/128 scope global
+"""
+    ifaces = sorted(parse_linux_ip_addr(sample, route_output="default via 192.168.1.1 dev eth0"), key=_iface_sort_key)
+    ips = [i.ip for i in ifaces]
+    assert "fe80::1234:abcd" not in ips
+    assert "::1" not in ips
+    assert "192.168.1.10" in ips
+    assert "100.64.0.10" in ips
+    assert "fd7a:115c:a1e0::10" in ips
+
+    by_ip = {i.ip: i for i in ifaces}
+    assert by_ip["fd7a:115c:a1e0::10"].family == "ipv6"
+    assert by_ip["fd7a:115c:a1e0::10"].category == "virtual"
+    # IPv4 physical must sort ahead of virtual IPv4 and virtual IPv6
+    assert ips.index("192.168.1.10") < ips.index("100.64.0.10") < ips.index("fd7a:115c:a1e0::10")
+

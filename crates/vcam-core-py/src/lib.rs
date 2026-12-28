@@ -21,6 +21,17 @@ use vcam_proto::pixel::{
     convert_rgb24_to_format, nv12_to_rgb24_simd, pixel_thread_count, transform_nv12_simd,
     transform_rgb24_simd, yuv420p_to_rgb24_simd, CropSpec, OutputPixelFormat,
 };
+use vcam_proto::security::cert::{
+    extract_spki_sha256, fingerprint_hex, fingerprint_short_b64url, generate_identity_cert,
+    verify_fingerprint_match,
+};
+use vcam_proto::security::media_aead::{
+    MediaCipher, Vu2MediaAssembler, Vu2MediaCipher, VU2_MAX_FRAG_PAYLOAD,
+};
+use vcam_proto::security::pairing_code::{PairingCodeManager, PairingCodeState, VerifyOutcome};
+use vcam_proto::security::spake2::{Spake2Client, Spake2Server};
+use vcam_proto::security::tls::{TlsClientSession, TlsServerEngine, TlsServerSession};
+use vcam_proto::security::{derive_sas_code, has_hardware_aes, negotiate_media_cipher};
 use vcam_proto::shm::{
     ShmPixelFormat, ShmReadOutcome, ShmVideoReader, ShmVideoWriter, DEFAULT_SHM_NAME,
 };
@@ -73,6 +84,10 @@ impl PyUdpAssembler {
         Self {
             inner: UdpMediaAssembler::new(max_frame_age_sec, pli_cooldown_sec),
         }
+    }
+
+    fn set_max_frame_age(&mut self, max_frame_age_sec: f64) {
+        self.inner.set_max_frame_age(max_frame_age_sec);
     }
 
     fn reset(&mut self, session_id: u16) {
@@ -1286,6 +1301,615 @@ fn win11_mf_vcam_supported() -> bool {
     }
 }
 
+// =========================================================================
+// VCAM v2 Security Core PyO3 Bindings (TLS 1.3 mTLS, SPAKE2-P256, VU2 AEAD)
+// =========================================================================
+
+#[pyfunction]
+#[pyo3(signature = (common_name = "FrameVCam Desktop", is_client = false))]
+#[allow(clippy::type_complexity)]
+fn rust_generate_identity_cert<'py>(
+    py: Python<'py>,
+    common_name: &str,
+    is_client: bool,
+) -> PyResult<(
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+    String,
+    String,
+)> {
+    let cn = common_name.to_string();
+    let id = py
+        .detach(|| generate_identity_cert(&cn, is_client))
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+    let short_fp = id.short_fingerprint();
+    let hex_fp = id.hex_fingerprint();
+    Ok((
+        PyBytes::new(py, &id.cert_der),
+        PyBytes::new(py, &id.key_der),
+        PyBytes::new(py, &id.spki_sha256),
+        short_fp,
+        hex_fp,
+    ))
+}
+
+#[pyfunction]
+#[allow(clippy::type_complexity)]
+fn rust_extract_spki_sha256<'py>(
+    py: Python<'py>,
+    cert_der: &[u8],
+) -> PyResult<(Bound<'py, PyBytes>, String, String)> {
+    let spki = extract_spki_sha256(cert_der).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    Ok((
+        PyBytes::new(py, &spki),
+        fingerprint_short_b64url(&spki),
+        fingerprint_hex(&spki),
+    ))
+}
+
+#[pyfunction]
+fn rust_verify_fingerprint_match(spki_sha256: &[u8], candidate: &str) -> PyResult<bool> {
+    if spki_sha256.len() != 32 {
+        return Err(PyValueError::new_err("spki_sha256 must be 32 bytes"));
+    }
+    let arr: [u8; 32] = spki_sha256.try_into().unwrap();
+    Ok(verify_fingerprint_match(&arr, candidate))
+}
+
+#[pyfunction]
+fn rust_has_hardware_aes() -> bool {
+    has_hardware_aes()
+}
+
+#[pyfunction]
+fn rust_negotiate_media_cipher(server_hw_aes: bool, client_hw_aes: bool) -> &'static str {
+    negotiate_media_cipher(server_hw_aes, client_hw_aes).as_str()
+}
+
+#[pyfunction]
+fn rust_derive_sas_code(ekm_sas: &[u8]) -> PyResult<String> {
+    derive_sas_code(ekm_sas).map_err(|e| PyValueError::new_err(e.to_string()))
+}
+
+#[pyclass(name = "RustTlsServerEngine")]
+struct PyTlsServerEngine {
+    inner: TlsServerEngine,
+}
+
+#[pymethods]
+impl PyTlsServerEngine {
+    #[new]
+    fn new(cert_der: &[u8], key_der: &[u8]) -> PyResult<Self> {
+        let inner = TlsServerEngine::new(cert_der.to_vec(), key_der.to_vec())
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(Self { inner })
+    }
+
+    #[getter]
+    fn server_spki_sha256<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.inner.server_spki_sha256())
+    }
+
+    fn new_session(&self) -> PyResult<PyTlsServerSession> {
+        let sess = self
+            .inner
+            .new_session()
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(PyTlsServerSession {
+            inner: Mutex::new(sess),
+        })
+    }
+}
+
+#[pyclass(name = "RustTlsServerSession")]
+struct PyTlsServerSession {
+    inner: Mutex<TlsServerSession>,
+}
+
+#[pymethods]
+impl PyTlsServerSession {
+    fn feed_ciphertext<'py>(&self, py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+        let buf = data.to_vec();
+        let plain = py
+            .detach(|| {
+                let mut g = self.inner.lock().map_err(|_| "tls lock poisoned".to_string())?;
+                g.feed_ciphertext(&buf).map_err(|e| e.to_string())
+            })
+            .map_err(PyRuntimeError::new_err)?;
+        Ok(PyBytes::new(py, &plain))
+    }
+
+    fn write_plaintext(&self, py: Python<'_>, data: &[u8]) -> PyResult<()> {
+        let buf = data.to_vec();
+        py.detach(|| {
+            let mut g = self.inner.lock().map_err(|_| "tls lock poisoned".to_string())?;
+            g.write_plaintext(&buf).map_err(|e| e.to_string())
+        })
+        .map_err(PyRuntimeError::new_err)
+    }
+
+    fn drain_ciphertext<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let out = py
+            .detach(|| {
+                let mut g = self.inner.lock().map_err(|_| "tls lock poisoned".to_string())?;
+                g.drain_ciphertext().map_err(|e| e.to_string())
+            })
+            .map_err(PyRuntimeError::new_err)?;
+        Ok(PyBytes::new(py, &out))
+    }
+
+    fn send_close_notify(&self) -> PyResult<()> {
+        let mut g = self.inner.lock().map_err(|_| PyRuntimeError::new_err("tls lock poisoned"))?;
+        g.send_close_notify();
+        Ok(())
+    }
+
+    #[getter]
+    fn is_handshaking(&self) -> PyResult<bool> {
+        let g = self.inner.lock().map_err(|_| PyRuntimeError::new_err("tls lock poisoned"))?;
+        Ok(g.is_handshaking())
+    }
+
+    #[getter]
+    fn protocol_version(&self) -> PyResult<String> {
+        let g = self.inner.lock().map_err(|_| PyRuntimeError::new_err("tls lock poisoned"))?;
+        Ok(g.protocol_version())
+    }
+
+    #[getter]
+    fn cipher_suite(&self) -> PyResult<String> {
+        let g = self.inner.lock().map_err(|_| PyRuntimeError::new_err("tls lock poisoned"))?;
+        Ok(g.cipher_suite())
+    }
+
+    fn peer_cert_der<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let g = self.inner.lock().map_err(|_| PyRuntimeError::new_err("tls lock poisoned"))?;
+        Ok(g.peer_cert_der().map(|b| PyBytes::new(py, &b)))
+    }
+
+    fn peer_spki_sha256<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyBytes>, String, String)> {
+        let g = self.inner.lock().map_err(|_| PyRuntimeError::new_err("tls lock poisoned"))?;
+        let spki = g.peer_spki_sha256().map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok((
+            PyBytes::new(py, &spki),
+            fingerprint_short_b64url(&spki),
+            fingerprint_hex(&spki),
+        ))
+    }
+
+    fn export_auth_ekm<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let g = self.inner.lock().map_err(|_| PyRuntimeError::new_err("tls lock poisoned"))?;
+        let ekm = g.export_auth_ekm().map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(PyBytes::new(py, &ekm))
+    }
+
+    fn export_sas_code(&self) -> PyResult<String> {
+        let g = self.inner.lock().map_err(|_| PyRuntimeError::new_err("tls lock poisoned"))?;
+        g.export_sas_code().map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    fn export_media_key_material<'py>(
+        &self,
+        py: Python<'py>,
+        session_id: u64,
+        cipher_id: u8,
+        server_salt: &[u8],
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        if server_salt.len() != 16 {
+            return Err(PyValueError::new_err("server_salt must be 16 bytes"));
+        }
+        let salt: [u8; 16] = server_salt.try_into().unwrap();
+        let g = self.inner.lock().map_err(|_| PyRuntimeError::new_err("tls lock poisoned"))?;
+        let ekm = g
+            .export_media_key_material(session_id, cipher_id, &salt)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(PyBytes::new(py, &ekm))
+    }
+}
+
+#[pyclass(name = "RustTlsClientSession")]
+struct PyTlsClientSession {
+    inner: Mutex<TlsClientSession>,
+}
+
+#[pymethods]
+impl PyTlsClientSession {
+    #[new]
+    #[pyo3(signature = (client_cert_der, client_key_der, expected_server_fingerprint = None, server_name = "localhost"))]
+    fn new(
+        client_cert_der: &[u8],
+        client_key_der: &[u8],
+        expected_server_fingerprint: Option<String>,
+        server_name: &str,
+    ) -> PyResult<Self> {
+        let sess = TlsClientSession::new(
+            client_cert_der.to_vec(),
+            client_key_der.to_vec(),
+            expected_server_fingerprint,
+            server_name,
+        )
+        .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(Self {
+            inner: Mutex::new(sess),
+        })
+    }
+
+    fn feed_ciphertext<'py>(&self, py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+        let buf = data.to_vec();
+        let plain = py
+            .detach(|| {
+                let mut g = self.inner.lock().map_err(|_| "tls lock poisoned".to_string())?;
+                g.feed_ciphertext(&buf).map_err(|e| e.to_string())
+            })
+            .map_err(PyRuntimeError::new_err)?;
+        Ok(PyBytes::new(py, &plain))
+    }
+
+    fn write_plaintext(&self, py: Python<'_>, data: &[u8]) -> PyResult<()> {
+        let buf = data.to_vec();
+        py.detach(|| {
+            let mut g = self.inner.lock().map_err(|_| "tls lock poisoned".to_string())?;
+            g.write_plaintext(&buf).map_err(|e| e.to_string())
+        })
+        .map_err(PyRuntimeError::new_err)
+    }
+
+    fn drain_ciphertext<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let out = py
+            .detach(|| {
+                let mut g = self.inner.lock().map_err(|_| "tls lock poisoned".to_string())?;
+                g.drain_ciphertext().map_err(|e| e.to_string())
+            })
+            .map_err(PyRuntimeError::new_err)?;
+        Ok(PyBytes::new(py, &out))
+    }
+
+    #[getter]
+    fn is_handshaking(&self) -> PyResult<bool> {
+        let g = self.inner.lock().map_err(|_| PyRuntimeError::new_err("tls lock poisoned"))?;
+        Ok(g.is_handshaking())
+    }
+
+    #[getter]
+    fn protocol_version(&self) -> PyResult<String> {
+        let g = self.inner.lock().map_err(|_| PyRuntimeError::new_err("tls lock poisoned"))?;
+        Ok(g.protocol_version())
+    }
+
+    #[getter]
+    fn cipher_suite(&self) -> PyResult<String> {
+        let g = self.inner.lock().map_err(|_| PyRuntimeError::new_err("tls lock poisoned"))?;
+        Ok(g.cipher_suite())
+    }
+
+    fn peer_spki_sha256<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyBytes>, String, String)> {
+        let g = self.inner.lock().map_err(|_| PyRuntimeError::new_err("tls lock poisoned"))?;
+        let spki = g.peer_spki_sha256().map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok((
+            PyBytes::new(py, &spki),
+            fingerprint_short_b64url(&spki),
+            fingerprint_hex(&spki),
+        ))
+    }
+
+    fn export_auth_ekm<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let g = self.inner.lock().map_err(|_| PyRuntimeError::new_err("tls lock poisoned"))?;
+        let ekm = g.export_auth_ekm().map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(PyBytes::new(py, &ekm))
+    }
+
+    fn export_sas_code(&self) -> PyResult<String> {
+        let g = self.inner.lock().map_err(|_| PyRuntimeError::new_err("tls lock poisoned"))?;
+        g.export_sas_code().map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    }
+
+    fn export_media_key_material<'py>(
+        &self,
+        py: Python<'py>,
+        session_id: u64,
+        cipher_id: u8,
+        server_salt: &[u8],
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        if server_salt.len() != 16 {
+            return Err(PyValueError::new_err("server_salt must be 16 bytes"));
+        }
+        let salt: [u8; 16] = server_salt.try_into().unwrap();
+        let g = self.inner.lock().map_err(|_| PyRuntimeError::new_err("tls lock poisoned"))?;
+        let ekm = g
+            .export_media_key_material(session_id, cipher_id, &salt)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(PyBytes::new(py, &ekm))
+    }
+}
+
+#[pyclass(name = "RustSpake2Server")]
+struct PySpake2Server {
+    inner: Spake2Server,
+}
+
+#[pymethods]
+impl PySpake2Server {
+    #[new]
+    fn new(password: &[u8], context: &[u8]) -> PyResult<Self> {
+        let inner = Spake2Server::start(password, context)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(Self { inner })
+    }
+
+    fn public_message<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.inner.public_message())
+    }
+
+    fn receive_client_share<'py>(&mut self, py: Python<'py>, pa: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+        let cb = self
+            .inner
+            .receive_client_share(pa)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(PyBytes::new(py, &cb))
+    }
+
+    fn verify_client_confirm<'py>(&self, py: Python<'py>, ca: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+        let key = self
+            .inner
+            .verify_client_confirm(ca)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(PyBytes::new(py, &key))
+    }
+}
+
+#[pyclass(name = "RustSpake2Client")]
+struct PySpake2Client {
+    inner: Spake2Client,
+}
+
+#[pymethods]
+impl PySpake2Client {
+    #[new]
+    fn new(password: &[u8], context: &[u8]) -> PyResult<Self> {
+        let inner = Spake2Client::start(password, context)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok(Self { inner })
+    }
+
+    fn public_message<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.inner.public_message())
+    }
+
+    fn finish<'py>(
+        &mut self,
+        py: Python<'py>,
+        pb: &[u8],
+        cb: &[u8],
+    ) -> PyResult<(Bound<'py, PyBytes>, Bound<'py, PyBytes>)> {
+        let (ca, key) = self
+            .inner
+            .finish(pb, cb)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok((PyBytes::new(py, &ca), PyBytes::new(py, &key)))
+    }
+}
+
+#[pyclass(name = "RustVu2Cipher")]
+struct PyVu2Cipher {
+    inner: Vu2MediaCipher,
+}
+
+#[pymethods]
+impl PyVu2Cipher {
+    #[new]
+    fn new(session_id: u64, cipher_name: &str, ekm_media44: &[u8]) -> PyResult<Self> {
+        if ekm_media44.len() != 44 {
+            return Err(PyValueError::new_err("ekm_media44 must be 44 bytes"));
+        }
+        let kind = MediaCipher::parse(cipher_name)
+            .ok_or_else(|| PyValueError::new_err(format!("unsupported cipher: {cipher_name}")))?;
+        let arr: [u8; 44] = ekm_media44.try_into().unwrap();
+        Ok(Self {
+            inner: Vu2MediaCipher::from_ekm(session_id, kind, &arr),
+        })
+    }
+
+    #[getter]
+    fn cipher_name(&self) -> &'static str {
+        self.inner.cipher().as_str()
+    }
+
+    fn encrypt_probe<'py>(
+        &self,
+        py: Python<'py>,
+        probe_seq: u32,
+        token: u64,
+        direction: u16,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let out = self
+            .inner
+            .encrypt_probe(probe_seq, token, direction)
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(PyBytes::new(py, &out))
+    }
+
+    #[pyo3(signature = (frame_seq, flags, payload, max_frag_payload = VU2_MAX_FRAG_PAYLOAD))]
+    fn encrypt_frame<'py>(
+        &self,
+        py: Python<'py>,
+        frame_seq: u32,
+        flags: u16,
+        payload: &[u8],
+        max_frag_payload: usize,
+    ) -> PyResult<Vec<Bound<'py, PyBytes>>> {
+        let frags = py
+            .detach(|| self.inner.encrypt_frame(frame_seq, flags, payload, max_frag_payload))
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(frags.into_iter().map(|f| PyBytes::new(py, &f)).collect())
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn decrypt_datagram<'py>(
+        &mut self,
+        py: Python<'py>,
+        data: &[u8],
+        expected_direction: u16,
+    ) -> PyResult<(u64, u32, u16, u16, u16, Bound<'py, PyBytes>)> {
+        let dec = py
+            .detach(|| self.inner.decrypt_datagram(data, expected_direction))
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        Ok((
+            dec.session_id,
+            dec.frame_seq,
+            dec.frag_idx,
+            dec.frag_cnt,
+            dec.flags,
+            PyBytes::new(py, &dec.payload),
+        ))
+    }
+}
+
+#[pyclass(name = "RustVu2Assembler")]
+struct PyVu2Assembler {
+    inner: Vu2MediaAssembler,
+}
+
+#[pymethods]
+impl PyVu2Assembler {
+    #[new]
+    #[pyo3(signature = (session_id, cipher_name, ekm_media44, max_frame_age_sec = 0.08, pli_cooldown_sec = 0.40))]
+    fn new(
+        session_id: u64,
+        cipher_name: &str,
+        ekm_media44: &[u8],
+        max_frame_age_sec: f64,
+        pli_cooldown_sec: f64,
+    ) -> PyResult<Self> {
+        if ekm_media44.len() != 44 {
+            return Err(PyValueError::new_err("ekm_media44 must be 44 bytes"));
+        }
+        let kind = MediaCipher::parse(cipher_name)
+            .ok_or_else(|| PyValueError::new_err(format!("unsupported cipher: {cipher_name}")))?;
+        let arr: [u8; 44] = ekm_media44.try_into().unwrap();
+        let cipher = Vu2MediaCipher::from_ekm(session_id, kind, &arr);
+        Ok(Self {
+            inner: Vu2MediaAssembler::new(cipher, max_frame_age_sec, pli_cooldown_sec),
+        })
+    }
+
+    #[getter]
+    fn auth_failures(&self) -> u64 {
+        self.inner.auth_failures
+    }
+
+    fn set_max_frame_age(&mut self, age_sec: f64) {
+        self.inner.set_max_frame_age(age_sec);
+    }
+
+    fn compute_loss_pct(&mut self, now_sec: f64) -> f64 {
+        self.inner.compute_loss_pct(now_sec)
+    }
+
+    fn handle_probe<'py>(&mut self, py: Python<'py>, data: &[u8]) -> Option<Bound<'py, PyBytes>> {
+        let ack = py.detach(|| self.inner.handle_probe(data));
+        ack.map(|b| PyBytes::new(py, &b))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn feed_raw<'py>(
+        &mut self,
+        py: Python<'py>,
+        data: &[u8],
+        now_sec: f64,
+    ) -> (Option<(u32, Bound<'py, PyBytes>, u16, bool)>, bool) {
+        let (frame_opt, pli) = py.detach(|| self.inner.feed_raw(data, now_sec));
+        let frame_py = frame_opt.map(|f| {
+            (
+                f.frame_seq,
+                PyBytes::new(py, &f.payload),
+                f.rotation_deg,
+                f.is_keyframe,
+            )
+        });
+        (frame_py, pli)
+    }
+}
+
+#[pyclass(name = "RustPairingCodeManager")]
+struct PyPairingCodeManager {
+    inner: PairingCodeManager,
+}
+
+#[pymethods]
+impl PyPairingCodeManager {
+    #[new]
+    #[pyo3(signature = (ttl_sec = 300.0, max_failures = 5))]
+    fn new(ttl_sec: f64, max_failures: u32) -> Self {
+        Self {
+            inner: PairingCodeManager::new(ttl_sec, max_failures),
+        }
+    }
+
+    fn generate(&mut self, now_sec: f64) -> (String, String) {
+        self.inner.generate(now_sec)
+    }
+
+    fn revoke(&mut self) {
+        self.inner.revoke();
+    }
+
+    fn active_code(&mut self, now_sec: f64) -> Option<String> {
+        self.inner.active_code(now_sec)
+    }
+
+    fn status<'py>(&mut self, py: Python<'py>, now_sec: f64) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        match self.inner.status(now_sec) {
+            PairingCodeState::Inactive => {
+                d.set_item("state", "inactive")?;
+            }
+            PairingCodeState::Active {
+                code,
+                qr_token,
+                remaining_sec,
+                failures,
+                max_failures,
+            } => {
+                d.set_item("state", "active")?;
+                d.set_item("code", code)?;
+                d.set_item("qr_token", qr_token)?;
+                d.set_item("remaining_sec", remaining_sec)?;
+                d.set_item("failures", failures)?;
+                d.set_item("max_failures", max_failures)?;
+            }
+            PairingCodeState::Expired => {
+                d.set_item("state", "expired")?;
+            }
+            PairingCodeState::Invalidated { failures } => {
+                d.set_item("state", "invalidated")?;
+                d.set_item("failures", failures)?;
+            }
+        }
+        Ok(d)
+    }
+
+    #[pyo3(signature = (matched, now_sec, consume_on_success = true))]
+    fn record_code_result(&mut self, matched: bool, now_sec: f64, consume_on_success: bool) -> (&'static str, u32) {
+        match self.inner.record_code_result(matched, now_sec, consume_on_success) {
+            VerifyOutcome::Accepted => ("accepted", 0),
+            VerifyOutcome::InvalidAttempt { remaining_attempts } => ("invalid", remaining_attempts),
+            VerifyOutcome::InvalidatedByFailures => ("invalidated", 0),
+            VerifyOutcome::ExpiredOrInactive => ("expired", 0),
+        }
+    }
+
+    #[pyo3(signature = (candidate, now_sec, consume_on_success = true))]
+    fn verify_qr_token(&mut self, candidate: &str, now_sec: f64, consume_on_success: bool) -> (&'static str, u32) {
+        match self.inner.verify_qr_token(candidate, now_sec, consume_on_success) {
+            VerifyOutcome::Accepted => ("accepted", 0),
+            VerifyOutcome::InvalidAttempt { remaining_attempts } => ("invalid", remaining_attempts),
+            VerifyOutcome::InvalidatedByFailures => ("invalidated", 0),
+            VerifyOutcome::ExpiredOrInactive => ("expired", 0),
+        }
+    }
+}
+
 #[pyfunction]
 fn rust_core_info<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
@@ -1300,6 +1924,8 @@ fn rust_core_info<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
     d.set_item("shm_video_queue", true)?;
     d.set_item("win11_mf_vcam_supported", win11_mf_vcam_supported())?;
     d.set_item("pipewire_vcam_supported", pipewire_vcam_supported())?;
+    d.set_item("security_tls13_mtls", true)?;
+    d.set_item("security_hw_aes", has_hardware_aes())?;
     d.set_item("gil_free", true)?;
     Ok(d)
 }
@@ -1316,6 +1942,14 @@ fn vcam_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyShmVideoWriter>()?;
     m.add_class::<PyShmVideoReader>()?;
     m.add_class::<PyPipeWireVirtualCam>()?;
+    m.add_class::<PyTlsServerEngine>()?;
+    m.add_class::<PyTlsServerSession>()?;
+    m.add_class::<PyTlsClientSession>()?;
+    m.add_class::<PySpake2Server>()?;
+    m.add_class::<PySpake2Client>()?;
+    m.add_class::<PyVu2Cipher>()?;
+    m.add_class::<PyVu2Assembler>()?;
+    m.add_class::<PyPairingCodeManager>()?;
     m.add_function(wrap_pyfunction!(rust_pack_frame, m)?)?;
     m.add_function(wrap_pyfunction!(rust_pack_heartbeat_echo, m)?)?;
     m.add_function(wrap_pyfunction!(rust_parse_heartbeat_echo, m)?)?;
@@ -1332,6 +1966,12 @@ fn vcam_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(win11_mf_vcam_supported, m)?)?;
     m.add_function(wrap_pyfunction!(pipewire_vcam_supported, m)?)?;
     m.add_function(wrap_pyfunction!(rust_unlink_shm, m)?)?;
+    m.add_function(wrap_pyfunction!(rust_generate_identity_cert, m)?)?;
+    m.add_function(wrap_pyfunction!(rust_extract_spki_sha256, m)?)?;
+    m.add_function(wrap_pyfunction!(rust_verify_fingerprint_match, m)?)?;
+    m.add_function(wrap_pyfunction!(rust_has_hardware_aes, m)?)?;
+    m.add_function(wrap_pyfunction!(rust_negotiate_media_cipher, m)?)?;
+    m.add_function(wrap_pyfunction!(rust_derive_sas_code, m)?)?;
     m.add_function(wrap_pyfunction!(rust_core_info, m)?)?;
     Ok(())
 }

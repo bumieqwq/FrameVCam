@@ -18,23 +18,26 @@ from vcam_desktop.protocol import FrameParser, HelloMessage, MsgType, pack_frame
 
 
 def _pick_free_tcp_udp_port(host: str = "0.0.0.0") -> int:
-    """Return an ephemeral port bindable on BOTH TCP and UDP (avoids Windows Hyper-V excluded UDP ranges)."""
-    for _ in range(32):
+    """Return a port bindable on BOTH TCP and UDP (avoids Windows Hyper-V excluded UDP ranges)."""
+    import random
+
+    candidates = [0] * 16 + [random.randint(20000, 44000) for _ in range(64)]
+    for cand in candidates:
         tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
                 tcp.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
                 udp.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-            tcp.bind((host, 0))
-            port = tcp.getsockname()[1]
-            udp.bind((host, port))
+            udp.bind((host, cand))
+            port = udp.getsockname()[1]
+            tcp.bind((host, port))
             return port
         except OSError:
             continue
         finally:
-            udp.close()
             tcp.close()
+            udp.close()
     raise RuntimeError(f"Could not find a port free on both TCP and UDP for {host}")
 
 
@@ -311,3 +314,51 @@ def test_mainwindow_listener_lifecycle_live_nic_refresh_and_usb_127_qr_sync(monk
     finally:
         win.close()
         app.processEvents()
+
+
+def test_dual_stack_wildcard_listener_accepts_ipv4_and_ipv6_loopback() -> None:
+    hellos: list[HelloMessage] = []
+    hello_ev = threading.Event()
+
+    def on_hello(msg: HelloMessage) -> None:
+        hellos.append(msg)
+        hello_ev.set()
+
+    srv = VcamTcpServer(
+        host="::",
+        port=_pick_free_tcp_udp_port("0.0.0.0"),
+        callbacks=ClientCallbacks(on_hello=on_hello),
+        enable_udp=True,
+    )
+    port = srv.start()
+    try:
+        # IPv4 client MUST always succeed against dual-stack listener
+        hello_ev.clear()
+        cli4, _ = _connect_and_handshake("127.0.0.1", port, "Phone-IPv4")
+        try:
+            assert hello_ev.wait(timeout=2.0)
+        finally:
+            cli4.close()
+
+        # If OS supports dual-stack IPv6, ::1 client MUST also succeed on the same port
+        if srv.is_dual_stack:
+            hello_ev.clear()
+            cli6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            cli6.settimeout(2.0)
+            try:
+                cli6.connect(("::1", port))
+                cli6.sendall(
+                    pack_frame(
+                        MsgType.HELLO,
+                        HelloMessage(device="Phone-IPv6", width=1280, height=720, fps=30).to_bytes(),
+                    )
+                )
+                assert hello_ev.wait(timeout=2.0)
+            finally:
+                cli6.close()
+            assert [h.device for h in hellos] == ["Phone-IPv4", "Phone-IPv6"]
+        else:
+            assert [h.device for h in hellos] == ["Phone-IPv4"]
+    finally:
+        srv.stop()
+

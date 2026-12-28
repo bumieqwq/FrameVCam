@@ -31,12 +31,15 @@ class NetworkInterface:
     category: str = ""
     has_gateway: bool = False
     description: str = ""
+    family: str = ""
 
     def __post_init__(self) -> None:
+        if not self.family:
+            object.__setattr__(self, "family", "ipv6" if ":" in self.ip else "ipv4")
         if not self.category:
-            if self.ip.startswith("127."):
+            if self.ip.startswith("127.") or self.ip == "::1":
                 object.__setattr__(self, "category", "loopback")
-            elif self.ip.startswith("169.254."):
+            elif self.ip.startswith("169.254.") or self.ip.lower().startswith("fe80:"):
                 object.__setattr__(self, "category", "link_local")
             elif self.is_virtual:
                 object.__setattr__(self, "category", "virtual")
@@ -136,9 +139,36 @@ _PHYSICAL_NAME_KEYWORDS = (
 _CGNAT_NET = ipaddress.IPv4Network("100.64.0.0/10")
 _BENCHMARK_NET = ipaddress.IPv4Network("198.18.0.0/15")
 _RFC1918_172 = ipaddress.IPv4Network("172.16.0.0/12")
+_TAILSCALE_IPV6_NET = ipaddress.IPv6Network("fd7a:115c:a1e0::/48")
+_ULA_IPV6_NET = ipaddress.IPv6Network("fc00::/7")
+
+
+def _normalize_ipv6(raw: str) -> str | None:
+    """Return compressed routable IPv6 string (Global or ULA), or None for link-local/loopback/invalid."""
+    cleaned = raw.strip().split("%", 1)[0]
+    if not cleaned or ":" not in cleaned:
+        return None
+    try:
+        addr = ipaddress.IPv6Address(cleaned)
+    except ipaddress.AddressValueError:
+        return None
+    if addr.is_loopback or addr.is_unspecified or addr.is_link_local or addr.is_multicast:
+        return None
+    if addr.ipv4_mapped is not None:
+        return None
+    # Keep Global Unicast and Unique Local (ULA — Tailscale / ZeroTier / WireGuard IPv6 tunnels)
+    if addr.is_global or (addr in _ULA_IPV6_NET):
+        return addr.compressed
+    return None
 
 
 def _is_vpn_ip(ip: str) -> bool:
+    if ":" in ip:
+        try:
+            addr6 = ipaddress.IPv6Address(ip.split("%", 1)[0])
+        except ipaddress.AddressValueError:
+            return False
+        return addr6 in _TAILSCALE_IPV6_NET
     try:
         addr = ipaddress.IPv4Address(ip)
     except ipaddress.AddressValueError:
@@ -155,10 +185,10 @@ def _classify_adapter(
     is_loopback: bool = False,
     is_tunnel_or_p2p: bool = False,
 ) -> tuple[str, bool]:
-    """Return `(category, is_virtual)` for a discovered IPv4 interface."""
-    if is_loopback or ip.startswith("127."):
+    """Return `(category, is_virtual)` for a discovered IPv4/IPv6 interface."""
+    if is_loopback or ip.startswith("127.") or ip == "::1":
         return ("loopback", True)
-    if ip.startswith("169.254."):
+    if ip.startswith("169.254.") or ip.lower().startswith("fe80:"):
         return ("link_local", True)
 
     low_name = name.lower()
@@ -212,7 +242,7 @@ def _ip_subnet_rank(ip: str) -> int:
     return 4
 
 
-def _iface_sort_key(iface: NetworkInterface) -> tuple[int, int, int, int, str]:
+def _iface_sort_key(iface: NetworkInterface) -> tuple[int, int, int, int, int, str]:
     cat_rank = {
         "physical": 0,
         "virtual": 1,
@@ -220,6 +250,7 @@ def _iface_sort_key(iface: NetworkInterface) -> tuple[int, int, int, int, str]:
         "loopback": 3,
     }.get(iface.category, 1 if iface.is_virtual else 0)
 
+    family_rank = 0 if iface.family != "ipv6" else 1
     low = iface.name.lower()
     is_wifi_or_lan = any(k in low for k in _PHYSICAL_NAME_KEYWORDS)
     gw_rank = 0 if iface.has_gateway else 1
@@ -227,7 +258,7 @@ def _iface_sort_key(iface: NetworkInterface) -> tuple[int, int, int, int, str]:
         name_rank = 0 if is_wifi_or_lan else 1
     else:
         name_rank = 2
-    return (cat_rank, gw_rank, name_rank, _ip_subnet_rank(iface.ip), iface.ip)
+    return (cat_rank, family_rank, gw_rank, name_rank, _ip_subnet_rank(iface.ip), iface.ip)
 
 
 def _decode_windows_oem(raw: bytes) -> str:
@@ -349,14 +380,20 @@ def parse_windows_ipconfig(output: str, *, include_link_local: bool = False) -> 
     return results
 
 
-def parse_macos_ifconfig(output: str, *, include_link_local: bool = False) -> list[NetworkInterface]:
-    """Parse macOS / BSD `ifconfig` output into NetworkInterface entries."""
+def parse_macos_ifconfig(
+    output: str,
+    *,
+    include_link_local: bool = False,
+    include_ipv6: bool = True,
+) -> list[NetworkInterface]:
+    """Parse macOS / BSD `ifconfig` output into NetworkInterface entries (IPv4 + routable IPv6)."""
     results: list[NetworkInterface] = []
     current_iface = ""
     current_is_up = True
     current_is_p2p = False
     iface_re = re.compile(r"^([a-zA-Z0-9_.:-]+):\s+flags=[0-9a-fA-Fx]+<([^>]*)>")
     inet_re = re.compile(r"^\s+inet\s+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)\b")
+    inet6_re = re.compile(r"^\s+inet6\s+([0-9a-fA-F:]+)(?:%[^\s]+)?\b")
 
     for line in output.splitlines():
         m_if = iface_re.match(line)
@@ -366,8 +403,10 @@ def parse_macos_ifconfig(output: str, *, include_link_local: bool = False) -> li
             current_is_up = ("UP" in flag_tokens) and ("RUNNING" in flag_tokens)
             current_is_p2p = "POINTOPOINT" in flag_tokens
             continue
+        if not current_iface or not current_is_up:
+            continue
         m_ip = inet_re.match(line)
-        if m_ip and current_iface and current_is_up:
+        if m_ip:
             ip = m_ip.group(1)
             if ip.startswith("127."):
                 continue
@@ -391,6 +430,28 @@ def parse_macos_ifconfig(output: str, *, include_link_local: bool = False) -> li
                     category=cat,
                 )
             )
+            continue
+        if include_ipv6:
+            m_ip6 = inet6_re.match(line)
+            if m_ip6:
+                ip6 = _normalize_ipv6(m_ip6.group(1))
+                if ip6 is None:
+                    continue
+                label = "Wi-Fi (en0)" if current_iface == "en0" else current_iface
+                cat, is_virt = _classify_adapter(
+                    current_iface,
+                    ip6,
+                    is_tunnel_or_p2p=current_is_p2p,
+                )
+                results.append(
+                    NetworkInterface(
+                        name=label,
+                        ip=ip6,
+                        is_virtual=is_virt,
+                        category=cat,
+                        family="ipv6",
+                    )
+                )
     return results
 
 
@@ -412,53 +473,85 @@ def parse_linux_ip_addr(
     *,
     route_output: str = "",
     include_link_local: bool = False,
+    include_ipv6: bool = True,
 ) -> list[NetworkInterface]:
-    """Parse Linux `ip -4 -o addr show up` + optional `ip -4 route show default` output."""
+    """Parse Linux `ip -o addr show up` (IPv4 & routable IPv6) + optional default routes."""
     gw_ifaces = parse_linux_ip_route_default_ifaces(route_output)
     results: list[NetworkInterface] = []
-    line_re = re.compile(r"^\d+:\s+([^\s:@]+)(?:@[^\s]+)?\s+inet\s+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)/\d+")
+    line4_re = re.compile(r"^\d+:\s+([^\s:@]+)(?:@[^\s]+)?\s+inet\s+([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)/\d+")
+    line6_re = re.compile(r"^\d+:\s+([^\s:@]+)(?:@[^\s]+)?\s+inet6\s+([0-9a-fA-F:]+)/\d+")
     for raw in addr_output.splitlines():
-        m = line_re.match(raw.strip())
-        if not m:
-            continue
-        iface_name = m.group(1).strip()
-        ip = m.group(2).strip()
-        try:
-            ipaddress.IPv4Address(ip)
-        except ipaddress.AddressValueError:
-            continue
-        if ip.startswith("127.") or iface_name == "lo":
-            continue
-        if ip.startswith("169.254.") and not include_link_local:
-            continue
-        has_gw = iface_name in gw_ifaces
-        is_p2p = " peer " in raw
-        cat, is_virt = _classify_adapter(
-            iface_name,
-            ip,
-            has_gateway=has_gw,
-            is_tunnel_or_p2p=is_p2p,
-        )
-        results.append(
-            NetworkInterface(
-                name=iface_name,
-                ip=ip,
-                is_virtual=is_virt,
-                category=cat,
+        s = raw.strip()
+        m4 = line4_re.match(s)
+        if m4:
+            iface_name = m4.group(1).strip()
+            ip = m4.group(2).strip()
+            try:
+                ipaddress.IPv4Address(ip)
+            except ipaddress.AddressValueError:
+                continue
+            if ip.startswith("127.") or iface_name == "lo":
+                continue
+            if ip.startswith("169.254.") and not include_link_local:
+                continue
+            has_gw = iface_name in gw_ifaces
+            is_p2p = " peer " in raw
+            cat, is_virt = _classify_adapter(
+                iface_name,
+                ip,
                 has_gateway=has_gw,
+                is_tunnel_or_p2p=is_p2p,
             )
-        )
+            results.append(
+                NetworkInterface(
+                    name=iface_name,
+                    ip=ip,
+                    is_virtual=is_virt,
+                    category=cat,
+                    has_gateway=has_gw,
+                )
+            )
+            continue
+        if include_ipv6:
+            m6 = line6_re.match(s)
+            if m6:
+                iface_name = m6.group(1).strip()
+                if iface_name == "lo":
+                    continue
+                ip6 = _normalize_ipv6(m6.group(2))
+                if ip6 is None:
+                    continue
+                has_gw = iface_name in gw_ifaces
+                is_p2p = " peer " in raw
+                cat, is_virt = _classify_adapter(
+                    iface_name,
+                    ip6,
+                    has_gateway=has_gw,
+                    is_tunnel_or_p2p=is_p2p,
+                )
+                results.append(
+                    NetworkInterface(
+                        name=iface_name,
+                        ip=ip6,
+                        is_virtual=is_virt,
+                        category=cat,
+                        has_gateway=has_gw,
+                        family="ipv6",
+                    )
+                )
     return results
 
 
 def _probe_windows_native_adapters() -> list[NetworkInterface]:
-    """Enumerate all active IPv4 unicast addresses natively via Win32 GetAdaptersAddresses."""
+    """Enumerate all active IPv4 & routable IPv6 unicast addresses via Win32 GetAdaptersAddresses."""
     if sys.platform != "win32":
         return []
 
     import ctypes.wintypes as wt
 
+    af_unspec = 0
     af_inet = 2
+    af_inet6 = int(socket.AF_INET6)
     gaa_flags = 0x0002 | 0x0004 | 0x0008 | 0x0080  # SKIP_ANYCAST|MULTICAST|DNS | INCLUDE_GATEWAYS
     err_buffer_overflow = 111
     if_oper_status_up = 1
@@ -472,6 +565,15 @@ def _probe_windows_native_adapters() -> list[NetworkInterface]:
             ("sin_port", ctypes.c_ushort),
             ("sin_addr", ctypes.c_ubyte * 4),
             ("sin_zero", ctypes.c_char * 8),
+        ]
+
+    class _SockAddrIn6(ctypes.Structure):
+        _fields_ = [
+            ("sin6_family", ctypes.c_ushort),
+            ("sin6_port", ctypes.c_ushort),
+            ("sin6_flowinfo", ctypes.c_uint32),
+            ("sin6_addr", ctypes.c_ubyte * 16),
+            ("sin6_scope_id", ctypes.c_uint32),
         ]
 
     class _SocketAddress(ctypes.Structure):
@@ -544,7 +646,7 @@ def _probe_windows_native_adapters() -> list[NetworkInterface]:
         for _ in range(4):
             buf = ctypes.create_string_buffer(buf_len.value)
             ret = iphlpapi.GetAdaptersAddresses(
-                af_inet,
+                af_unspec,
                 gaa_flags,
                 None,
                 buf,
@@ -587,8 +689,9 @@ def _probe_windows_native_adapters() -> list[NetworkInterface]:
             while uni_ptr:
                 sa = uni_ptr.contents.Address
                 if sa.lpSockaddr and sa.iSockaddrLength >= 16:
-                    sin = ctypes.cast(sa.lpSockaddr, ctypes.POINTER(_SockAddrIn)).contents
-                    if sin.sin_family == af_inet:
+                    fam = ctypes.cast(sa.lpSockaddr, ctypes.POINTER(ctypes.c_ushort)).contents.value
+                    if fam == af_inet:
+                        sin = ctypes.cast(sa.lpSockaddr, ctypes.POINTER(_SockAddrIn)).contents
                         ip = socket.inet_ntoa(bytes(sin.sin_addr))
                         if ip != "0.0.0.0":
                             cat, is_virt = _classify_adapter(
@@ -607,6 +710,31 @@ def _probe_windows_native_adapters() -> list[NetworkInterface]:
                                     category=cat,
                                     has_gateway=has_gw,
                                     description=desc,
+                                    family="ipv4",
+                                )
+                            )
+                    elif fam == af_inet6 and sa.iSockaddrLength >= 28 and not is_lo:
+                        sin6 = ctypes.cast(sa.lpSockaddr, ctypes.POINTER(_SockAddrIn6)).contents
+                        raw6 = socket.inet_ntop(socket.AF_INET6, bytes(sin6.sin6_addr))
+                        ip6 = _normalize_ipv6(raw6)
+                        if ip6 is not None:
+                            cat, is_virt = _classify_adapter(
+                                name,
+                                ip6,
+                                description=desc,
+                                has_gateway=has_gw,
+                                is_loopback=False,
+                                is_tunnel_or_p2p=is_tunnel,
+                            )
+                            results.append(
+                                NetworkInterface(
+                                    name=name,
+                                    ip=ip6,
+                                    is_virtual=is_virt,
+                                    category=cat,
+                                    has_gateway=has_gw,
+                                    description=desc,
+                                    family="ipv6",
                                 )
                             )
                 uni_ptr = uni_ptr.contents.Next
@@ -639,25 +767,45 @@ def _probe_qt_network_interfaces() -> list[NetworkInterface]:
 
             for entry in qi.addressEntries():
                 addr = entry.ip()
-                if addr.protocol() != QAbstractSocket.NetworkLayerProtocol.IPv4Protocol:
-                    continue
-                ip = addr.toString().strip()
-                if not ip or ip == "0.0.0.0":
-                    continue
-                cat, is_virt = _classify_adapter(
-                    display_name,
-                    ip,
-                    is_loopback=is_lo,
-                    is_tunnel_or_p2p=is_p2p,
-                )
-                results.append(
-                    NetworkInterface(
-                        name="本机回环" if cat == "loopback" else display_name,
-                        ip=ip,
-                        is_virtual=is_virt,
-                        category=cat,
+                proto = addr.protocol()
+                if proto == QAbstractSocket.NetworkLayerProtocol.IPv4Protocol:
+                    ip = addr.toString().strip()
+                    if not ip or ip == "0.0.0.0":
+                        continue
+                    cat, is_virt = _classify_adapter(
+                        display_name,
+                        ip,
+                        is_loopback=is_lo,
+                        is_tunnel_or_p2p=is_p2p,
                     )
-                )
+                    results.append(
+                        NetworkInterface(
+                            name="本机回环" if cat == "loopback" else display_name,
+                            ip=ip,
+                            is_virtual=is_virt,
+                            category=cat,
+                            family="ipv4",
+                        )
+                    )
+                elif proto == QAbstractSocket.NetworkLayerProtocol.IPv6Protocol and not is_lo:
+                    ip6 = _normalize_ipv6(addr.toString())
+                    if ip6 is None:
+                        continue
+                    cat, is_virt = _classify_adapter(
+                        display_name,
+                        ip6,
+                        is_loopback=False,
+                        is_tunnel_or_p2p=is_p2p,
+                    )
+                    results.append(
+                        NetworkInterface(
+                            name=display_name,
+                            ip=ip6,
+                            is_virtual=is_virt,
+                            category=cat,
+                            family="ipv6",
+                        )
+                    )
     except Exception:
         return []
     return results
@@ -694,7 +842,7 @@ def _probe_os_interfaces() -> list[NetworkInterface]:
     elif sys.platform.startswith("linux"):
         try:
             addr_proc = subprocess.run(
-                ["ip", "-4", "-o", "addr", "show", "up"],
+                ["ip", "-o", "addr", "show", "up"],
                 capture_output=True,
                 text=True,
                 timeout=3.0,

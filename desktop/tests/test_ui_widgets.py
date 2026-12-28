@@ -634,9 +634,10 @@ def test_qr_dialog_singleton_reuse_and_auto_close_on_hello_connect(qapp: QApplic
         assert win._qr_dialog is first_dlg
         assert first_dlg.isVisible()
 
-        # 4. Real loopback TCP HELLO handshake triggers sig_hello -> _on_hello and auto-closes QR dialog
+        # 4. Real loopback TLS 1.3 mTLS + QR token handshake triggers sig_hello -> _on_hello and auto-closes QR dialog
         assert win._server.is_running and win._server.bound_port > 0
         cli = socket.create_connection(("127.0.0.1", win._server.bound_port), timeout=2.0)
+        chan = None
         try:
             hello = HelloMessage(
                 device="ScanPhone",
@@ -646,15 +647,58 @@ def test_qr_dialog_singleton_reuse_and_auto_close_on_hello_connect(qapp: QApplic
                 bitrate_kbps=6000,
                 rotation=0,
             )
-            cli.sendall(pack_frame(MsgType.HELLO, hello.to_bytes()))
+            if win._security is not None:
+                import json as _json
+                from vcam_desktop.net import drive_client_tls_handshake, generate_ephemeral_client_identity
+                from vcam_desktop.protocol import FrameParser
+
+                st = win._security.pairing_code_status()
+                qr_tok = str(st.get("qr_token", ""))
+                assert qr_tok
+                ident = generate_ephemeral_client_identity("ScanPhone")
+                chan = drive_client_tls_handshake(
+                    cli,
+                    ident[0],
+                    ident[1],
+                    expected_server_fingerprint=win._security.server_short_fingerprint,
+                )
+                chan.sendall(
+                    pack_frame(
+                        MsgType.AUTH_HELLO,
+                        _json.dumps(
+                            {"mode": "qr", "device": "ScanPhone", "hw_aes": True, "qr_token": qr_tok}
+                        ).encode("utf-8"),
+                    )
+                )
+                # Read AUTH_RESULT(ok) then send HELLO
+                auth_parser = FrameParser()
+                auth_ok = False
+                end_a = time.monotonic() + 3.0
+                while time.monotonic() < end_a and not auth_ok:
+                    chan.settimeout(0.3)
+                    chunk = chan.recv(4096)
+                    for p in auth_parser.feed(chunk):
+                        if p.msg_type == MsgType.AUTH_RESULT and _json.loads(p.payload.decode("utf-8")).get("status") == "ok":
+                            auth_ok = True
+                assert auth_ok
+                chan.sendall(pack_frame(MsgType.HELLO, hello.to_bytes()))
+            else:
+                cli.sendall(pack_frame(MsgType.HELLO, hello.to_bytes()))
+
             deadline = time.monotonic() + 3.0
             while win._qr_dialog is not None and time.monotonic() < deadline:
                 qapp.processEvents()
                 time.sleep(0.01)
             assert win._qr_dialog is None, "QR dialog did not auto-close after HELLO handshake"
             assert win._connected_device == "ScanPhone"
+            # Clean up test trusted device so developer's local identity DB stays clean
+            if win._security is not None:
+                win._security.revoke_client(ident[4])
         finally:
-            cli.close()
+            if chan is not None:
+                chan.close()
+            else:
+                cli.close()
             qapp.processEvents()
 
         # 5. Re-opening QR dialog works cleanly, and closing MainWindow cascades close & deletion to the QR window
