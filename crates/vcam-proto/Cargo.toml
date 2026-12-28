@@ -5,12 +5,44 @@ edition.workspace = true
 license.workspace = true
 description = "Zero-copy VCAM binary protocol, UDP/NACK/RS-FEC media transport, MPEG-TS muxer, ADB 5037 client, and SIMD pixel pipeline."
 
+[features]
+default = []
+security = [
+    "dep:aes-gcm",
+    "dep:base64",
+    "dep:chacha20poly1305",
+    "dep:hkdf",
+    "dep:hmac",
+    "dep:p256",
+    "dep:rand",
+    "dep:rcgen",
+    "dep:rustls",
+    "dep:rustls-pki-types",
+    "dep:sha2",
+    "dep:x509-parser",
+    "dep:zeroize",
+]
+
 [dependencies]
 fast_image_resize = "5.1"
 rayon = "1.10"
 reed-solomon-simd = "3.0"
 thiserror = "2.0"
 yuvutils-rs = { version = "0.8", features = ["fast_mode"] }
+
+aes-gcm = { version = "0.10", optional = true }
+base64 = { version = "0.22", optional = true }
+chacha20poly1305 = { version = "0.10", optional = true }
+hkdf = { version = "0.12", optional = true }
+hmac = { version = "0.12", optional = true }
+p256 = { version = "0.13", features = ["arithmetic", "ecdsa", "pkcs8"], optional = true }
+rand = { version = "0.8", optional = true }
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+rustls-pki-types = { version = "1.10", optional = true }
+sha2 = { version = "0.10", optional = true }
+x509-parser = { version = "0.16", optional = true }
+zeroize = { version = "1.8", features = ["derive"], optional = true }
 
 [dev-dependencies]
 criterion = "0.5"

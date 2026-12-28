@@ -22,6 +22,9 @@ pub enum MsgType {
     Heartbeat = 0x04,
     Control = 0x05,
     Status = 0x06,
+    AuthHello = 0x07,
+    AuthStep = 0x08,
+    AuthResult = 0x09,
 }
 
 impl MsgType {
@@ -33,6 +36,9 @@ impl MsgType {
             0x04 => Some(Self::Heartbeat),
             0x05 => Some(Self::Control),
             0x06 => Some(Self::Status),
+            0x07 => Some(Self::AuthHello),
+            0x08 => Some(Self::AuthStep),
+            0x09 => Some(Self::AuthResult),
             _ => None,
         }
     }

@@ -20,16 +20,22 @@ from vcam_desktop.protocol.framing import (
 )
 from vcam_desktop.protocol.messages import (
     CodecCapabilityInfo,
+    ConnectUri,
     ControlCommand,
     DeviceCapabilities,
     HelloMessage,
     StatusMessage,
     build_connect_uri,
+    format_host_port,
+    is_ipv6_literal,
     parse_connect_uri,
+    parse_connect_uri_v2,
+    strip_ipv6_brackets,
 )
 
 __all__ = [
     "CodecCapabilityInfo",
+    "ConnectUri",
     "ControlCommand",
     "DeviceCapabilities",
     "FLAG_KEYFRAME",
@@ -48,8 +54,12 @@ __all__ = [
     "build_connect_uri",
     "decode_rotation_flags",
     "encode_rotation_flags",
+    "format_host_port",
+    "is_ipv6_literal",
     "pack_frame",
     "pack_heartbeat_echo",
     "parse_connect_uri",
+    "parse_connect_uri_v2",
     "parse_heartbeat_echo",
+    "strip_ipv6_brackets",
 ]

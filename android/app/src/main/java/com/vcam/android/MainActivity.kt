@@ -35,6 +35,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
@@ -54,10 +55,13 @@ import com.vcam.android.databinding.ActivityMainBinding
 import com.vcam.android.net.AdaptiveBitrateController
 import com.vcam.android.net.StreamClient
 import com.vcam.android.protocol.VcamProtocol
+import com.vcam.android.security.ClientCertGenerator
+import com.vcam.android.security.TrustedHostStore
 import com.vcam.android.ui.ScreenLayoutMath
 import com.vcam.android.ui.UiOrientationPolicy
 import com.vcam.android.ui.ZoomArcDialView
 import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 
@@ -70,7 +74,14 @@ class MainActivity : AppCompatActivity() {
     private lateinit var orientationTracker: DeviceOrientationTracker
     private lateinit var sensorManager: SensorManager
     private lateinit var displayManager: DisplayManager
+    private lateinit var clientIdentity: ClientCertGenerator.Identity
+    private lateinit var trustedHostStore: TrustedHostStore
     private val abrController = AdaptiveBitrateController()
+
+    // Ephemeral encryption policy: ALWAYS defaults to true on every launch (never persisted OFF!)
+    private var encryptionEnabled = true
+    private var pendingQrFingerprint: String? = null
+    private var pendingQrToken: String? = null
 
     private var gyroSensor: Sensor? = null
     private var gyroActive = false
@@ -247,17 +258,19 @@ class MainActivity : AppCompatActivity() {
 
     private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
         val raw = result.contents ?: return@registerForActivityResult
-        val parsed = VcamProtocol.parseConnectUri(raw)
-        if (parsed == null) {
+        val target = VcamProtocol.parseConnectTarget(raw)
+        if (target == null) {
             Toast.makeText(this, getString(R.string.toast_qr_invalid, raw), Toast.LENGTH_SHORT).show()
             return@registerForActivityResult
         }
-        val (host, port) = parsed
-        binding.etHost.setText(host)
-        binding.etPort.setText(port.toString())
-        prefs.host = host
-        prefs.port = port
-        Toast.makeText(this, getString(R.string.toast_qr_filled, host, port), Toast.LENGTH_SHORT).show()
+        binding.etHost.setText(target.host)
+        binding.etPort.setText(target.port.toString())
+        binding.etPairingCode.setText("")
+        prefs.host = target.host
+        prefs.port = target.port
+        pendingQrFingerprint = target.fingerprint.ifEmpty { null }
+        pendingQrToken = target.token.ifEmpty { null }
+        Toast.makeText(this, getString(R.string.toast_qr_filled, target.host, target.port), Toast.LENGTH_SHORT).show()
         mainHandler.postDelayed({ startStreaming() }, 250L)
     }
 
@@ -271,6 +284,10 @@ class MainActivity : AppCompatActivity() {
         applyImmersiveSystemBars()
 
         prefs = PrefsRepository(this)
+        val identityDir = File(filesDir, "vcam_identity")
+        val devLabel = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifEmpty { "FrameVCam Android" }
+        clientIdentity = ClientCertGenerator.loadOrCreate(identityDir, devLabel)
+        trustedHostStore = TrustedHostStore(File(identityDir, "trusted_hosts.json"))
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         displayManager = getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
         gyroSensor = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
@@ -385,6 +402,8 @@ class MainActivity : AppCompatActivity() {
                     if (isStreaming) pushStatusToPc(0.0)
                 }
             },
+            onPendingApproval = { sas -> runOnUiThread { showPendingApprovalUi(sas) } },
+            onSecurityStateChanged = { info -> runOnUiThread { updateSecurityStatusUi(info) } },
         )
         streamClient.setTransportMode(transportMode)
 
@@ -398,6 +417,7 @@ class MainActivity : AppCompatActivity() {
         setupTextureView()
         selectDrawerTab(0)
         setStatusUi(getString(R.string.status_idle), R.color.vcam_text_muted)
+        updateEncryptionToggleUi()
         updateRotationModeUi()
         updateSpecPillText()
         setDrawerExpanded(true)
@@ -559,6 +579,7 @@ class MainActivity : AppCompatActivity() {
 
         if (binding.etHost.hasFocus()) binding.etHost.clearFocus()
         if (binding.etPort.hasFocus()) binding.etPort.clearFocus()
+        if (binding.etPairingCode.hasFocus()) binding.etPairingCode.clearFocus()
         if (hideIme) {
             hideSoftKeyboard()
         }
@@ -1359,8 +1380,41 @@ class MainActivity : AppCompatActivity() {
         }
         binding.etHost.onFocusChangeListener = focusListener
         binding.etPort.onFocusChangeListener = focusListener
+        binding.etPairingCode.onFocusChangeListener = focusListener
         binding.etHost.setOnClickListener { enterKeyboardEditingMode(binding.etHost) }
         binding.etPort.setOnClickListener { enterKeyboardEditingMode(binding.etPort) }
+        binding.etPairingCode.setOnClickListener { enterKeyboardEditingMode(binding.etPairingCode) }
+
+        binding.etPairingCode.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_DONE) {
+                exitKeyboardEditingMode(hideIme = true)
+                true
+            } else {
+                false
+            }
+        }
+
+        binding.btnToggleEncryption.setOnClickListener {
+            if (isStreaming || streamClient.isConnected) return@setOnClickListener
+            if (encryptionEnabled) {
+                AlertDialog.Builder(this)
+                    .setTitle(R.string.sec_warn_plain_title)
+                    .setMessage(R.string.sec_warn_plain_body)
+                    .setPositiveButton(R.string.btn_confirm_plain) { _, _ ->
+                        encryptionEnabled = false
+                        updateEncryptionToggleUi()
+                    }
+                    .setNegativeButton(R.string.btn_cancel, null)
+                    .show()
+            } else {
+                encryptionEnabled = true
+                updateEncryptionToggleUi()
+            }
+        }
+
+        binding.btnCancelApproval.setOnClickListener {
+            stopStreaming(getString(R.string.status_disconnected_manual))
+        }
 
         binding.etPort.setOnEditorActionListener { _, actionId, _ ->
             if (actionId == EditorInfo.IME_ACTION_DONE) {
@@ -1616,6 +1670,7 @@ class MainActivity : AppCompatActivity() {
             add(binding.btnSwitchCam)
             add(binding.ivStreamAction)
             add(binding.preemptedCard)
+            add(binding.approvalCard)
             add(binding.tvBlackoutHint)
             addAll(zoomChipViews)
         }
@@ -1978,14 +2033,61 @@ class MainActivity : AppCompatActivity() {
         setStreamButtonState(StreamBtnState.CONNECTING)
         binding.etHost.isEnabled = false
         binding.etPort.isEnabled = false
+        binding.etPairingCode.isEnabled = false
+        binding.btnToggleEncryption.isEnabled = false
+
+        val pinCode = binding.etPairingCode.text.toString().trim().takeIf { it.isNotEmpty() }
+        val qrFp = pendingQrFingerprint
+        val qrTok = pendingQrToken
+        pendingQrFingerprint = null
+        pendingQrToken = null
+
+        val secConfig = StreamClient.SecurityConfig(
+            encrypted = encryptionEnabled,
+            clientIdentity = clientIdentity,
+            deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim().ifEmpty { "Android" },
+            pinnedServerFingerprint = qrFp,
+            qrToken = qrTok,
+            pairingCode = pinCode,
+            trustedHostStore = trustedHostStore,
+        )
 
         if (!cameraPreempted) {
             encoder = createEncoder(selectedWidth, selectedHeight, selectedFps, activeBitrateKbps)
         }
-        streamClient.connect(host, port, buildHelloPayload())
+        streamClient.connect(host, port, buildHelloPayload(), secConfig)
+    }
+
+    private fun showPendingApprovalUi(sasCode: String) {
+        binding.tvApprovalSas.text = sasCode
+        binding.approvalCard.rotation = currentUiIconAngle
+        binding.approvalWaitingOverlay.visibility = View.VISIBLE
+        setStatusUi(getString(R.string.status_waiting_approval, sasCode), R.color.vcam_warn)
+    }
+
+    private fun updateEncryptionToggleUi() {
+        val colorRes = if (encryptionEnabled) R.color.vcam_success else R.color.vcam_danger
+        val iconRes = if (encryptionEnabled) R.drawable.ic_ms_lock_outline else R.drawable.ic_ms_lock_open_outline
+        val textRes = if (encryptionEnabled) R.string.sec_encrypted_on else R.string.sec_encrypted_off
+        val color = ContextCompat.getColor(this, colorRes)
+        binding.ivEncryptToggle.setImageResource(iconRes)
+        binding.ivEncryptToggle.setColorFilter(color)
+        binding.tvEncryptToggle.setText(textRes)
+        binding.tvEncryptToggle.setTextColor(color)
+        binding.ivStatusLock.setImageResource(iconRes)
+        binding.ivStatusLock.setColorFilter(color)
+    }
+
+    private fun updateSecurityStatusUi(info: StreamClient.SecuritySessionInfo) {
+        val colorRes = if (info.encrypted) R.color.vcam_success else R.color.vcam_danger
+        val iconRes = if (info.encrypted) R.drawable.ic_ms_lock_outline else R.drawable.ic_ms_lock_open_outline
+        binding.ivStatusLock.setImageResource(iconRes)
+        binding.ivStatusLock.setColorFilter(ContextCompat.getColor(this, colorRes))
     }
 
     private fun onStreamConnected() {
+        binding.approvalWaitingOverlay.visibility = View.GONE
+        binding.etPairingCode.setText("")
         try {
             if (!cameraPreempted) {
                 val enc = encoder ?: createEncoder(selectedWidth, selectedHeight, selectedFps, activeBitrateKbps).also {
@@ -2038,8 +2140,12 @@ class MainActivity : AppCompatActivity() {
         streamClient.disconnect()
 
         setStreamButtonState(StreamBtnState.IDLE)
+        binding.approvalWaitingOverlay.visibility = View.GONE
         binding.etHost.isEnabled = true
         binding.etPort.isEnabled = true
+        binding.etPairingCode.isEnabled = true
+        binding.btnToggleEncryption.isEnabled = true
+        updateEncryptionToggleUi()
         setStatusUi(reason ?: getString(R.string.status_idle), R.color.vcam_text_muted)
         binding.tvTelemetry.text = ""
         binding.tvTelemetry.visibility = View.GONE

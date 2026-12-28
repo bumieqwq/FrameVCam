@@ -16,7 +16,7 @@ import java.nio.ByteOrder
 object UdpPacketizer {
     val MAGIC = byteArrayOf('V'.code.toByte(), 'U'.code.toByte())
     const val HEADER_SIZE = 16
-    const val MAX_FRAGMENT_PAYLOAD = 1180 // 16 + 1180 = 1196 bytes <= 1200B safe Wi-Fi MTU
+    const val MAX_FRAGMENT_PAYLOAD = 1080 // Tunnel-safe MTU: 1080 + 20B VU2 hdr + 16B tag + 48B IPv6/UDP = 1164B < 1280B
 
     data class ParsedDatagram(
         val sessionId: Int,

@@ -229,6 +229,15 @@
             android:layout_height="6dp"
             android:background="@drawable/bg_status_dot" />
 
+        <ImageView
+            android:id="@+id/ivStatusLock"
+            android:layout_width="12dp"
+            android:layout_height="12dp"
+            android:layout_marginStart="5dp"
+            android:contentDescription="@null"
+            android:src="@drawable/ic_ms_lock_outline"
+            app:tint="@color/vcam_success" />
+
         <TextView
             android:id="@+id/tvStatus"
             android:layout_width="wrap_content"
@@ -479,6 +488,86 @@
         </LinearLayout>
     </FrameLayout>
 
+    <!-- 6b. Waiting for Desktop Click-to-Approve SAS Verification Overlay -->
+    <FrameLayout
+        android:id="@+id/approvalWaitingOverlay"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:background="#D8090A0D"
+        android:clickable="true"
+        android:elevation="9dp"
+        android:focusable="true"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:id="@+id/approvalCard"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_gravity="center"
+            android:background="@drawable/bg_panel_dark"
+            android:gravity="center_horizontal"
+            android:orientation="vertical"
+            android:paddingStart="24dp"
+            android:paddingTop="18dp"
+            android:paddingEnd="24dp"
+            android:paddingBottom="18dp">
+
+            <ImageView
+                android:layout_width="34dp"
+                android:layout_height="34dp"
+                android:contentDescription="@null"
+                android:src="@drawable/ic_ms_verified_user_outline"
+                app:tint="@color/vcam_accent" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="@string/approval_waiting_title"
+                android:textColor="@color/vcam_white"
+                android:textSize="14sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:id="@+id/tvApprovalSas"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:fontFamily="monospace"
+                android:text="000-000"
+                android:textColor="@color/vcam_accent"
+                android:textSize="22sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:gravity="center"
+                android:maxWidth="240dp"
+                android:text="@string/approval_waiting_sub"
+                android:textColor="@color/vcam_text_muted"
+                android:textSize="11.5sp" />
+
+            <TextView
+                android:id="@+id/btnCancelApproval"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="14dp"
+                android:background="@drawable/bg_input_dark"
+                android:clickable="true"
+                android:focusable="true"
+                android:paddingStart="18dp"
+                android:paddingTop="7dp"
+                android:paddingEnd="18dp"
+                android:paddingBottom="7dp"
+                android:text="@string/approval_cancel"
+                android:textColor="@color/vcam_text"
+                android:textSize="12sp"
+                android:textStyle="bold" />
+        </LinearLayout>
+    </FrameLayout>
+
     <!-- 7. Rotatable Compact 2-Tab Settings Panel (Link | Video, IME-aware) -->
     <com.vcam.android.ui.RotatableFrameLayout
         android:id="@+id/drawerRotator"
@@ -601,6 +690,73 @@
                                 android:textColor="@color/vcam_text"
                                 android:textColorHint="@color/vcam_text_muted"
                                 android:textSize="13sp" />
+                        </LinearLayout>
+
+                        <TextView
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="10dp"
+                            android:text="@string/label_security"
+                            android:textColor="@color/vcam_text_muted"
+                            android:textSize="11sp"
+                            android:textStyle="bold" />
+
+                        <LinearLayout
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="5dp"
+                            android:gravity="center_vertical"
+                            android:orientation="horizontal">
+
+                            <EditText
+                                android:id="@+id/etPairingCode"
+                                android:layout_width="0dp"
+                                android:layout_height="38dp"
+                                android:layout_weight="1"
+                                android:background="@drawable/bg_input_dark"
+                                android:fontFamily="monospace"
+                                android:hint="@string/hint_pairing_code"
+                                android:imeOptions="actionDone|flagNoExtractUi"
+                                android:inputType="number"
+                                android:maxLength="6"
+                                android:paddingStart="10dp"
+                                android:paddingEnd="10dp"
+                                android:singleLine="true"
+                                android:textColor="@color/vcam_text"
+                                android:textColorHint="@color/vcam_text_muted"
+                                android:textSize="12.5sp" />
+
+                            <LinearLayout
+                                android:id="@+id/btnToggleEncryption"
+                                android:layout_width="wrap_content"
+                                android:layout_height="38dp"
+                                android:layout_marginStart="8dp"
+                                android:background="@drawable/bg_input_dark"
+                                android:clickable="true"
+                                android:focusable="true"
+                                android:gravity="center_vertical"
+                                android:orientation="horizontal"
+                                android:paddingStart="9dp"
+                                android:paddingEnd="9dp">
+
+                                <ImageView
+                                    android:id="@+id/ivEncryptToggle"
+                                    android:layout_width="15dp"
+                                    android:layout_height="15dp"
+                                    android:contentDescription="@null"
+                                    android:src="@drawable/ic_ms_lock_outline"
+                                    app:tint="@color/vcam_success" />
+
+                                <TextView
+                                    android:id="@+id/tvEncryptToggle"
+                                    android:layout_width="wrap_content"
+                                    android:layout_height="wrap_content"
+                                    android:layout_marginStart="4dp"
+                                    android:text="@string/sec_encrypted_on"
+                                    android:textColor="@color/vcam_success"
+                                    android:textSize="11.5sp"
+                                    android:textStyle="bold" />
+                            </LinearLayout>
                         </LinearLayout>
 
                         <TextView

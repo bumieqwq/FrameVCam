@@ -136,3 +136,30 @@ def test_control_commands_and_max_payload_guard() -> None:
 
     with pytest.raises(ValueError):
         pack_frame(MsgType.VIDEO_FRAME, b"\x00" * (9 * 1024 * 1024))
+
+
+def test_connect_uri_v2_and_ipv6_parsing() -> None:
+    from vcam_desktop.protocol import format_host_port, parse_connect_uri_v2
+
+    # IPv6 bracketed host:port and URI roundtrip
+    assert format_host_port("fd7a:115c:a1e0::10", 9000) == "[fd7a:115c:a1e0::10]:9000"
+    assert format_host_port("192.0.2.10", 9000) == "192.0.2.10:9000"
+    assert parse_connect_uri("[fd7a:115c:a1e0::10]:9000") == ("fd7a:115c:a1e0::10", 9000)
+    assert parse_connect_uri("fd7a:115c:a1e0::10") is None  # bare IPv6 without port
+
+    v2_uri = build_connect_uri(
+        "fd7a:115c:a1e0::10",
+        9443,
+        version=2,
+        fingerprint="AbCdEf0123456789_-ab",
+        token="TokEn9876543210_-xy",
+    )
+    assert v2_uri.startswith("vcam://connect?v=2&")
+    parsed = parse_connect_uri_v2(v2_uri)
+    assert parsed is not None
+    assert parsed.host == "fd7a:115c:a1e0::10"
+    assert parsed.port == 9443
+    assert parsed.version == 2
+    assert parsed.fingerprint == "AbCdEf0123456789_-ab"
+    assert parsed.token == "TokEn9876543210_-xy"
+

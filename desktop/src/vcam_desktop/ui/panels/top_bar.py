@@ -92,6 +92,12 @@ class TopBar(QWidget):
         self.metrics_pill = LinkMetricsPill(self)
         layout.addWidget(self.metrics_pill)
 
+        self.sec_badge_btn = QPushButton(self)
+        self.sec_badge_btn.setObjectName("IconBtn")
+        self.sec_badge_btn.setIcon(load_icon("lock-outline", PALETTE["live_text"], 16))
+        self.sec_badge_btn.setIconSize(icon_size(16))
+        layout.addWidget(self.sec_badge_btn)
+
         layout.addWidget(make_divider(vertical=True, parent=self))
 
         # 4. Language toggle, focus toggle & primary listener action
@@ -133,3 +139,22 @@ class TopBar(QWidget):
         self.lang_btn.setToolTip(tr("lang.toggle_tip", lang))
         self.theater_btn.setToolTip(tr("top.theater_tip", lang))
         self.server_btn.setText(tr("top.stop" if server_running else "top.start", lang))
+
+    def set_security_indicator(
+        self,
+        lang: str,
+        *,
+        encryption_enabled: bool,
+        loopback_plaintext: bool,
+        active_cipher: str = "",
+    ) -> None:
+        if not encryption_enabled:
+            self.sec_badge_btn.setIcon(load_icon("lock-open-outline", PALETTE["danger_text"], 16))
+            self.sec_badge_btn.setToolTip(tr("top.sec_plain_tip", lang))
+        elif loopback_plaintext:
+            self.sec_badge_btn.setIcon(load_icon("lock-open-outline", PALETTE["warn_text"], 16))
+            self.sec_badge_btn.setToolTip(tr("top.sec_loopback_tip", lang))
+        else:
+            self.sec_badge_btn.setIcon(load_icon("lock-outline", PALETTE["live_text"], 16))
+            base = tr("top.sec_encrypted_tip", lang)
+            self.sec_badge_btn.setToolTip(f"{base}\n{active_cipher}" if active_cipher else base)

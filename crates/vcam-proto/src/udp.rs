@@ -137,6 +137,10 @@ impl UdpMediaAssembler {
         }
     }
 
+    pub fn set_max_frame_age(&mut self, max_frame_age_sec: f64) {
+        self.max_frame_age_sec = max_frame_age_sec.clamp(0.04, 0.25);
+    }
+
     pub fn reset(&mut self, session_id: u16) {
         self.session_id = session_id;
         self.pending.clear();

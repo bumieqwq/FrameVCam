@@ -21,6 +21,9 @@ object VcamProtocol {
     const val MSG_HEARTBEAT: Byte = 0x04
     const val MSG_CONTROL: Byte = 0x05
     const val MSG_STATUS: Byte = 0x06
+    const val MSG_AUTH_HELLO: Byte = 0x07
+    const val MSG_AUTH_STEP: Byte = 0x08
+    const val MSG_AUTH_RESULT: Byte = 0x09
 
     const val FLAG_KEYFRAME: Int = 0x0001
     const val ROTATION_MASK: Int = 0x0006
@@ -340,7 +343,24 @@ object VcamProtocol {
         return json.toByteArray(StandardCharsets.UTF_8)
     }
 
-    fun parseConnectUri(raw: String): Pair<String, Int>? {
+    data class ConnectTarget(
+        val host: String,
+        val port: Int,
+        val version: Int = 1,
+        val fingerprint: String = "",
+        val token: String = "",
+    )
+
+    fun stripIpv6Brackets(raw: String): String {
+        val t = raw.trim()
+        return if (t.startsWith("[") && t.endsWith("]") && t.length > 2) {
+            t.substring(1, t.length - 1).trim()
+        } else {
+            t
+        }
+    }
+
+    fun parseConnectTarget(raw: String): ConnectTarget? {
         val text = raw.trim()
         if (text.isEmpty()) return null
         if (text.startsWith("vcam://")) {
@@ -350,24 +370,54 @@ object VcamProtocol {
                 .split('&')
                 .mapNotNull { part ->
                     val eq = part.indexOf('=')
-                    if (eq <= 0) null else part.substring(0, eq) to part.substring(eq + 1)
+                    if (eq <= 0) {
+                        null
+                    } else {
+                        val key = part.substring(0, eq)
+                        val value = java.net.URLDecoder.decode(part.substring(eq + 1), "UTF-8")
+                        key to value
+                    }
                 }
                 .toMap()
-            val host = params["host"]?.trim().orEmpty()
+            val host = stripIpv6Brackets(params["host"].orEmpty())
             val port = params["port"]?.trim()?.toIntOrNull() ?: return null
+            if (host.isEmpty() || port !in 1..65535) return null
+            val fp = params["fp"]?.trim().orEmpty()
+            val tok = params["tok"]?.trim().orEmpty()
+            var ver = params["v"]?.trim()?.toIntOrNull() ?: 1
+            if (fp.isNotEmpty() || tok.isNotEmpty()) {
+                ver = maxOf(ver, 2)
+            }
+            return ConnectTarget(host = host, port = port, version = ver, fingerprint = fp, token = tok)
+        }
+        // Bracketed IPv6 literal: [fd7a:115c:a1e0::1]:9000
+        if (text.startsWith("[")) {
+            val closeIdx = text.indexOf(']')
+            if (closeIdx <= 1) return null
+            val host = text.substring(1, closeIdx).trim()
+            val rest = text.substring(closeIdx + 1).trim()
+            if (!rest.startsWith(":")) return null
+            val port = rest.substring(1).trim().toIntOrNull() ?: return null
             if (host.isNotEmpty() && port in 1..65535) {
-                return host to port
+                return ConnectTarget(host = host, port = port, version = 1)
             }
             return null
         }
-        val colon = text.lastIndexOf(':')
-        if (colon > 0 && colon < text.length - 1) {
-            val host = text.substring(0, colon).trim()
-            val port = text.substring(colon + 1).trim().toIntOrNull() ?: return null
+        // Standard IPv4 / hostname with single colon
+        val firstColon = text.indexOf(':')
+        val lastColon = text.lastIndexOf(':')
+        if (firstColon > 0 && firstColon == lastColon && lastColon < text.length - 1) {
+            val host = text.substring(0, lastColon).trim()
+            val port = text.substring(lastColon + 1).trim().toIntOrNull() ?: return null
             if (host.isNotEmpty() && port in 1..65535) {
-                return host to port
+                return ConnectTarget(host = host, port = port, version = 1)
             }
         }
         return null
+    }
+
+    fun parseConnectUri(raw: String): Pair<String, Int>? {
+        val target = parseConnectTarget(raw) ?: return null
+        return target.host to target.port
     }
 }

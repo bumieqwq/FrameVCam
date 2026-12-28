@@ -16,10 +16,14 @@ from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QApplication,
     QComboBox,
+    QDialog,
+    QFrame,
     QHBoxLayout,
     QInputDialog,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QMainWindow,
     QMessageBox,
     QPushButton,
@@ -67,7 +71,12 @@ from vcam_desktop.net import (
     AdbDeviceMonitor,
     ClientCallbacks,
     NetworkInterface,
+    PendingApproval,
+    SecurityManager,
     VcamTcpServer,
+    allow_port_windows_uac,
+    diagnose_firewall,
+    generate_ephemeral_client_identity,
     get_network_interfaces,
     list_adb_devices,
     setup_usb_reverse,
@@ -76,7 +85,13 @@ from vcam_desktop.net.obs_plugin_installer import (
     is_obs_plugin_installed,
 )
 from vcam_desktop.net.obs_stream_server import ObsStreamServer
-from vcam_desktop.protocol import ControlCommand, DeviceCapabilities, HelloMessage, StatusMessage
+from vcam_desktop.protocol import (
+    ControlCommand,
+    DeviceCapabilities,
+    HelloMessage,
+    StatusMessage,
+    format_host_port,
+)
 from vcam_desktop.ui.clean_feed_window import CleanFeedWindow
 from vcam_desktop.ui.crop_canvas import CropCanvas
 from vcam_desktop.ui.i18n import (
@@ -171,6 +186,9 @@ class MainWindow(QMainWindow):
     sig_usb_reverse_restored = Signal(object, int)
     sig_codec_fallback = Signal(str)
     sig_engine_fallback = Signal(str, str, str)
+    sig_security_changed = Signal(object)
+    sig_approval_requested = Signal(object)
+    sig_pairing_state_changed = Signal()
 
     def __init__(
         self,
@@ -231,8 +249,21 @@ class MainWindow(QMainWindow):
         )
         self._decode_worker.start()
 
+        self._security: SecurityManager | None = None
+        try:
+            self._security = SecurityManager(
+                on_approval_requested=self._on_approval_requested_from_server,
+                on_pairing_state_changed=self.sig_pairing_state_changed.emit,
+            )
+        except Exception as exc:
+            logger.warning("SecurityManager unavailable (vcam_core security bindings missing): %s", exc)
+        self._active_security_info: dict[str, object] = {}
+        self._pending_approval_queue: list[PendingApproval] = []
+        self._current_approval: PendingApproval | None = None
+        self._synthetic_client_spki_hex: str = ""
+
         self._server = VcamTcpServer(
-            host="0.0.0.0",
+            host="::",
             port=self._cfg.port,
             callbacks=ClientCallbacks(
                 on_connected=self.sig_client_connected.emit,
@@ -242,7 +273,9 @@ class MainWindow(QMainWindow):
                 on_video_frame=self._on_video_frame,
                 on_status=self.sig_status.emit,
                 on_error=self.sig_error.emit,
+                on_security_changed=self.sig_security_changed.emit,
             ),
+            security_manager=self._security,
         )
         self._server.set_rx_fps_provider(lambda: self._rx_fps)
 
@@ -341,6 +374,7 @@ class MainWindow(QMainWindow):
         self._usb_btn = self._top_bar.usb_btn
         self._conn_badge = self._top_bar.conn_badge
         self._metrics_pill = self._top_bar.metrics_pill
+        self._sec_badge_btn = self._top_bar.sec_badge_btn
         self._proto_badge = self._metrics_pill.proto_badge
         self._rtt_badge = self._metrics_pill.rtt_label
         self._loss_badge = self._metrics_pill.loss_label
@@ -366,6 +400,39 @@ class MainWindow(QMainWindow):
         for mode_key, chip in self._aspect_chips.items():
             chip.clicked.connect(lambda _c=False, k=mode_key: self._select_aspect_mode(k))
         canvas_col.addWidget(self._canvas_toolbar)
+
+        # Non-blocking Click-to-Approve verification banner (hidden unless a phone knocks)
+        self._approval_banner = QFrame(stage)
+        self._approval_banner.setObjectName("Card")
+        ab_layout = QHBoxLayout(self._approval_banner)
+        ab_layout.setContentsMargins(12, 8, 12, 8)
+        ab_layout.setSpacing(10)
+        self._approve_icon_lbl = QLabel(self._approval_banner)
+        self._approve_icon_lbl.setPixmap(load_icon("verified-user-outline", PALETTE["warn_text"], 20).pixmap(20, 20))
+        ab_layout.addWidget(self._approve_icon_lbl)
+        ab_text_col = QVBoxLayout()
+        ab_text_col.setSpacing(2)
+        self._approve_title_lbl = QLabel(self._approval_banner)
+        self._approve_title_lbl.setObjectName("DialogTitle")
+        self._approve_sub_lbl = QLabel(self._approval_banner)
+        self._approve_sub_lbl.setObjectName("MonoValue")
+        self._approve_warn_lbl = QLabel(self._approval_banner)
+        self._approve_warn_lbl.setObjectName("StatusBadgeWarn")
+        self._approve_warn_lbl.setVisible(False)
+        ab_text_col.addWidget(self._approve_title_lbl)
+        ab_text_col.addWidget(self._approve_sub_lbl)
+        ab_text_col.addWidget(self._approve_warn_lbl)
+        ab_layout.addLayout(ab_text_col, 1)
+        self._approve_reject_btn = QPushButton(self._approval_banner)
+        self._approve_reject_btn.setObjectName("DangerBtn")
+        self._approve_once_btn = QPushButton(self._approval_banner)
+        self._approve_trust_btn = QPushButton(self._approval_banner)
+        self._approve_trust_btn.setObjectName("SuccessBtn")
+        ab_layout.addWidget(self._approve_reject_btn)
+        ab_layout.addWidget(self._approve_once_btn)
+        ab_layout.addWidget(self._approve_trust_btn)
+        self._approval_banner.setVisible(False)
+        canvas_col.addWidget(self._approval_banner)
 
         self._canvas = CropCanvas(stage)
         self._canvas.set_language(self._lang)
@@ -448,10 +515,17 @@ class MainWindow(QMainWindow):
         self._nvdec_hw_scale_check = self._advanced_panel.nvdec_hw_scale_check
         self._abr_check = self._advanced_panel.abr_check
         self._live_br_lbl = self._advanced_panel.live_br_lbl
+        self._enc_check = self._advanced_panel.enc_check
+        self._loopback_plain_check = self._advanced_panel.loopback_plain_check
+        self._bind_combo = self._advanced_panel.bind_combo
+        self._trusted_btn = self._advanced_panel.trusted_btn
+        self._fw_btn = self._advanced_panel.fw_btn
+        self._sec_status_lbl = self._advanced_panel.sec_status_lbl
         self._eco_check = self._advanced_panel.eco_check
         self._sim_btn = self._advanced_panel.sim_btn
 
         self._set_remote_controls_enabled(False)
+        self._refresh_security_ui()
 
         body.addWidget(self._side_tabs)
         outer.addLayout(body, stretch=1)
@@ -478,6 +552,7 @@ class MainWindow(QMainWindow):
         self._copy_btn.clicked.connect(self._copy_endpoint)
         self._qr_btn.clicked.connect(self._open_qr_dialog)
         self._usb_btn.clicked.connect(self._setup_usb_wired)
+        self._sec_badge_btn.clicked.connect(self._on_security_badge_clicked)
         self._lang_btn.clicked.connect(self.toggle_language)
         self._theater_btn.toggled.connect(self.toggle_theater_mode)
         self._server_btn.clicked.connect(self._toggle_server)
@@ -542,6 +617,13 @@ class MainWindow(QMainWindow):
             lambda: self._server.send_control(ControlCommand.request_keyframe())
         )
         self._sim_btn.clicked.connect(self._toggle_synthetic_stream)
+        self._enc_check.clicked.connect(self._on_enc_check_clicked)
+        self._loopback_plain_check.clicked.connect(self._on_loopback_plain_clicked)
+        self._trusted_btn.clicked.connect(self._open_trusted_devices_dialog)
+        self._fw_btn.clicked.connect(self._open_firewall_diagnostics)
+        self._approve_reject_btn.clicked.connect(lambda: self._resolve_current_approval("reject"))
+        self._approve_once_btn.clicked.connect(lambda: self._resolve_current_approval("once"))
+        self._approve_trust_btn.clicked.connect(lambda: self._resolve_current_approval("trust"))
 
         self.sig_client_connected.connect(self._on_client_connected)
         self.sig_client_disconnected.connect(self._on_client_disconnected)
@@ -553,6 +635,9 @@ class MainWindow(QMainWindow):
         self.sig_usb_reverse_restored.connect(self._on_usb_reverse_restored)
         self.sig_codec_fallback.connect(self._on_codec_fallback_triggered)
         self.sig_engine_fallback.connect(self._on_engine_fallback_triggered)
+        self.sig_security_changed.connect(self._on_security_changed)
+        self.sig_approval_requested.connect(self._on_approval_requested)
+        self.sig_pairing_state_changed.connect(self._on_pairing_state_changed)
 
     def _apply_config_to_controls(self) -> None:
         self._select_aspect_mode(self._cfg.aspect_mode, adjust_now=False)
@@ -659,7 +744,16 @@ class MainWindow(QMainWindow):
             connected=bool(self._connected_device),
         )
         sim_running = bool(self._synthetic is not None and self._synthetic.is_running)
-        self._advanced_panel.retranslate_ui(norm, sim_running=sim_running)
+        self._advanced_panel.retranslate_ui(
+            norm,
+            sim_running=sim_running,
+            trusted_count=len(self._security.list_trusted_clients()) if self._security else 0,
+            encryption_enabled=self._security.encryption_enabled if self._security else False,
+            loopback_plaintext=self._security.loopback_plaintext_allowed if self._security else False,
+            cipher_label=self._format_security_cipher_label(),
+        )
+        self._refresh_security_ui()
+        self._refresh_approval_banner_texts()
 
         self._refresh_conn_badge()
         self._relabel_ip_combo()
@@ -943,7 +1037,7 @@ class MainWindow(QMainWindow):
             self._cfg.last_host = str(self._ip_combo.currentData())
 
     def _copy_endpoint(self) -> None:
-        endpoint = f"{self._selected_ip()}:{self._port_spin.value()}"
+        endpoint = format_host_port(self._selected_ip(), int(self._port_spin.value()))
         QGuiApplication.clipboard().setText(endpoint)
         self._status_left.setText(tr("status.copied", self._lang, endpoint=endpoint))
 
@@ -974,6 +1068,7 @@ class MainWindow(QMainWindow):
             parent=self,
             interfaces=self._interfaces,
             lang=self._lang,
+            security_manager=self._security,
         )
         self._qr_dialog = dlg
         dlg.host_selected.connect(self._select_ip)
@@ -1165,8 +1260,10 @@ class MainWindow(QMainWindow):
             return
 
         port = int(self._port_spin.value())
+        bind_mode = str(self._bind_combo.currentData() or "all")
+        bind_host = self._selected_ip() if bind_mode == "nic" else "::"
         try:
-            bound = self._server.start(port=port)
+            bound = self._server.start(port=port, host=bind_host)
         except OSError as exc:
             QMessageBox.critical(
                 self,
@@ -2290,6 +2387,250 @@ class MainWindow(QMainWindow):
         self._clean_feed_win = None
         self._clean_feed_btn.setChecked(False)
 
+    # ------------------------------------------------------------------ Security, Approvals & Firewall
+    def _format_security_cipher_label(self) -> str:
+        if self._active_security_info.get("encrypted"):
+            mc = str(self._active_security_info.get("media_cipher", ""))
+            if mc == "aes128gcm":
+                return "AES-128-GCM (HW)"
+            if mc == "chacha20poly1305":
+                return "ChaCha20-Poly1305"
+            return str(self._active_security_info.get("tls_cipher") or "TLS 1.3")
+        if self._security is not None:
+            return "AES-HW / ChaCha20" if self._security.has_hardware_aes else "ChaCha20-Poly1305"
+        return "Plain"
+
+    def _refresh_security_ui(self) -> None:
+        sec = self._security
+        enc_on = sec.encryption_enabled if sec is not None else False
+        lb_plain = sec.loopback_plaintext_allowed if sec is not None else False
+        trusted_n = len(sec.list_trusted_clients()) if sec is not None else 0
+        cipher_lbl = self._format_security_cipher_label()
+
+        self._enc_check.blockSignals(True)
+        self._enc_check.setChecked(enc_on)
+        self._enc_check.setEnabled(sec is not None)
+        self._enc_check.blockSignals(False)
+
+        self._loopback_plain_check.blockSignals(True)
+        self._loopback_plain_check.setChecked(lb_plain)
+        self._loopback_plain_check.setEnabled(sec is not None and enc_on)
+        self._loopback_plain_check.blockSignals(False)
+
+        self._trusted_btn.setEnabled(sec is not None)
+        self._trusted_btn.setText(tr("adv.trusted_btn", self._lang, n=trusted_n))
+        if not enc_on:
+            self._sec_status_lbl.setText(tr("adv.sec_note_plain", self._lang))
+        elif lb_plain:
+            self._sec_status_lbl.setText(tr("adv.sec_note_loopback", self._lang))
+        else:
+            self._sec_status_lbl.setText(tr("adv.sec_note_enc", self._lang, cipher=cipher_lbl))
+
+        self._top_bar.set_security_indicator(
+            self._lang,
+            encryption_enabled=enc_on,
+            loopback_plaintext=lb_plain,
+            active_cipher=cipher_lbl if self._active_security_info.get("encrypted") else "",
+        )
+
+    def _on_security_badge_clicked(self) -> None:
+        if self._theater_mode:
+            self.toggle_theater_mode(False)
+        self._side_tabs.set_current_key("advanced")
+
+    def _on_security_changed(self, info: object) -> None:
+        self._active_security_info = dict(info) if isinstance(info, dict) else {}
+        self._refresh_security_ui()
+
+    def _on_pairing_state_changed(self) -> None:
+        if self._qr_dialog is not None:
+            try:
+                self._qr_dialog._refresh_code_ui()
+                self._qr_dialog._refresh_qr()
+            except RuntimeError:
+                self._qr_dialog = None
+
+    def _on_enc_check_clicked(self, checked: bool) -> None:
+        if self._security is None:
+            return
+        if not checked:
+            reply = QMessageBox.warning(
+                self,
+                tr("adv.warn_enc_title", self._lang),
+                tr("adv.warn_enc_body", self._lang),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                self._refresh_security_ui()
+                return
+            self._security.set_encryption_enabled(False)
+        else:
+            self._security.set_encryption_enabled(True)
+        self._refresh_security_ui()
+
+    def _on_loopback_plain_clicked(self, checked: bool) -> None:
+        if self._security is None:
+            return
+        if checked:
+            reply = QMessageBox.warning(
+                self,
+                tr("adv.warn_loopback_title", self._lang),
+                tr("adv.warn_loopback_body", self._lang),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                self._refresh_security_ui()
+                return
+            self._security.set_loopback_plaintext_allowed(True)
+        else:
+            self._security.set_loopback_plaintext_allowed(False)
+        self._refresh_security_ui()
+
+    def _on_approval_requested_from_server(self, req: PendingApproval) -> None:
+        # Silently allow our own built-in synthetic test stream once without touching paired_devices.json
+        if self._synthetic_client_spki_hex and req.client_spki_hex == self._synthetic_client_spki_hex:
+            req.resolve("once")
+            return
+        self.sig_approval_requested.emit(req)
+
+    def _on_approval_requested(self, req: object) -> None:
+        if not isinstance(req, PendingApproval):
+            return
+        self._pending_approval_queue.append(req)
+        if self._current_approval is None:
+            self._show_next_approval()
+
+    def _show_next_approval(self) -> None:
+        while self._pending_approval_queue:
+            nxt = self._pending_approval_queue.pop(0)
+            if nxt.decision:
+                continue
+            self._current_approval = nxt
+            self._refresh_approval_banner_texts()
+            self._approval_banner.setVisible(True)
+            return
+        self._current_approval = None
+        self._approval_banner.setVisible(False)
+
+    def _refresh_approval_banner_texts(self) -> None:
+        self._approve_reject_btn.setText(tr("approve.reject", self._lang))
+        self._approve_once_btn.setText(tr("approve.once", self._lang))
+        self._approve_trust_btn.setText(tr("approve.trust", self._lang))
+        req = self._current_approval
+        if req is None:
+            return
+        self._approve_title_lbl.setText(
+            tr("approve.title", self._lang, device=req.device_name, ip=req.peer_ip)
+        )
+        self._approve_sub_lbl.setText(
+            f"{tr('approve.sas', self._lang, sas=req.sas_code)} · FP {req.client_short_fp[:10]}"
+        )
+        if req.will_replace_device:
+            self._approve_warn_lbl.setText(
+                tr("approve.replace_warn", self._lang, cur=req.will_replace_device)
+            )
+            self._approve_warn_lbl.setVisible(True)
+        else:
+            self._approve_warn_lbl.setVisible(False)
+
+    def _resolve_current_approval(self, decision: str) -> None:
+        req = self._current_approval
+        if req is not None:
+            req.resolve(decision)
+        self._show_next_approval()
+        self._refresh_security_ui()
+
+    def _open_trusted_devices_dialog(self) -> None:
+        if self._security is None:
+            return
+        dlg = QDialog(self)
+        dlg.setWindowTitle(tr("trusted.title", self._lang))
+        dlg.setMinimumWidth(420)
+        dlg.setStyleSheet(DARK_STYLESHEET)
+        v = QVBoxLayout(dlg)
+        lst = QListWidget(dlg)
+        v.addWidget(lst, 1)
+        empty_lbl = QLabel(tr("trusted.empty", self._lang), dlg)
+        empty_lbl.setObjectName("MutedLabel")
+        empty_lbl.setWordWrap(True)
+        v.addWidget(empty_lbl)
+
+        def _populate() -> None:
+            lst.clear()
+            devs = self._security.list_trusted_clients()
+            empty_lbl.setVisible(not devs)
+            lst.setVisible(bool(devs))
+            for d in devs:
+                item = QListWidgetItem(f"{d.device_name}  ({d.short_fp})")
+                item.setData(Qt.ItemDataRole.UserRole, d.client_spki_hex)
+                lst.addItem(item)
+            self._refresh_security_ui()
+
+        row = QHBoxLayout()
+        revoke_btn = QPushButton(tr("trusted.revoke", self._lang), dlg)
+        clear_btn = QPushButton(tr("trusted.clear_all", self._lang), dlg)
+        clear_btn.setObjectName("DangerBtn")
+        close_btn = QPushButton(tr("trusted.close", self._lang), dlg)
+
+        def _revoke() -> None:
+            it = lst.currentItem()
+            if it is not None:
+                self._security.revoke_client(str(it.data(Qt.ItemDataRole.UserRole)))
+                _populate()
+
+        def _clear() -> None:
+            self._security.clear_trusted_clients()
+            _populate()
+
+        revoke_btn.clicked.connect(_revoke)
+        clear_btn.clicked.connect(_clear)
+        close_btn.clicked.connect(dlg.accept)
+        row.addWidget(revoke_btn)
+        row.addWidget(clear_btn)
+        row.addStretch(1)
+        row.addWidget(close_btn)
+        v.addLayout(row)
+        _populate()
+        apply_windows_dark_titlebar(dlg)
+        dlg.exec()
+        self._refresh_security_ui()
+
+    def _open_firewall_diagnostics(self) -> None:
+        port = self._server.bound_port if (self._server.is_running and self._server.bound_port > 0) else int(self._port_spin.value())
+        diag = diagnose_firewall(port, lang=self._lang)
+        lines = [diag.summary]
+        if diag.public_tunnel_adapters:
+            lines.append("Public/Tunnel NICs: " + ", ".join(diag.public_tunnel_adapters))
+        if diag.details:
+            lines.append(diag.details)
+        body = "\n\n".join(lines)
+        if diag.can_elevate_windows:
+            box = QMessageBox(self)
+            box.setWindowTitle(tr("fw.title", self._lang))
+            box.setIcon(QMessageBox.Icon.Warning if diag.severity == "warn" else QMessageBox.Icon.Information)
+            box.setText(body)
+            uac_btn = box.addButton(tr("fw.allow_uac", self._lang, port=port), QMessageBox.ButtonRole.ActionRole)
+            box.addButton(QMessageBox.StandardButton.Close)
+            box.exec()
+            if box.clickedButton() is uac_btn:
+                confirm = QMessageBox.question(
+                    self,
+                    tr("fw.title", self._lang),
+                    tr("fw.uac_confirm", self._lang, port=port),
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Cancel,
+                )
+                if confirm == QMessageBox.StandardButton.Yes:
+                    ok, msg = allow_port_windows_uac(port)
+                    if ok:
+                        QMessageBox.information(self, tr("fw.title", self._lang), msg)
+                    else:
+                        QMessageBox.warning(self, tr("fw.title", self._lang), msg)
+        else:
+            QMessageBox.information(self, tr("fw.title", self._lang), body)
+
     # ------------------------------------------------------------------ Built-in Synthetic Test
     def _toggle_synthetic_stream(self) -> None:
         if self._synthetic is not None and self._synthetic.is_running:
@@ -2301,18 +2642,35 @@ class MainWindow(QMainWindow):
             if not self._server.is_running:
                 return
 
+        use_enc = bool(
+            self._security is not None
+            and not self._security.is_plaintext_allowed_for_ip("127.0.0.1")
+        )
+        client_ident = None
+        expected_fp = None
+        if use_enc and self._security is not None:
+            client_ident = generate_ephemeral_client_identity("VCam-TestSource")
+            self._synthetic_client_spki_hex = client_ident[4]
+            expected_fp = self._security.server_short_fingerprint
+        else:
+            self._synthetic_client_spki_hex = ""
+
         self._synthetic = SyntheticH264Streamer(
             host="127.0.0.1",
             port=self._server.bound_port,
             width=1280,
             height=720,
             fps=30,
+            encrypted=use_enc,
+            expected_server_fingerprint=expected_fp,
+            client_identity=client_ident,
         )
         self._synthetic.start()
         self._sim_btn.setText(tr("adv.sim_stop", self._lang))
         self._sim_btn.setIcon(load_icon("stop", PALETTE["text_primary"], 15))
 
     def _stop_synthetic_stream(self) -> None:
+        self._synthetic_client_spki_hex = ""
         if self._synthetic is not None:
             self._synthetic.stop()
             self._synthetic = None
@@ -2455,6 +2813,9 @@ class MainWindow(QMainWindow):
         self._stop_synthetic_stream()
         self._stop_vcam()
         self._server.stop()
+        if self._security is not None:
+            # Always restore default encrypted policy on exit (ephemeral guardrails never persist)
+            self._security.reset_ephemeral_policy()
         self._decode_worker.stop()
         self._decoder.close()
         try:

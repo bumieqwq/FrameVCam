@@ -95,7 +95,50 @@ class AdvancedPanel(QWidget):
         dv.addWidget(self.nvdec_hw_scale_check)
         root.addWidget(self.dec_sec)
 
-        # -------------------------------------------------------------- Section 3: Preview & Debug
+        # -------------------------------------------------------------- Section 3: Security & Tunnel
+        self.sec_sec = InspectorSection("", icon_name="shield-outline", top_divider=True, parent=self)
+        sv = self.sec_sec.body_layout
+
+        self.enc_check = QCheckBox(self.sec_sec)
+        self.enc_check.setChecked(True)
+        sv.addWidget(self.enc_check)
+
+        self.loopback_plain_check = QCheckBox(self.sec_sec)
+        self.loopback_plain_check.setChecked(False)
+        sv.addWidget(self.loopback_plain_check)
+
+        bind_row = QHBoxLayout()
+        bind_row.setSpacing(8)
+        self._bind_lbl = QLabel(self.sec_sec)
+        bind_row.addWidget(self._bind_lbl)
+        self.bind_combo = QComboBox(self.sec_sec)
+        self.bind_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.bind_combo.setMinimumContentsLength(10)
+        self.bind_combo.addItem("", "all")
+        self.bind_combo.addItem("", "nic")
+        bind_row.addWidget(self.bind_combo, 1)
+        sv.addLayout(bind_row)
+
+        sec_btn_row = QHBoxLayout()
+        sec_btn_row.setSpacing(6)
+        self.trusted_btn = QPushButton(self.sec_sec)
+        self.trusted_btn.setIcon(load_icon("verified-user-outline", PALETTE["text_secondary"], 15))
+        self.trusted_btn.setIconSize(icon_size(15))
+        self.fw_btn = QPushButton(self.sec_sec)
+        self.fw_btn.setIcon(load_icon("shield-outline", PALETTE["text_secondary"], 15))
+        self.fw_btn.setIconSize(icon_size(15))
+        sec_btn_row.addWidget(self.trusted_btn, 1)
+        sec_btn_row.addWidget(self.fw_btn, 1)
+        sv.addLayout(sec_btn_row)
+
+        self.sec_status_lbl = QLabel(self.sec_sec)
+        self.sec_status_lbl.setObjectName("MutedLabel")
+        self.sec_status_lbl.setWordWrap(True)
+        sv.addWidget(self.sec_status_lbl)
+
+        root.addWidget(self.sec_sec)
+
+        # -------------------------------------------------------------- Section 4: Preview & Debug
         self.dbg_sec = InspectorSection("", icon_name="play-arrow", top_divider=True, parent=self)
         pv = self.dbg_sec.body_layout
 
@@ -115,7 +158,16 @@ class AdvancedPanel(QWidget):
 
         self.retranslate_ui(lang, sim_running=False)
 
-    def retranslate_ui(self, lang: str, *, sim_running: bool) -> None:
+    def retranslate_ui(
+        self,
+        lang: str,
+        *,
+        sim_running: bool,
+        trusted_count: int = 0,
+        encryption_enabled: bool = True,
+        loopback_plaintext: bool = False,
+        cipher_label: str = "AES-HW / ChaCha20",
+    ) -> None:
         self.net_sec.set_title(tr("adv.sec_transport", lang))
         self._transport_lbl.setText(tr("adv.transport", lang))
         self.transport_combo.setToolTip(tr("adv.transport_tip", lang))
@@ -152,6 +204,29 @@ class AdvancedPanel(QWidget):
 
         self.nvdec_hw_scale_check.setText(tr("adv.nvdec", lang))
         self.nvdec_hw_scale_check.setToolTip(tr("adv.nvdec_tip", lang))
+
+        self.sec_sec.set_title(tr("adv.sec_security", lang))
+        self.enc_check.setText(tr("adv.enc_check", lang))
+        self.enc_check.setToolTip(tr("adv.enc_tip", lang))
+        self.loopback_plain_check.setText(tr("adv.loopback_plain_check", lang))
+        self.loopback_plain_check.setToolTip(tr("adv.loopback_plain_tip", lang))
+        self._bind_lbl.setText(tr("adv.bind_mode", lang))
+        self.bind_combo.blockSignals(True)
+        for i in range(self.bind_combo.count()):
+            v = str(self.bind_combo.itemData(i) or "")
+            if v == "all":
+                self.bind_combo.setItemText(i, tr("adv.bind_all", lang))
+            elif v == "nic":
+                self.bind_combo.setItemText(i, tr("adv.bind_nic", lang))
+        self.bind_combo.blockSignals(False)
+        self.trusted_btn.setText(tr("adv.trusted_btn", lang, n=trusted_count))
+        self.fw_btn.setText(tr("adv.fw_btn", lang))
+        if not encryption_enabled:
+            self.sec_status_lbl.setText(tr("adv.sec_note_plain", lang))
+        elif loopback_plaintext:
+            self.sec_status_lbl.setText(tr("adv.sec_note_loopback", lang))
+        else:
+            self.sec_status_lbl.setText(tr("adv.sec_note_enc", lang, cipher=cipher_label))
 
         self.dbg_sec.set_title(tr("adv.sec_debug", lang))
         self.eco_check.setText(tr("adv.eco", lang))

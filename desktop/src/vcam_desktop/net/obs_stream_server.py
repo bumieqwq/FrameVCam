@@ -658,7 +658,30 @@ class ObsStreamServer:
             def log_message(self, format: str, *args) -> None:
                 pass
 
+            def _is_allowed_local_request(self) -> bool:
+                # Defend local 127.0.0.1 HTTP feed against DNS-rebinding & cross-origin browser CSRF.
+                host_hdr = (self.headers.get("Host") or "").strip().lower()
+                if host_hdr:
+                    if host_hdr.startswith("["):
+                        host_only = host_hdr.split("]", 1)[0] + "]"
+                    else:
+                        host_only = host_hdr.split(":", 1)[0]
+                    if host_only not in ("127.0.0.1", "localhost", "[::1]"):
+                        return False
+                origin = (self.headers.get("Origin") or "").strip().lower()
+                if origin and origin != "null":
+                    from urllib.parse import urlparse
+
+                    parsed_origin = urlparse(origin)
+                    ohost = (parsed_origin.hostname or "").lower()
+                    if ohost not in ("127.0.0.1", "localhost", "::1"):
+                        return False
+                return True
+
             def do_GET(self) -> None:
+                if not self._is_allowed_local_request():
+                    self.send_error(403, "Forbidden: local loopback access only")
+                    return
                 path = self.path.split("?", 1)[0]
                 if path in ("/", "/view"):
                     self.send_response(200)
