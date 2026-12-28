@@ -38,8 +38,10 @@ from vcam_desktop.net.security import (
     SocketChannel,
     b64url_decode,
     b64url_encode,
+    is_loopback_ip,
     new_random_session_material,
 )
+from vcam_desktop.net.udp_control import UdpControlMux, UdpReliableSocket
 from vcam_desktop.net.udp_media import DEFAULT_MAX_FRAG_PAYLOAD, UdpMediaServer, normalize_peer_ip
 from vcam_desktop.protocol import (
     ControlCommand,
@@ -100,6 +102,7 @@ class VcamTcpServer:
         self._client_chan: SocketChannel | None = None
         self._client_addr: str = ""
         self._client_peer_ip: str = ""
+        self._client_effective_loopback: bool = False
         self._client_device_name: str = ""
         self._client_gen = 0
         self._active_security_info: dict[str, object] = {}
@@ -116,6 +119,7 @@ class VcamTcpServer:
             on_video_frame=self._on_udp_video_frame,
             on_request_keyframe=self._on_udp_pli_request,
         )
+        self._vc_mux: UdpControlMux | None = None
 
     def set_rx_fps_provider(self, provider: Callable[[], float] | None) -> None:
         self._rx_fps_provider = provider
@@ -284,6 +288,13 @@ class VcamTcpServer:
         if self._enable_udp:
             try:
                 self._udp_server.start(effective_host, bound)
+                mux = UdpControlMux(
+                    send_datagram=self._udp_server.send_raw_datagram,
+                    on_accept=self._on_vc_udp_accept,
+                )
+                mux.start()
+                self._vc_mux = mux
+                self._udp_server.set_vc_handler(mux.handle_datagram)
             except OSError as exc:
                 logger.warning("UDP media listener unavailable on port %d (%s); using TCP only", bound, exc)
 
@@ -299,6 +310,10 @@ class VcamTcpServer:
     def stop(self) -> None:
         self._running = False
         self._is_dual_stack = False
+        self._udp_server.set_vc_handler(None)
+        if self._vc_mux is not None:
+            self._vc_mux.stop()
+            self._vc_mux = None
         self._udp_server.stop()
         self._close_active_client()
         if self._server_sock is not None:
@@ -322,9 +337,12 @@ class VcamTcpServer:
         with self._client_lock:
             if self._client_chan is None or not self._client_peer_ip:
                 return False
-            peer_ip = self._client_peer_ip
+            effective_loopback = self._client_effective_loopback
             active_encrypted = bool(self._active_security_info.get("encrypted", False))
-        desired_encrypted = not self._security.is_plaintext_allowed_for_ip(peer_ip)
+        plaintext_allowed = (not self._security.encryption_enabled) or (
+            self._security.loopback_plaintext_allowed and effective_loopback
+        )
+        desired_encrypted = not plaintext_allowed
         if desired_encrypted == active_encrypted:
             return False
         return self.send_control(ControlCommand.set_encryption_mode(desired_encrypted))
@@ -357,6 +375,7 @@ class VcamTcpServer:
             self._client_chan = None
             self._client_addr = ""
             self._client_peer_ip = ""
+            self._client_effective_loopback = False
             self._client_device_name = ""
             self._active_security_info = {}
         if chan is not None:
@@ -369,6 +388,8 @@ class VcamTcpServer:
         peer_ip: str,
         device_name: str,
         sec_info: dict[str, object],
+        *,
+        effective_loopback: bool | None = None,
     ) -> int:
         """Atomically promote a verified connection to the single active streaming slot."""
         with self._client_lock:
@@ -378,6 +399,9 @@ class VcamTcpServer:
             self._client_chan = chan
             self._client_addr = peer
             self._client_peer_ip = peer_ip
+            self._client_effective_loopback = (
+                is_loopback_ip(peer_ip) if effective_loopback is None else bool(effective_loopback)
+            )
             self._client_device_name = device_name
             self._active_security_info = dict(sec_info)
         if old_chan is not None:
@@ -397,6 +421,7 @@ class VcamTcpServer:
             peer = format_host_port(peer_ip, addr[1])
             try:
                 client_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                client_sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
                 client_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
                 client_sock.settimeout(1.0)
             except OSError:
@@ -440,6 +465,53 @@ class VcamTcpServer:
             )
             t.start()
 
+    def _on_vc_udp_accept(self, vc_sock: UdpReliableSocket, addr: tuple) -> bool:
+        """Accept a cookie-verified `VC` UDP control connection into the exact same quarantine/auth flow."""
+        if not self._running:
+            return False
+        peer_ip = normalize_peer_ip(addr[0])
+        peer = format_host_port(peer_ip, addr[1])
+        if self._security is None:
+            vc_sock.promote_post_auth()
+            chan = PlainSocketChannel(vc_sock)  # type: ignore[arg-type]
+            gen = self._promote_authenticated_client(
+                chan,
+                peer,
+                peer_ip,
+                peer,
+                {
+                    "encrypted": False,
+                    "mode": "legacy_plain",
+                    "tls_version": "",
+                    "media_cipher": "plain",
+                    "control_transport": "udp_vc",
+                },
+            )
+            reader = threading.Thread(
+                target=self._client_loop,
+                args=(chan, peer, peer_ip, gen, None, None),
+                name=f"vcam-vc-client-{gen}",
+                daemon=True,
+            )
+            reader.start()
+            return True
+
+        if not self._pre_auth_sem.acquire(blocking=False):
+            self._pre_auth_rejected_count += 1
+            return False
+
+        self._pre_auth_seq += 1
+        seq = self._pre_auth_seq
+        t = threading.Thread(
+            target=self._pre_auth_worker,
+            args=(vc_sock, peer, peer_ip),
+            kwargs={"transport_kind": "udp_vc"},
+            name=f"vcam-vc-preauth-{seq}",
+            daemon=True,
+        )
+        t.start()
+        return True
+
     # ------------------------------------------------------------------ Pre-Auth Quarantine
     def _read_single_pre_auth_packet(
         self,
@@ -467,7 +539,14 @@ class VcamTcpServer:
         payload = json.dumps(body, separators=(",", ":")).encode("utf-8")
         chan.sendall(pack_frame(MsgType.AUTH_RESULT, payload))
 
-    def _pre_auth_worker(self, sock: socket.socket, peer: str, peer_ip: str) -> None:
+    def _pre_auth_worker(
+        self,
+        sock: socket.socket | UdpReliableSocket,
+        peer: str,
+        peer_ip: str,
+        *,
+        transport_kind: str = "tcp",
+    ) -> None:
         sec = self._security
         assert sec is not None
         chan: SocketChannel | None = None
@@ -505,7 +584,10 @@ class VcamTcpServer:
                     "tls_cipher": "",
                     "media_cipher": "plain",
                     "auth_mode": "plaintext",
+                    "control_transport": transport_kind,
                 }
+                if isinstance(sock, UdpReliableSocket):
+                    sock.promote_post_auth()
                 gen = self._promote_authenticated_client(chan, peer, peer_ip, peer, sec_info)
                 promoted = True
                 self._pre_auth_sem.release()
@@ -569,12 +651,24 @@ class VcamTcpServer:
             device_name = str(hello_obj.get("device", "Android")).strip() or "Android"
             client_hw_aes = bool(hello_obj.get("hw_aes", False))
             dialed_port = int(hello_obj.get("dialed_port", 0) or 0)
+            # If a local transparent KCP/QUIC/FRP proxy rewrote TCP peer_ip to 127.0.0.1 while
+            # the phone actually dialed a remote tunnel/LAN host, client_target_loopback is False.
+            raw_loop_flag = hello_obj.get("client_target_loopback", None)
+            effective_loopback_peer = (
+                is_loopback_ip(peer_ip)
+                and (True if raw_loop_flag is None else bool(raw_loop_flag))
+            )
+            proxied_loopback = is_loopback_ip(peer_ip) and (raw_loop_flag is False)
             trusted_persisted = False
             resolved_auth_mode = mode
 
             # If Desktop explicitly enabled temporary plaintext for this peer IP, notify the client
             # inside the authenticated TLS 1.3 channel so it can safely sync without MITM spoofing.
-            if sec.is_plaintext_allowed_for_ip(peer_ip):
+            plaintext_allowed_for_session = (
+                (not sec.encryption_enabled)
+                or (sec.loopback_plaintext_allowed and effective_loopback_peer)
+            )
+            if plaintext_allowed_for_session:
                 scope = "global" if not sec.encryption_enabled else "loopback"
                 self._send_auth_result(
                     chan,
@@ -671,9 +765,10 @@ class VcamTcpServer:
                     return
             elif mode == "approve":
                 will_replace = self.active_device_name if self.connected_peer else ""
+                display_peer_ip = f"{peer_ip} (proxy)" if proxied_loopback else peer_ip
                 req = sec.create_pending_approval(
                     device_name=device_name,
-                    peer_ip=peer_ip,
+                    peer_ip=display_peer_ip,
                     client_spki_hex=client_spki_hex,
                     client_short_fp=client_short_fp,
                     sas_code=sas_code,
@@ -725,6 +820,9 @@ class VcamTcpServer:
             if self._udp_server.is_running and self._udp_server.bound_port > 0:
                 if self._external_udp_port is not None:
                     udp_port = self._external_udp_port
+                elif transport_kind == "udp_vc":
+                    # Control already arrived via UDP on this exact port (or UDP port-forward)
+                    udp_port = dialed_port if 1 <= dialed_port <= 65535 else self._udp_server.bound_port
                 elif dialed_port <= 0 or dialed_port == self.bound_port:
                     udp_port = self._udp_server.bound_port
                 else:
@@ -735,6 +833,7 @@ class VcamTcpServer:
                 "encrypted": True,
                 "mode": "tls13_mtls",
                 "auth_mode": resolved_auth_mode,
+                "control_transport": transport_kind,
                 "tls_version": tls_version,
                 "tls_cipher": tls_cipher,
                 "media_cipher": media_cipher,
@@ -747,8 +846,17 @@ class VcamTcpServer:
             }
             vu2_cfg = (session_id, media_cipher, ekm_media44)
 
+            if isinstance(sock, UdpReliableSocket):
+                sock.promote_post_auth()
             chan.settimeout(1.0)
-            gen = self._promote_authenticated_client(chan, peer, peer_ip, device_name, sec_info)
+            gen = self._promote_authenticated_client(
+                chan,
+                peer,
+                peer_ip,
+                device_name,
+                sec_info,
+                effective_loopback=effective_loopback_peer,
+            )
             if udp_port > 0:
                 self._udp_server.set_vu2_session(session_id, media_cipher, ekm_media44, peer_ip=peer_ip)
             else:
@@ -802,8 +910,9 @@ class VcamTcpServer:
         # Legacy plaintext UDP announcement (encrypted v2 announces VU2 via AUTH_RESULT)
         if vu2_cfg is None and self._udp_server.is_running and self._udp_server.bound_port > 0:
             session_id = random.randint(1, 0xFFFE)
-            self._udp_server.set_session(session_id, peer_ip=peer_ip)
-            self.send_control(ControlCommand.udp_ready(self._udp_server.bound_port, session_id))
+            udp_token = random.randint(1, 0xFFFFFFFE)
+            self._udp_server.set_session(session_id, peer_ip=peer_ip, probe_token=udp_token)
+            self.send_control(ControlCommand.udp_ready(self._udp_server.bound_port, session_id, udp_token=udp_token))
 
         if sec_info is not None and self._callbacks.on_security_changed:
             self._callbacks.on_security_changed(dict(sec_info))

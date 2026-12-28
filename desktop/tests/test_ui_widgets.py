@@ -603,7 +603,13 @@ def test_qr_dialog_singleton_reuse_and_auto_close_on_hello_connect(qapp: QApplic
 
     from vcam_desktop.protocol import HelloMessage, MsgType, pack_frame
 
-    win = MainWindow(config=AppConfig(port=0, language="zh"))
+    # Pick a guaranteed-free port >= 1024 so QSpinBox clamping (min=1024) never collides
+    # with another local service holding port 1024 and triggers a blocking QMessageBox.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+        probe_sock.bind(("127.0.0.1", 0))
+        free_port = int(probe_sock.getsockname()[1])
+
+    win = MainWindow(config=AppConfig(port=free_port, language="zh"))
     win.show()
     qapp.processEvents()
     try:

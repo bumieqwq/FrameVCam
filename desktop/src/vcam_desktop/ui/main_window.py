@@ -2603,12 +2603,14 @@ class MainWindow(QMainWindow):
 
     def _open_firewall_diagnostics(self) -> None:
         port = self._server.bound_port if (self._server.is_running and self._server.bound_port > 0) else int(self._port_spin.value())
-        diag = diagnose_firewall(port, lang=self._lang)
-        lines = [diag.summary]
+        diag = diagnose_firewall(port, interfaces=self._interfaces, lang=self._lang)
+        lines = [diag.summary_for(self._lang)]
         if diag.public_tunnel_adapters:
-            lines.append("Public/Tunnel NICs: " + ", ".join(diag.public_tunnel_adapters))
-        if diag.details:
-            lines.append(diag.details)
+            lbl = "Public/Tunnel NICs: " if self._lang == "en" else "公用配置虚拟网卡："
+            lines.append(lbl + ", ".join(diag.public_tunnel_adapters))
+        details = diag.details_for(self._lang)
+        if details:
+            lines.append(details)
         body = "\n\n".join(lines)
         if diag.can_elevate_windows:
             box = QMessageBox(self)
@@ -2633,7 +2635,10 @@ class MainWindow(QMainWindow):
                     else:
                         QMessageBox.warning(self, tr("fw.title", self._lang), msg)
         else:
-            QMessageBox.information(self, tr("fw.title", self._lang), body)
+            if diag.severity == "warn":
+                QMessageBox.warning(self, tr("fw.title", self._lang), body)
+            else:
+                QMessageBox.information(self, tr("fw.title", self._lang), body)
 
     # ------------------------------------------------------------------ Built-in Synthetic Test
     def _toggle_synthetic_stream(self) -> None:

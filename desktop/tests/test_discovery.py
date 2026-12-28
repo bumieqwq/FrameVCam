@@ -214,3 +214,21 @@ def test_ipv6_tunnel_discovery_filters_link_local_and_keeps_tailscale_ula() -> N
     # IPv4 physical must sort ahead of virtual IPv4 and virtual IPv6
     assert ips.index("192.168.1.10") < ips.index("100.64.0.10") < ips.index("fd7a:115c:a1e0::10")
 
+
+def test_easytier_and_modern_tunnel_adapters_classified_as_virtual() -> None:
+    from vcam_desktop.net.discovery import _classify_adapter
+
+    for name, desc, ip in (
+        ("et_99_demo", "et_99_demo Tunnel", "198.51.100.2"),
+        ("et0", "EasyTier Virtual Adapter", "198.51.100.3"),
+        ("SoftEther VPN", "VPN Client Adapter", "198.51.100.4"),
+        ("ProxyTun", "Meta Tunnel", "198.18.0.1"),
+        ("NebulaMesh", "Nebula Tunnel", "198.51.100.5"),
+    ):
+        cat, is_virt = _classify_adapter(name, ip, description=desc)
+        assert cat == "virtual" and is_virt is True, f"Expected virtual for {name!r} / {desc!r}"
+
+    cat_phys, virt_phys = _classify_adapter("WLAN", "192.0.2.10", description="Wi-Fi 6E Wireless LAN", has_gateway=True)
+    assert cat_phys == "physical" and virt_phys is False
+
+

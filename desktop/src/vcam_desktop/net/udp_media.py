@@ -290,10 +290,13 @@ class UdpMediaServer:
         self,
         on_video_frame: Callable[[bytes, int, bool], None] | None = None,
         on_request_keyframe: Callable[[], None] | None = None,
+        on_vc_datagram: Callable[[bytes, tuple, str], None] | None = None,
     ) -> None:
         self._on_video_frame = on_video_frame
         self._on_request_keyframe = on_request_keyframe
+        self._on_vc_datagram = on_vc_datagram
         self._sock: socket.socket | None = None
+        self._tx_lock = threading.Lock()
         self._running = False
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
@@ -305,6 +308,7 @@ class UdpMediaServer:
         self._session_id = 0
         self._session_active = False
         self._expected_peer_ip: str = ""
+        self._probe_token: int = 0
         self._bound_port = 0
         self._is_dual_stack = False
 
@@ -352,7 +356,7 @@ class UdpMediaServer:
                 adaptive = max(0.060, min(0.220, (float(rtt_ms) / 1000.0) * 2.0 + 0.040))
                 self._vu2_assembler.set_max_frame_age(adaptive)
 
-    def set_session(self, session_id: int, peer_ip: str | None = None) -> None:
+    def set_session(self, session_id: int, peer_ip: str | None = None, probe_token: int = 0) -> None:
         with self._lock:
             self._vu2_active = False
             self._vu2_assembler = None
@@ -361,6 +365,7 @@ class UdpMediaServer:
             self._session_id = session_id & 0xFFFF
             self._session_active = self._session_id != 0
             self._expected_peer_ip = normalize_peer_ip(peer_ip) if peer_ip else ""
+            self._probe_token = int(probe_token) & 0xFFFFFFFF
             self._assembler.reset(self._session_id)
 
     def set_vu2_session(
@@ -394,6 +399,7 @@ class UdpMediaServer:
             self._vu2_session_id = 0
             self._vu2_cipher_name = ""
             self._expected_peer_ip = ""
+            self._probe_token = 0
             self._assembler.reset(0)
 
     def _open_udp_socket(self, host: str, port: int) -> tuple[socket.socket, bool]:
@@ -485,6 +491,19 @@ class UdpMediaServer:
         self._bound_port = 0
         self._is_dual_stack = False
 
+    def set_vc_handler(self, handler: Callable[[bytes, tuple, str], None] | None) -> None:
+        self._on_vc_datagram = handler
+
+    def send_raw_datagram(self, data: bytes, addr: tuple) -> None:
+        sock = self._sock
+        if sock is None:
+            return
+        with self._tx_lock:
+            try:
+                sock.sendto(data, addr)
+            except OSError:
+                pass
+
     def _recv_loop(self) -> None:
         while self._running and self._sock is not None:
             try:
@@ -496,6 +515,16 @@ class UdpMediaServer:
 
             sender_ip = normalize_peer_ip(addr[0]) if addr else ""
 
+            # Multiplexed `VC` reliable UDP control channel (same UDP port as VU2/VU1 media)
+            if len(data) >= 20 and data[:2] == b"VC":
+                vc_cb = self._on_vc_datagram
+                if vc_cb is not None:
+                    try:
+                        vc_cb(data, addr, sender_ip)
+                    except Exception:
+                        pass
+                continue
+
             # Encrypted VU2 mode strictly rejects plaintext VU packets and verifies AEAD + replay + peer IP
             with self._lock:
                 vu2_mode = self._vu2_active
@@ -505,8 +534,9 @@ class UdpMediaServer:
             if vu2_mode:
                 if vu2_asm is None or len(data) < 36 or data[:2] != b"V2":
                     continue
-                if expected_ip and sender_ip != expected_ip:
-                    continue
+                # Encrypted VU2 relies on cryptographic 128-bit AEAD (derived from TLS 1.3 EKM_MEDIA)
+                # + 64-bit random session_id + direction + anti-replay window, so NAT-drifted or
+                # KCP/QUIC-proxy-rewritten source IPs work seamlessly without sacrificing security.
                 # VU2 header bytes 18..20 hold frag_cnt (0 == encrypted PROBE)
                 if data[18] == 0 and data[19] == 0:
                     with self._lock:
@@ -539,11 +569,16 @@ class UdpMediaServer:
                         active = self._session_active
                         expected_sid = self._session_id
                         expected_ip = self._expected_peer_ip
-                    if (
-                        active
-                        and dgram.session_id == expected_sid
-                        and (not expected_ip or sender_ip == expected_ip)
-                    ):
+                        expected_tok = self._probe_token
+                        tok_matched = bool(expected_tok and dgram.frame_seq == expected_tok)
+                        ip_ok = (not expected_ip) or (sender_ip == expected_ip) or tok_matched
+                        if active and dgram.session_id == expected_sid and ip_ok:
+                            if tok_matched and sender_ip:
+                                # Learn NAT/proxy-translated UDP source IP after verifying per-session token
+                                self._expected_peer_ip = sender_ip
+                        else:
+                            active = False
+                    if active and dgram.session_id == expected_sid:
                         try:
                             self._sock.sendto(data[:UDP_HEADER_SIZE], addr)
                         except OSError:

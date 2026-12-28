@@ -119,3 +119,118 @@ NetworkCategory : Public
 
     cmd = build_windows_netsh_allow_command(9123)
     assert "localport=9123" in cmd and "profile=private,public" in cmd
+
+
+def test_parse_windows_firewall_profiles_enabled_and_tunnel_hints() -> None:
+    from vcam_desktop.net.firewall import (
+        detect_tunnel_and_security_hints,
+        parse_windows_firewall_profiles_enabled,
+    )
+
+    netsh_zh = """
+域配置文件 设置:
+----------------------------------------------------------------------
+状态                                  关闭
+
+专用配置文件 设置:
+----------------------------------------------------------------------
+状态                                  关闭
+
+公用配置文件 设置:
+----------------------------------------------------------------------
+状态                                  关闭
+"""
+    st_zh = parse_windows_firewall_profiles_enabled(netsh_zh)
+    assert st_zh == {"domain": False, "private": False, "public": False}
+
+    netsh_en = """
+Domain Profile Settings:
+State                                 ON
+Private Profile Settings:
+State                                 ON
+Public Profile Settings:
+State                                 OFF
+"""
+    st_en = parse_windows_firewall_profiles_enabled(netsh_en)
+    assert st_en == {"domain": True, "private": True, "public": False}
+
+    ifaces = [
+        NetworkInterface("WLAN", "192.0.2.10", is_virtual=False, category="physical", has_gateway=True),
+        NetworkInterface("et_99_demo", "198.51.100.2", is_virtual=True, category="virtual", description="et_99_demo Tunnel"),
+        NetworkInterface("ProxyTun", "198.18.0.1", is_virtual=True, category="virtual", description="Meta Tunnel"),
+    ]
+    profiles = parse_windows_net_profiles(
+        """
+InterfaceAlias  : et_99_demo
+InterfaceIndex  : 42
+NetworkCategory : Public
+"""
+    )
+
+    # When Windows Firewall is completely OFF, needs_attention & can_elevate_windows MUST be False
+    # while EasyTier / proxy TUN / third-party WFP security warnings are still surfaced!
+    diag_off = evaluate_windows_firewall_state(
+        port=9000,
+        profiles=profiles,
+        allowed_public=False,
+        allowed_private=False,
+        interfaces=ifaces,
+        firewall_profiles_enabled=st_zh,
+        process_names=["easytier-gui.exe", "HipsDaemon.exe", "mihomo.exe"],
+        lang="zh",
+    )
+    assert diag_off.has_public_tunnel_nic is True
+    assert "et_99_demo" in diag_off.public_tunnel_nics
+    assert diag_off.needs_attention is False
+    assert diag_off.can_elevate_windows is False
+    assert diag_off.severity == "warn"
+    assert "已关闭" in diag_off.summary_for("zh")
+    assert any("EasyTier" in w for w in diag_off.tunnel_warnings_zh)
+    assert any("火绒" in w for w in diag_off.tunnel_warnings_zh)
+    assert any("TUN" in w for w in diag_off.tunnel_warnings_zh)
+    assert "EasyTier" in diag_off.details_for("en")
+
+    # Standalone hint helper
+    nics, w_zh, w_en = detect_tunnel_and_security_hints(ifaces, ["easytier-core.exe"])
+    assert any("et_99_demo" in n for n in nics)
+    assert len(w_zh) >= 2 and len(w_en) >= 2
+
+
+def test_mainwindow_open_firewall_diagnostics_does_not_crash(monkeypatch) -> None:
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    from vcam_desktop.net.firewall import FirewallDiagnostic
+    from vcam_desktop.ui.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    captured: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        "vcam_desktop.ui.main_window.diagnose_firewall",
+        lambda port, interfaces=None, lang="zh": FirewallDiagnostic(
+            platform="win32",
+            port=port,
+            needs_attention=False,
+            firewall_enabled_public=False,
+            firewall_enabled_private=False,
+            summary_zh="Windows 防火墙已关闭",
+            summary_en="Windows Firewall disabled",
+            tunnel_warnings_zh=("EasyTier 提示",),
+            tunnel_warnings_en=("EasyTier hint",),
+            lang=lang,
+        ),
+    )
+    monkeypatch.setattr(QMessageBox, "warning", lambda _p, title, text, *a, **k: captured.append((title, text)))
+    monkeypatch.setattr(QMessageBox, "information", lambda _p, title, text, *a, **k: captured.append((title, text)))
+
+    win = MainWindow()
+    try:
+        win._open_firewall_diagnostics()
+        assert len(captured) == 1
+        assert "EasyTier" in captured[0][1]
+    finally:
+        win.close()
+        app.processEvents()
+

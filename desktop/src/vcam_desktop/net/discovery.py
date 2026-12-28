@@ -96,6 +96,15 @@ _STRONG_VIRTUAL_KEYWORDS = (
     "wireguard",
     "zerotier",
     "tailscale",
+    "easytier",
+    "softether",
+    "radmin",
+    "hamachi",
+    "netbird",
+    "nebula",
+    "headscale",
+    "cpolar",
+    "frp",
     "vpn",
     "utun",
     "tun0",
@@ -204,9 +213,13 @@ def _classify_adapter(
     if low_name.startswith("veth") and not low_name.startswith("vethernet"):
         return ("virtual", True)
 
-    # Exact token match for short virtual tokens ("meta", "tun", "tap") to avoid false positives
+    # EasyTier default Windows/Linux TUN adapter names (e.g., "et0", "et_11_xxxx")
+    if re.match(r"^et(?:_[a-z0-9]+|\d+)$", low_name):
+        return ("virtual", True)
+
+    # Exact token match for short virtual tokens ("meta", "tun", "tap", "tunnel") to avoid false positives
     tokens = set(re.split(r"[^a-z0-9\u4e00-\u9fff]+", combined))
-    if tokens & {"meta", "tun", "tap", "wg", "ppp"}:
+    if tokens & {"meta", "tun", "tap", "wg", "ppp", "tunnel"}:
         return ("virtual", True)
 
     # Hyper-V external switches / OS bridges WITH a real default gateway route external LAN traffic

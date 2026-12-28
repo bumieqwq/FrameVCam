@@ -385,11 +385,11 @@ class ControlCommand:
         )
 
     @classmethod
-    def udp_ready(cls, udp_port: int, session_id: int) -> ControlCommand:
-        return cls(
-            "udp_ready",
-            {"udp_port": int(udp_port), "session_id": int(session_id) & 0xFFFF},
-        )
+    def udp_ready(cls, udp_port: int, session_id: int, udp_token: int = 0) -> ControlCommand:
+        params: dict[str, object] = {"udp_port": int(udp_port), "session_id": int(session_id) & 0xFFFF}
+        if udp_token:
+            params["udp_token"] = int(udp_token) & 0xFFFFFFFF
+        return cls("udp_ready", params)
 
     @classmethod
     def set_codec(cls, mode: str, codec: str = "h264") -> ControlCommand:

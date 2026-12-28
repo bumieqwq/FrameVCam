@@ -16,6 +16,7 @@ import java.security.cert.X509Certificate
 import java.util.Base64
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLEngine
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.TrustManager
 import javax.net.ssl.X509TrustManager
@@ -175,9 +176,36 @@ object ConscryptBootstrap {
         return ssl
     }
 
+    /**
+     * Create a transport-agnostic TLS 1.3 mTLS Conscrypt SSLEngine for UDP-based (`VC`) control sessions.
+     */
+    fun createTls13MtlsEngine(
+        host: String,
+        port: Int,
+        sslContext: SSLContext,
+    ): SSLEngine {
+        val engine = sslContext.createSSLEngine(host, port)
+        engine.useClientMode = true
+        engine.enabledProtocols = arrayOf("TLSv1.3")
+        val preferredSuites = listOf(
+            "TLS_AES_128_GCM_SHA256",
+            "TLS_CHACHA20_POLY1305_SHA256",
+            "TLS_AES_256_GCM_SHA384",
+        ).filter { it in engine.supportedCipherSuites }
+        if (preferredSuites.isNotEmpty()) {
+            engine.enabledCipherSuites = preferredSuites.toTypedArray()
+        }
+        return engine
+    }
+
     fun exportKeyingMaterial(sslSocket: SSLSocket, label: String, context: ByteArray, length: Int): ByteArray {
         return Conscrypt.exportKeyingMaterial(sslSocket, label, context, length)
             ?: throw javax.net.ssl.SSLException("Conscrypt exportKeyingMaterial returned null for $label")
+    }
+
+    fun exportKeyingMaterial(sslEngine: SSLEngine, label: String, context: ByteArray, length: Int): ByteArray {
+        return Conscrypt.exportKeyingMaterial(sslEngine, label, context, length)
+            ?: throw javax.net.ssl.SSLException("Conscrypt exportKeyingMaterial(SSLEngine) returned null for $label")
     }
 
     fun exportAuthEkm(sslSocket: SSLSocket, serverSpki: ByteArray, clientSpki: ByteArray): ByteArray {
@@ -187,11 +215,26 @@ object ConscryptBootstrap {
         return exportKeyingMaterial(sslSocket, EKM_LABEL_AUTH, ctx, 32)
     }
 
+    fun exportAuthEkm(sslEngine: SSLEngine, serverSpki: ByteArray, clientSpki: ByteArray): ByteArray {
+        val ctx = ByteArray(64)
+        System.arraycopy(serverSpki, 0, ctx, 0, 32)
+        System.arraycopy(clientSpki, 0, ctx, 32, 32)
+        return exportKeyingMaterial(sslEngine, EKM_LABEL_AUTH, ctx, 32)
+    }
+
     fun exportSasCode(sslSocket: SSLSocket, serverSpki: ByteArray, clientSpki: ByteArray): String {
         val ctx = ByteArray(64)
         System.arraycopy(serverSpki, 0, ctx, 0, 32)
         System.arraycopy(clientSpki, 0, ctx, 32, 32)
         val raw = exportKeyingMaterial(sslSocket, EKM_LABEL_SAS, ctx, 32)
+        return deriveSasCode(raw)
+    }
+
+    fun exportSasCode(sslEngine: SSLEngine, serverSpki: ByteArray, clientSpki: ByteArray): String {
+        val ctx = ByteArray(64)
+        System.arraycopy(serverSpki, 0, ctx, 0, 32)
+        System.arraycopy(clientSpki, 0, ctx, 32, 32)
+        val raw = exportKeyingMaterial(sslEngine, EKM_LABEL_SAS, ctx, 32)
         return deriveSasCode(raw)
     }
 
@@ -207,6 +250,20 @@ object ConscryptBootstrap {
         ctx[8] = (cipherId and 0xFF).toByte()
         System.arraycopy(serverSalt16, 0, ctx, 9, 16)
         return exportKeyingMaterial(sslSocket, EKM_LABEL_MEDIA, ctx, 44)
+    }
+
+    fun exportMediaKeyMaterial(
+        sslEngine: SSLEngine,
+        sessionId: Long,
+        cipherId: Int,
+        serverSalt16: ByteArray,
+    ): ByteArray {
+        require(serverSalt16.size == 16) { "serverSalt must be 16 bytes" }
+        val ctx = ByteArray(25)
+        ByteBuffer.wrap(ctx, 0, 8).order(ByteOrder.BIG_ENDIAN).putLong(sessionId)
+        ctx[8] = (cipherId and 0xFF).toByte()
+        System.arraycopy(serverSalt16, 0, ctx, 9, 16)
+        return exportKeyingMaterial(sslEngine, EKM_LABEL_MEDIA, ctx, 44)
     }
 
     internal fun encodeBase64UrlNoPad(data: ByteArray): String {

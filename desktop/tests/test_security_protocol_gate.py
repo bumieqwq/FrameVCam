@@ -753,3 +753,96 @@ def test_desktop_to_phone_encryption_auto_sync_channels(tmp_path: Path):
             c_live.close()
     finally:
         srv.stop()
+
+
+def test_proxy_rewritten_loopback_peer_never_downgrades_and_vu2_accepts_nat_drift(tmp_path: Path):
+    """Guard KCP/QUIC transparent proxy compatibility:
+    1) Local proxy rewriting TCP peer_ip to 127.0.0.1 with client_target_loopback=False MUST NOT
+       trigger loopback plaintext downgrade (neither during auth nor live policy toggle).
+    2) Encrypted VU2 UDP authenticated by 128-bit AEAD MUST succeed even when UDP source IP differs
+       from TCP proxy peer IP, while tampered packets still drop.
+    """
+    frames_rx: list[tuple[bytes, int, bool]] = []
+    frame_ev = threading.Event()
+
+    sec = SecurityManager(identity_dir=tmp_path / "id")
+    ident = generate_ephemeral_client_identity("Phone-Proxy")
+    sec.trust_client(ident[4], "Phone-Proxy")
+    sec.set_loopback_plaintext_allowed(True)
+
+    srv = VcamTcpServer(
+        host="127.0.0.1",
+        port=_pick_free_tcp_udp_port(),
+        callbacks=ClientCallbacks(on_video_frame=lambda pl, rot, kf: (frames_rx.append((pl, rot, kf)), frame_ev.set())),
+        security_manager=sec,
+        enable_udp=True,
+    )
+    port = srv.start()
+    try:
+        chan = _connect_tls_client(port, ident, expected_fp=sec.server_short_fingerprint)
+        try:
+            # TCP arrived from 127.0.0.1, but phone actually dialed a remote tunnel IP!
+            chan.sendall(
+                pack_frame(
+                    MsgType.AUTH_HELLO,
+                    json.dumps(
+                        {
+                            "mode": "trusted",
+                            "device": "Phone-Proxy",
+                            "hw_aes": True,
+                            "dialed_port": port,
+                            "client_target_loopback": False,
+                        }
+                    ).encode("utf-8"),
+                )
+            )
+            pkt = _recv_packet(chan, FrameParser(), [])
+            assert pkt is not None and pkt.msg_type == MsgType.AUTH_RESULT
+            ok = json.loads(pkt.payload.decode("utf-8"))
+            # MUST remain encrypted ("ok"), NEVER "sync_plaintext"!
+            assert ok["status"] == "ok", f"Unexpected downgrade over local proxy: {ok}"
+
+            # Live toggle of loopback plaintext must ALSO NOT downgrade proxied remote peer
+            assert srv.notify_encryption_policy_changed() is False
+
+            # Simulate NAT/proxy IP mismatch on UDP server by setting an unrelated expected_peer_ip
+            srv.udp_server._expected_peer_ip = "203.0.113.99"
+
+            udp_port = int(ok["udp_port"])
+            sid = int(ok["session_id"])
+            cipher_name = str(ok["media_cipher"])
+            cipher_id = 0 if cipher_name == "aes128gcm" else 1
+            salt16 = b64url_decode(str(ok["server_salt"]))
+            ekm_media = bytes(chan.tls_session.export_media_key_material(sid, cipher_id, salt16))
+            vu2 = rc.RustVu2Cipher(sid, cipher_name, ekm_media)
+
+            udp_cli = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            udp_cli.settimeout(2.0)
+            try:
+                # 1. Valid AEAD probe from 127.0.0.1 != 203.0.113.99 MUST succeed
+                probe_tok = 0xAABBCCDDEEFF0011
+                udp_cli.sendto(bytes(vu2.encrypt_probe(1, probe_tok, 1)), ("127.0.0.1", udp_port))
+                echo_raw, _ = udp_cli.recvfrom(256)
+                _sid_e, _seq_e, _fidx_e, fcnt_e, _flags_e, pl_e = vu2.decrypt_datagram(echo_raw, 2)
+                assert fcnt_e == 0 and struct.unpack(">Q", bytes(pl_e))[0] == probe_tok
+
+                # 2. Tampered AEAD frame from different IP MUST still drop
+                payload = b"\x00\x00\x00\x01\x65nat-drifted-vu2-frame"
+                frags = [bytes(f) for f in vu2.encrypt_frame(5, encode_rotation_flags(0, keyframe=True), payload, 1080)]
+                bad = bytearray(frags[0])
+                bad[-1] ^= 0xFF
+                udp_cli.sendto(bytes(bad), ("127.0.0.1", udp_port))
+
+                # 3. Genuine AEAD frame delivers intact despite different source IP
+                for f in frags:
+                    udp_cli.sendto(f, ("127.0.0.1", udp_port))
+                assert frame_ev.wait(timeout=3.0)
+                assert frames_rx[0][0] == payload
+                assert srv.udp_server.vu2_auth_failures >= 1
+            finally:
+                udp_cli.close()
+        finally:
+            chan.close()
+    finally:
+        srv.stop()
+
