@@ -362,3 +362,16 @@ def test_dual_stack_wildcard_listener_accepts_ipv4_and_ipv6_loopback() -> None:
     finally:
         srv.stop()
 
+
+def test_dual_stack_rejects_ipv4_wildcard_port_conflict() -> None:
+    busy = VcamTcpServer(host="0.0.0.0", port=0, enable_udp=False)
+    busy_port = busy.start()
+    try:
+        dual = VcamTcpServer(host="::", port=busy_port, enable_udp=False)
+        with pytest.raises(OSError):
+            dual.start()
+        assert not dual.is_running
+    finally:
+        busy.stop()
+
+

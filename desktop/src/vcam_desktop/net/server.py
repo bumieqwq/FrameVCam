@@ -199,6 +199,21 @@ class VcamTcpServer:
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 
         if cleaned == "::":
+            # On macOS (Darwin/XNU), SO_REUSEADDR lets an AF_INET6 dual-stack
+            # wildcard socket ("::", IPV6_V6ONLY=0) co-bind a port already held
+            # by an AF_INET wildcard listener ("0.0.0.0") without raising
+            # EADDRINUSE, silently routing IPv4 traffic to the other process.
+            # Probe IPv4 occupancy first (with SO_REUSEADDR so TIME_WAIT still passes).
+            if sys.platform == "darwin" and port != 0:
+                probe4 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                try:
+                    _configure_common(probe4)
+                    probe4.bind(("0.0.0.0", port))
+                except OSError as probe_exc:
+                    if getattr(probe_exc, "errno", None) in (48, 98, 10048, 10013):
+                        raise
+                finally:
+                    probe4.close()
             try:
                 sock6 = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
                 _configure_common(sock6)
