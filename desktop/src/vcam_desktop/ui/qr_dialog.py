@@ -360,6 +360,9 @@ class QrConnectDialog(QDialog):
     def _refresh_qr(self) -> None:
         eff_host, eff_port = self._effective_host_port()
         if self._security is not None:
+            is_plain = self._security.is_plaintext_allowed_for_ip(eff_host)
+            self._code_card.setVisible(not is_plain)
+            self._hint_lbl.setText(tr("qr.plain_notice" if is_plain else "qr.hint", self._lang))
             uri = self._security.build_v2_connect_uri(eff_host, eff_port, ensure_active_token=False)
         else:
             uri = build_connect_uri(eff_host, eff_port)

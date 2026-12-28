@@ -1,13 +1,27 @@
-# FrameVCam
+<h1 align="center">FrameVCam</h1>
 
-English | [简体中文](README.md)
+<div align="center">
+  <img src="assets/logo.png" width="128" height="128" alt="FrameVCam Logo" />
+  <p>
+    English | <a href="README.md">简体中文</a>
+  </p>
+  <p>
+    Open-source, no-watermark Android virtual webcam and low-latency OBS capture suite with up to 4K60 / 1080p120, live ROI cropping, and standalone virtual camera drivers — a free DroidCam / Iriun alternative.
+  </p>
+  <p>
+    <a href="https://github.com/bumieqwq/FrameVCam/actions/workflows/ci.yml"><img src="https://github.com/bumieqwq/FrameVCam/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="https://github.com/bumieqwq/FrameVCam/releases"><img src="https://img.shields.io/github/v/release/bumieqwq/FrameVCam" alt="Release" /></a>
+    <a href="https://github.com/bumieqwq/FrameVCam/wiki"><img src="https://img.shields.io/badge/Docs-Wiki-2f81f7" alt="Wiki" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPLv3-blue.svg" alt="License: GPL v3" /></a>
+  </p>
+</div>
 
-An open-source, no-watermark Android virtual webcam for **Windows 10/11**, **macOS 12.7+ Intel**, and **major Linux distributions** — a free DroidCam / Iriun alternative with **USB & Wi-Fi**, **up to 4K60 / 1080p120**, **live ROI cropping**, **standalone Windows drivers & rootless Linux PipeWire virtual camera**, and a **low-latency Rust OBS Studio plugin**.
+## Supported Platforms
 
-[![CI](https://github.com/bumieqwq/FrameVCam/actions/workflows/ci.yml/badge.svg)](https://github.com/bumieqwq/FrameVCam/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/bumieqwq/FrameVCam)](https://github.com/bumieqwq/FrameVCam/releases)
-[![Wiki](https://img.shields.io/badge/Docs-Wiki-2f81f7)](https://github.com/bumieqwq/FrameVCam/wiki)
-[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
+- **Android**: Android 7.0 and newer
+- **Windows**: Windows 10 / 11 x64 with bundled 64/32-bit universal driver and Windows 11 native MF driver
+- **Linux**: Major x64 distributions with rootless PipeWire virtual camera and `v4l2loopback` fallback
+- **macOS**: macOS 12.7+ Intel x86_64 via OBS Virtual Camera output
 
 ## Preview
 
@@ -24,25 +38,20 @@ An open-source, no-watermark Android virtual webcam for **Windows 10/11**, **mac
 
 ## Features
 
-- **Dual Standalone Windows Virtual Camera Drivers**
-  - **FrameVCam**: Universal 64-bit & 32-bit virtual camera supporting up to 4K60 and portrait output across Chrome, Edge, Firefox, Zoom, Discord, WeChat, QQ, OBS, and legacy 32-bit apps.
-  - **FrameVCam (MF)**: Windows 11 native virtual camera compatible with Windows 11 Camera UWP and modern Teams.
-  - Both drivers can be installed independently or coexist seamlessly. Frames travel purely in memory with zero disk writes, and a TV color-bar standby card appears automatically when disconnected.
+- **Cross-Platform Standalone Virtual Cameras**
+  - **Windows Dual Drivers**: Universal **FrameVCam** works across Chrome, Edge, Firefox, Zoom, Discord, WeChat, QQ, OBS, and 32-bit apps; **FrameVCam (MF)** supports Windows 11 Camera UWP and modern Teams up to 4K60 and portrait output with color-bar standby on disconnect.
+  - **Rootless Linux Output**: Built-in PipeWire `Video/Source` virtual camera works directly with Firefox, Chrome, and OBS 30+ without kernel modules, alongside `v4l2loopback` support.
 - **Multi-Channel OBS Studio Integration**
-  - **Native OBS Plugin**: Built in Rust for millisecond-level latency, zero extra GPU encoding overhead, and instant clear on disconnect, complete with an interactive OBS directory verification installer.
-  - **Plugin-Free Local HTTP Streams**: Built-in local port `19100` server for OBS Media Source or Browser Source, supporting raw pass-through and cropped streams.
-  - **Opt-In Clean Feed Window**: Default off; enable on demand for window capture or secondary monitoring.
+  - **Native OBS Plugin**: Built in Rust for millisecond-level latency, zero extra GPU encoding load, and instant clear on disconnect with an interactive installer.
+  - **Local HTTP Streams & Clean Feed**: Plugin-free local port `19100` server for OBS Media or Browser Source, plus an opt-in borderless Clean Feed window.
 - **Live Cropping, Theater Mode & Bilingual UI**
-  - Drag to crop in real time, switch between match-input and match-output crop modes, rotate in 90° steps, mirror virtual camera output horizontally, customize output resolution and FPS, toggle Theater Mode (`F`), and hot-switch Chinese/English live.
+  - Drag to crop in real time, switch between match-input and match-output modes, rotate in 90° steps, mirror virtual camera output independently, customize resolution and FPS, toggle Theater Mode with `F`, and hot-switch Chinese/English live.
 - **High-Performance Rust Core & Multi-Codec Support**
   - Supports **H.264, HEVC, and AV1** with live hot-switching and automatic fallback across **Rust HW, Rust SW, and Compatibility** decode modes.
-- **TLS 1.3 mTLS Security, 3 Pairing Flows & Tunnel-Ready Connectivity**
-  - Encrypted by default with **TLS 1.3 true mTLS** (Rust `rustls` on Desktop + **Google Conscrypt** on Android 7.0–16) and hardware-adaptive **VU2 AEAD UDP encryption** (`AES-128-GCM` HW preferred, automatic `ChaCha20-Poly1305` fallback for legacy devices). Supports **QR direct pin**, **6-digit SPAKE2 connect code** (inactive by default, 5-min TTL, permanently invalidates after 5 failures without IP banning), and **Desktop click-to-approve** with 6-digit SAS verification.
-  - Dual-stack IPv4/IPv6 listener ready for Tailscale, ZeroTier, WireGuard, FRP, or public IP links with Windows Firewall tunnel diagnostics; session-only loopback & global plaintext toggles require warning confirmation and auto-restore encryption on restart; bundled USB tooling supports multi-device selection and auto-reconnect.
+- **Wi-Fi QR, USB Wired & Encrypted Transport**
+  - Enabled by default with TLS 1.3 mutual authentication and hardware-adaptive media encryption, supporting QR scan, 6-digit code, and desktop click-to-approve pairing with automatic desktop-to-phone encryption sync. Built-in packet-loss recovery and one-click USB wired setup work seamlessly alongside IPv4/IPv6 and third-party virtual LAN tools.
 - **Fullscreen Immersive Android Camera App**
-  - Edge-to-edge fullscreen viewfinder with collapsed system bars and collapsible clean HUD, compact 2-tab settings panel, orientation-following soft keyboard in landscape, multi-lens switching, continuous arc zoom dial, high-zoom minimap, torch, rotation lock, and live bitrate control up to 40 Mbps.
-- **Open Source & Verifiable**
-  - Licensed under GPL-3.0 with no watermarks or subscriptions. Releases are built from source by GitHub Actions with checksums and SLSA provenance attestations.
+  - Edge-to-edge viewfinder with collapsible clean HUD, compact 2-tab panel, orientation-following soft keyboard in landscape, multi-lens switching, continuous arc zoom dial, high-zoom minimap, torch, rotation lock, and up to 40 Mbps bitrate control.
 
 ## Output Guide
 
@@ -66,33 +75,30 @@ An open-source, no-watermark Android virtual webcam for **Windows 10/11**, **mac
 - **Test Devices**: Windows 11 / AMD Ryzen 9 9955HX / RTX 5070 Ti Laptop GPU; Xiaomi 14 Pro & Android emulator.
 - **Disclaimer**: Measurements reflect a single test setup and environment. Actual latency, frame rate, and resource usage vary with hardware, network/USB conditions, and output settings.
 
-## Compatibility Notice
-
-Because FrameVCam is maintained independently with a limited set of test devices (primarily Windows 11 + NVIDIA GPU, macOS 12.7+ Intel, and a small number of Android devices and emulators), behavior may vary across setups:
-
-- **Android OEM Differences**: High-FPS modes, physical multi-camera discovery, and HEVC / AV1 hardware encoding vary across vendors and Android versions.
-- **GPU & Driver Differences**: AMD/Intel GPUs or older drivers may behave differently from NVIDIA hardware decoding. If you encounter decoding issues, switch to **Rust SW** or **Compatibility** mode in Desktop.
-- **Windows Security Policies**: Smart App Control on Windows 11 may block unsigned native virtual camera drivers; in that case, use the universal **FrameVCam** driver.
-- **Feedback Welcome**: Please open an issue with your OS version, phone model, GPU model, and symptoms to help improve compatibility.
-
-## Requirements
-
-- **Phone**: Android 7.0 or newer.
-- **Computer**: Windows 10/11 (x64), macOS 12.7+ (Intel x86_64), or major Linux distributions (x86_64).
-- **Virtual Camera**:
-  - **Windows**: Use the built-in one-click **FrameVCam** driver.
-  - **Linux**: Built-in **PipeWire Native** virtual camera (zero root, Secure-Boot & Flatpak safe, works directly with Firefox, Chrome, and OBS 30+) plus **`v4l2loopback`** fallback for legacy V4L2-only apps.
-  - **macOS**: Install **OBS Studio** and toggle its Virtual Camera once to initialize the system extension.
-
 ## Quick Start
 
 1. Download the desktop package and Android `APK` from [Releases](https://github.com/bumieqwq/FrameVCam/releases).
 2. Install and open **FrameVCam** on your phone. On Windows, extract and run `VCamDesktop.exe`; on macOS, open the `.dmg` and drag `VCamDesktop.app` into Applications.
    > On macOS, if Gatekeeper reports an unverified developer or damaged app on first launch, run `xattr -cr /Applications/VCamDesktop.app` once in Terminal.
 3. **Connect**:
-   - **Wireless**: Ensure both devices share a LAN → click **QR Pair** on desktop → scan from phone.
-   - **USB Wired**: Enable USB debugging on your phone → plug in cable → click **USB Wired** on desktop → connect to `127.0.0.1:9000` on phone and tap Play.
-4. Click **Start Virtual Camera** and select **FrameVCam**. For direct OBS integration, click **Install OBS Plugin** and enable **Direct Plugin**.
+   - **Wireless**: Ensure both devices share a LAN → click **QR** on desktop → scan from phone, or pair via 6-digit code or desktop click-to-approve.
+   - **USB Wired**: Enable USB debugging on your phone → plug in cable → click **USB** on desktop → scan QR or connect to `127.0.0.1:9000` and tap Play.
+4. Click **Start Virtual Camera** and select **FrameVCam**. For direct OBS integration, click **Install Plugin** and enable **SHM Direct**.
+
+## Compatibility Notice
+
+Because FrameVCam is maintained independently with a limited set of test devices, behavior may vary across setups:
+
+- **Android OEM Differences**: High-FPS modes, physical multi-camera discovery, and HEVC / AV1 hardware encoding vary across vendors and Android versions.
+- **GPU & Driver Differences**: AMD/Intel GPUs or older drivers may behave differently from NVIDIA hardware decoding. Switch to **Rust SW** or **Compatibility** mode in Desktop if decoding issues occur.
+- **Windows Security Policies**: Smart App Control on Windows 11 may block unsigned native virtual camera drivers; use the universal **FrameVCam** driver in that case.
+
+## Security & Network Disclaimer
+
+- **As-Is Open Source & Encryption Scope**: FrameVCam is an independently maintained open-source project provided AS IS under GPL-3.0 without warranties of any kind. Built-in encryption and pairing protect everyday transfers and access control, but have not undergone formal third-party security audits; please evaluate suitability for your own use case.
+- **Public Exposure & Cross-Network Risks**: FrameVCam is designed for LAN and local USB use and includes no built-in NAT traversal or relay service. If you expose its listening port to the public internet or connect across external networks via third-party tunneling or port-forwarding tools, you assume full responsibility for port scans, unauthorized access, data exposure, and related network risks.
+- **Temporary Plaintext Mode**: Manually enabling loopback plaintext or disabling global encryption is intended solely for trusted local troubleshooting; traffic is unencrypted until encryption automatically restores on restart.
+- **Lawful Use**: Please comply with applicable local laws and respect personal privacy when capturing or streaming video.
 
 ## Documentation & Wiki
 
@@ -112,6 +118,7 @@ gh attestation verify vcam-desktop-windows-x64-v0.14.0.zip --repo bumieqwq/Frame
 
 ```bash
 # Rust unit tests
+cargo test -p vcam-proto --features security
 cargo test -p vcam-proto -p vcam-media-native -p vcam-obs-plugin -p vcam-vcam-pipewire -p vcam-vcam-dshow
 
 # Desktop (Windows: Python 3.12 / macOS 12.7 Intel: Python 3.11 / Linux: Python 3.11-3.14)
@@ -119,7 +126,7 @@ cd desktop
 pip install -r requirements-win.txt -e .   # macOS: requirements-mac12.txt; Linux: requirements-linux.txt
 python -m vcam_desktop
 
-# Linux source build & install (see also packaging/linux/arch/PKGBUILD & packaging/flatpak/)
+# Linux source build & install
 make -f packaging/linux/Makefile build
 make -f packaging/linux/Makefile test
 sudo make -f packaging/linux/Makefile install PREFIX=/usr/local

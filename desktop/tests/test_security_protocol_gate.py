@@ -670,3 +670,86 @@ def test_obs_http_server_blocks_dns_rebinding_and_foreign_origin():
         conn3.close()
     finally:
         obs.stop()
+
+
+def test_desktop_to_phone_encryption_auto_sync_channels(tmp_path: Path):
+    from vcam_desktop.protocol import parse_connect_uri_v2
+
+    sec = SecurityManager(identity_dir=tmp_path / "id")
+    ident = generate_ephemeral_client_identity("Sync-Phone")
+    sec.trust_client(ident[4], "Sync-Phone")
+
+    # 1. QR v2 URI automatically tracks Desktop's encryption policy per target host
+    sec.generate_pairing_code()
+    uri_enc = sec.build_v2_connect_uri("192.0.2.10", 9000)
+    parsed_enc = parse_connect_uri_v2(uri_enc)
+    assert parsed_enc is not None and parsed_enc.encrypted is True and parsed_enc.fingerprint == sec.server_short_fingerprint
+
+    sec.set_loopback_plaintext_allowed(True)
+    uri_lb = sec.build_v2_connect_uri("127.0.0.1", 9000)
+    parsed_lb = parse_connect_uri_v2(uri_lb)
+    assert parsed_lb is not None and parsed_lb.encrypted is False and parsed_lb.fingerprint == ""
+    # Non-loopback host stays encrypted in QR even when loopback plaintext is ON
+    uri_lan = sec.build_v2_connect_uri("192.0.2.10", 9000)
+    parsed_lan = parse_connect_uri_v2(uri_lan)
+    assert parsed_lan is not None and parsed_lan.encrypted is True
+    sec.set_loopback_plaintext_allowed(False)
+
+    srv = VcamTcpServer(host="127.0.0.1", port=0, security_manager=sec, enable_udp=False)
+    port = srv.start()
+    try:
+        # 2. Plaintext client -> encrypted server receives AUTH_RESULT(encryption_required)
+        s_plain = socket.create_connection(("127.0.0.1", port), timeout=3.0)
+        try:
+            s_plain.settimeout(2.0)
+            s_plain.sendall(pack_frame(MsgType.HELLO, HelloMessage(device="Stale-Plain").to_bytes()))
+            p_plain = FrameParser()
+            got_req = False
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and not got_req:
+                chunk = s_plain.recv(4096)
+                if not chunk:
+                    break
+                for pkt in p_plain.feed(chunk):
+                    if pkt.msg_type == MsgType.AUTH_RESULT:
+                        obj = json.loads(pkt.payload.decode("utf-8"))
+                        if obj.get("status") == "encryption_required":
+                            got_req = True
+            assert got_req, "Expected encryption_required sync frame for plaintext client"
+        finally:
+            s_plain.close()
+
+        # 3. TLS client -> server in loopback plaintext mode receives AUTH_RESULT(sync_plaintext) inside TLS
+        sec.set_loopback_plaintext_allowed(True)
+        c_tls = _connect_tls_client(port, ident, expected_fp=sec.server_short_fingerprint)
+        try:
+            c_tls.sendall(pack_frame(MsgType.AUTH_HELLO, json.dumps({"mode": "trusted", "device": "Sync-Phone"}).encode("utf-8")))
+            pkt = _recv_packet(c_tls, FrameParser(), [])
+            assert pkt is not None and pkt.msg_type == MsgType.AUTH_RESULT
+            sync_obj = json.loads(pkt.payload.decode("utf-8"))
+            assert sync_obj["status"] == "sync_plaintext"
+            assert sync_obj["encrypted"] is False
+            assert sync_obj["scope"] == "loopback"
+        finally:
+            c_tls.close()
+        sec.set_loopback_plaintext_allowed(False)
+
+        # 4. Live runtime policy change while streaming pushes CONTROL(set_encryption_mode) to phone
+        c_live = _connect_tls_client(port, ident, expected_fp=sec.server_short_fingerprint)
+        try:
+            c_live.sendall(pack_frame(MsgType.AUTH_HELLO, json.dumps({"mode": "trusted", "device": "Sync-Phone"}).encode("utf-8")))
+            ok_pkt = _recv_packet(c_live, FrameParser(), [])
+            assert ok_pkt is not None and json.loads(ok_pkt.payload.decode("utf-8"))["status"] == "ok"
+
+            # Wait until server promoted session, then toggle loopback plaintext ON and notify
+            sec.set_loopback_plaintext_allowed(True)
+            pushed = srv.notify_encryption_policy_changed()
+            assert pushed is True
+            ctrl_pkt = _recv_packet(c_live, FrameParser(), [])
+            assert ctrl_pkt is not None and ctrl_pkt.msg_type == MsgType.CONTROL
+            ctrl_obj = json.loads(ctrl_pkt.payload.decode("utf-8"))
+            assert ctrl_obj == {"cmd": "set_encryption_mode", "encrypted": False}
+        finally:
+            c_live.close()
+    finally:
+        srv.stop()

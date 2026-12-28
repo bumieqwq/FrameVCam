@@ -99,6 +99,7 @@ class VcamTcpServer:
         self._send_lock = threading.Lock()
         self._client_chan: SocketChannel | None = None
         self._client_addr: str = ""
+        self._client_peer_ip: str = ""
         self._client_device_name: str = ""
         self._client_gen = 0
         self._active_security_info: dict[str, object] = {}
@@ -299,6 +300,20 @@ class VcamTcpServer:
         frame = pack_frame(MsgType.CONTROL, command.to_bytes())
         return self._send_raw(frame)
 
+    def notify_encryption_policy_changed(self) -> bool:
+        """Push live encryption mode change to the currently connected phone when its active state differs."""
+        if self._security is None:
+            return False
+        with self._client_lock:
+            if self._client_chan is None or not self._client_peer_ip:
+                return False
+            peer_ip = self._client_peer_ip
+            active_encrypted = bool(self._active_security_info.get("encrypted", False))
+        desired_encrypted = not self._security.is_plaintext_allowed_for_ip(peer_ip)
+        if desired_encrypted == active_encrypted:
+            return False
+        return self.send_control(ControlCommand.set_encryption_mode(desired_encrypted))
+
     def _on_udp_video_frame(self, payload: bytes, rotation_deg: int, is_keyframe: bool) -> None:
         with self._rx_bytes_lock:
             self._rx_video_bytes += len(payload)
@@ -326,6 +341,7 @@ class VcamTcpServer:
             chan = self._client_chan
             self._client_chan = None
             self._client_addr = ""
+            self._client_peer_ip = ""
             self._client_device_name = ""
             self._active_security_info = {}
         if chan is not None:
@@ -335,6 +351,7 @@ class VcamTcpServer:
         self,
         chan: SocketChannel,
         peer: str,
+        peer_ip: str,
         device_name: str,
         sec_info: dict[str, object],
     ) -> int:
@@ -345,6 +362,7 @@ class VcamTcpServer:
             gen = self._client_gen
             self._client_chan = chan
             self._client_addr = peer
+            self._client_peer_ip = peer_ip
             self._client_device_name = device_name
             self._active_security_info = dict(sec_info)
         if old_chan is not None:
@@ -375,6 +393,7 @@ class VcamTcpServer:
                 gen = self._promote_authenticated_client(
                     chan,
                     peer,
+                    peer_ip,
                     peer,
                     {"encrypted": False, "mode": "legacy_plain", "tls_version": "", "media_cipher": "plain"},
                 )
@@ -450,6 +469,16 @@ class VcamTcpServer:
                 if not sec.is_plaintext_allowed_for_ip(peer_ip):
                     self._pre_auth_rejected_count += 1
                     logger.warning("Rejected unencrypted connection from %s (encryption is active)", peer)
+                    try:
+                        sock.settimeout(0.3)
+                        sock.sendall(
+                            pack_frame(
+                                MsgType.AUTH_RESULT,
+                                b'{"status":"encryption_required","encrypted":true}',
+                            )
+                        )
+                    except OSError:
+                        pass
                     return
                 # Temporary plaintext mode explicitly allowed by user (loopback-only or global)
                 chan = PlainSocketChannel(sock, initial_bytes=first)
@@ -462,7 +491,7 @@ class VcamTcpServer:
                     "media_cipher": "plain",
                     "auth_mode": "plaintext",
                 }
-                gen = self._promote_authenticated_client(chan, peer, peer, sec_info)
+                gen = self._promote_authenticated_client(chan, peer, peer_ip, peer, sec_info)
                 promoted = True
                 self._pre_auth_sem.release()
                 self._client_loop(chan, peer, peer_ip, gen, sec_info, None)
@@ -527,6 +556,16 @@ class VcamTcpServer:
             dialed_port = int(hello_obj.get("dialed_port", 0) or 0)
             trusted_persisted = False
             resolved_auth_mode = mode
+
+            # If Desktop explicitly enabled temporary plaintext for this peer IP, notify the client
+            # inside the authenticated TLS 1.3 channel so it can safely sync without MITM spoofing.
+            if sec.is_plaintext_allowed_for_ip(peer_ip):
+                scope = "global" if not sec.encryption_enabled else "loopback"
+                self._send_auth_result(
+                    chan,
+                    {"status": "sync_plaintext", "encrypted": False, "scope": scope},
+                )
+                return
 
             # Path 1: Already-trusted mTLS client fingerprint always passes regardless of code expiry
             if sec.is_trusted_client(client_spki_hex):
@@ -694,7 +733,7 @@ class VcamTcpServer:
             vu2_cfg = (session_id, media_cipher, ekm_media44)
 
             chan.settimeout(1.0)
-            gen = self._promote_authenticated_client(chan, peer, device_name, sec_info)
+            gen = self._promote_authenticated_client(chan, peer, peer_ip, device_name, sec_info)
             if udp_port > 0:
                 self._udp_server.set_vu2_session(session_id, media_cipher, ekm_media44, peer_ip=peer_ip)
             else:
@@ -782,6 +821,7 @@ class VcamTcpServer:
                 if self._client_gen == gen:
                     self._client_chan = None
                     self._client_addr = ""
+                    self._client_peer_ip = ""
                     self._client_device_name = ""
                     self._active_security_info = {}
                     is_current = True
