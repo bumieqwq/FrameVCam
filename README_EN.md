@@ -111,7 +111,7 @@ Because FrameVCam is maintained independently with a limited set of test devices
 ## Verify Release Artifacts
 
 ```bash
-gh attestation verify vcam-desktop-windows-x64-v0.14.0.zip --repo bumieqwq/FrameVCam
+gh attestation verify vcam-desktop-windows-x64-v0.14.1.zip --repo bumieqwq/FrameVCam
 ```
 
 ## Build from Source

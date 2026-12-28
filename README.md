@@ -111,7 +111,7 @@
 ## 校验构建产物
 
 ```bash
-gh attestation verify vcam-desktop-windows-x64-v0.14.0.zip --repo bumieqwq/FrameVCam
+gh attestation verify vcam-desktop-windows-x64-v0.14.1.zip --repo bumieqwq/FrameVCam
 ```
 
 ## 从源码运行
