@@ -402,6 +402,10 @@ class ControlCommand:
     def reacquire_camera(cls) -> ControlCommand:
         return cls("reacquire_camera", {})
 
+    @classmethod
+    def set_encryption_mode(cls, encrypted: bool) -> ControlCommand:
+        return cls("set_encryption_mode", {"encrypted": bool(encrypted)})
+
 
 @dataclass(slots=True, frozen=True)
 class ConnectUri:
@@ -412,6 +416,7 @@ class ConnectUri:
     version: int = 1
     fingerprint: str = ""
     token: str = ""
+    encrypted: bool = True
 
 
 def is_ipv6_literal(host: str) -> bool:
@@ -448,16 +453,20 @@ def build_connect_uri(
     version: int = 1,
     fingerprint: str = "",
     token: str = "",
+    encrypted: bool = True,
 ) -> str:
     cleaned_host = strip_ipv6_brackets(host)
     encoded_host = quote(cleaned_host, safe=".:-")
     p = int(port)
-    if version >= 2 or fingerprint or token:
+    if version >= 2 or fingerprint or token or not encrypted:
         parts = [f"v={max(2, int(version))}", f"host={encoded_host}", f"port={p}"]
-        if fingerprint.strip():
-            parts.append(f"fp={quote(fingerprint.strip(), safe='-_')}")
-        if token.strip():
-            parts.append(f"tok={quote(token.strip(), safe='-_')}")
+        if not encrypted:
+            parts.append("enc=0")
+        else:
+            if fingerprint.strip():
+                parts.append(f"fp={quote(fingerprint.strip(), safe='-_')}")
+            if token.strip():
+                parts.append(f"tok={quote(token.strip(), safe='-_')}")
         return "vcam://connect?" + "&".join(parts)
     return f"vcam://connect?host={cleaned_host}&port={p}"
 
@@ -480,9 +489,11 @@ def parse_connect_uri_v2(raw: str) -> ConnectUri | None:
         version = int(ver_str) if ver_str.isdigit() else 1
         fp = (qs.get("fp") or [""])[0].strip()
         tok = (qs.get("tok") or [""])[0].strip()
-        if fp or tok:
+        enc_raw = (qs.get("enc") or ["1"])[0].strip().lower()
+        encrypted = enc_raw not in ("0", "false", "off", "no")
+        if fp or tok or not encrypted:
             version = max(version, 2)
-        return ConnectUri(host=host, port=port, version=version, fingerprint=fp, token=tok)
+        return ConnectUri(host=host, port=port, version=version, fingerprint=fp, token=tok, encrypted=encrypted)
 
     # Bracketed IPv6 literal: [fd7a:115c:a1e0::1]:9000
     if text.startswith("["):

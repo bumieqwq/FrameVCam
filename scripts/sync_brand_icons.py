@@ -30,6 +30,7 @@ from PySide6.QtSvg import QSvgRenderer
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MASTER_SVG = REPO_ROOT / "packaging" / "linux" / "icons" / "io.github.bumieqwq.FrameVCam.svg"
 LINUX_PNG = REPO_ROOT / "packaging" / "linux" / "icons" / "io.github.bumieqwq.FrameVCam.png"
+README_LOGO_PNG = REPO_ROOT / "assets" / "logo.png"
 DESKTOP_ICONS_DIR = REPO_ROOT / "desktop" / "src" / "vcam_desktop" / "assets" / "icons"
 
 
@@ -65,6 +66,8 @@ def main() -> int:
     img_256 = render_svg_to_pil(MASTER_SVG, 256)
     img_256.save(DESKTOP_ICONS_DIR / "app_icon.png", format="PNG", optimize=True)
     img_256.save(LINUX_PNG, format="PNG", optimize=True)
+    README_LOGO_PNG.parent.mkdir(parents=True, exist_ok=True)
+    img_256.save(README_LOGO_PNG, format="PNG", optimize=True)
 
     img_1024 = render_svg_to_pil(MASTER_SVG, 1024)
     img_1024.save(DESKTOP_ICONS_DIR / "app_icon_1024.png", format="PNG", optimize=True)
@@ -86,6 +89,7 @@ def main() -> int:
         DESKTOP_ICONS_DIR / "app_icon_1024.png",
         ico_path,
         LINUX_PNG,
+        README_LOGO_PNG,
     ):
         print(f"[brand-icon] wrote {out.relative_to(REPO_ROOT)} ({out.stat().st_size:,} bytes)")
     return 0

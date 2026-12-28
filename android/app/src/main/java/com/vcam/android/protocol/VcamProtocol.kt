@@ -349,6 +349,7 @@ object VcamProtocol {
         val version: Int = 1,
         val fingerprint: String = "",
         val token: String = "",
+        val encrypted: Boolean = true,
     )
 
     fun stripIpv6Brackets(raw: String): String {
@@ -384,11 +385,20 @@ object VcamProtocol {
             if (host.isEmpty() || port !in 1..65535) return null
             val fp = params["fp"]?.trim().orEmpty()
             val tok = params["tok"]?.trim().orEmpty()
+            val encRaw = params["enc"]?.trim()?.lowercase().orEmpty()
+            val encrypted = encRaw !in listOf("0", "false", "off", "no")
             var ver = params["v"]?.trim()?.toIntOrNull() ?: 1
-            if (fp.isNotEmpty() || tok.isNotEmpty()) {
+            if (fp.isNotEmpty() || tok.isNotEmpty() || !encrypted) {
                 ver = maxOf(ver, 2)
             }
-            return ConnectTarget(host = host, port = port, version = ver, fingerprint = fp, token = tok)
+            return ConnectTarget(
+                host = host,
+                port = port,
+                version = ver,
+                fingerprint = fp,
+                token = tok,
+                encrypted = encrypted,
+            )
         }
         // Bracketed IPv6 literal: [fd7a:115c:a1e0::1]:9000
         if (text.startsWith("[")) {

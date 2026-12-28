@@ -458,6 +458,8 @@ class SecurityManager:
         return str(outcome), int(rem)
 
     def build_v2_connect_uri(self, host: str, port: int, *, ensure_active_token: bool = False) -> str:
+        if self.is_plaintext_allowed_for_ip(host):
+            return build_connect_uri(host, port, version=2, encrypted=False)
         st = self.pairing_code_status()
         tok = str(st.get("qr_token", "")) if st.get("state") == "active" else ""
         if not tok and ensure_active_token:
@@ -468,6 +470,7 @@ class SecurityManager:
             version=2,
             fingerprint=self._short_fp,
             token=tok,
+            encrypted=True,
         )
 
     # ------------------------------------------------------------------ Paired Trusted Devices

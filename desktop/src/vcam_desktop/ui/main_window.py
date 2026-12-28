@@ -2468,6 +2468,8 @@ class MainWindow(QMainWindow):
         else:
             self._security.set_encryption_enabled(True)
         self._refresh_security_ui()
+        self._server.notify_encryption_policy_changed()
+        self._on_pairing_state_changed()
 
     def _on_loopback_plain_clicked(self, checked: bool) -> None:
         if self._security is None:
@@ -2487,6 +2489,8 @@ class MainWindow(QMainWindow):
         else:
             self._security.set_loopback_plaintext_allowed(False)
         self._refresh_security_ui()
+        self._server.notify_encryption_policy_changed()
+        self._on_pairing_state_changed()
 
     def _on_approval_requested_from_server(self, req: PendingApproval) -> None:
         # Silently allow our own built-in synthetic test stream once without touching paired_devices.json

@@ -80,6 +80,7 @@ class MainActivity : AppCompatActivity() {
 
     // Ephemeral encryption policy: ALWAYS defaults to true on every launch (never persisted OFF!)
     private var encryptionEnabled = true
+    private var allowAutoSyncRetry = true
     private var pendingQrFingerprint: String? = null
     private var pendingQrToken: String? = null
 
@@ -268,9 +269,15 @@ class MainActivity : AppCompatActivity() {
         binding.etPairingCode.setText("")
         prefs.host = target.host
         prefs.port = target.port
-        pendingQrFingerprint = target.fingerprint.ifEmpty { null }
-        pendingQrToken = target.token.ifEmpty { null }
-        Toast.makeText(this, getString(R.string.toast_qr_filled, target.host, target.port), Toast.LENGTH_SHORT).show()
+        encryptionEnabled = target.encrypted
+        updateEncryptionToggleUi()
+        pendingQrFingerprint = if (target.encrypted) target.fingerprint.ifEmpty { null } else null
+        pendingQrToken = if (target.encrypted) target.token.ifEmpty { null } else null
+        if (!target.encrypted) {
+            Toast.makeText(this, R.string.toast_sync_plain_qr, Toast.LENGTH_LONG).show()
+        } else {
+            Toast.makeText(this, getString(R.string.toast_qr_filled, target.host, target.port), Toast.LENGTH_SHORT).show()
+        }
         mainHandler.postDelayed({ startStreaming() }, 250L)
     }
 
@@ -404,6 +411,9 @@ class MainActivity : AppCompatActivity() {
             },
             onPendingApproval = { sas -> runOnUiThread { showPendingApprovalUi(sas) } },
             onSecurityStateChanged = { info -> runOnUiThread { updateSecurityStatusUi(info) } },
+            onEncryptionSyncRequested = { targetEnc, needsConfirm, _ ->
+                runOnUiThread { handleEncryptionSyncRequested(targetEnc, needsConfirm) }
+            },
         )
         streamClient.setTransportMode(transportMode)
 
@@ -2009,12 +2019,13 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    private fun startStreaming() {
+    private fun startStreaming(fromAutoSync: Boolean = false) {
         if (!hasCameraPermission()) {
             ensureCameraPermission()
             return
         }
         exitKeyboardEditingMode(hideIme = true)
+        allowAutoSyncRetry = !fromAutoSync
 
         val host = binding.etHost.text.toString().trim()
         val port = binding.etPort.text.toString().trim().toIntOrNull()
@@ -2056,6 +2067,39 @@ class MainActivity : AppCompatActivity() {
             encoder = createEncoder(selectedWidth, selectedHeight, selectedFps, activeBitrateKbps)
         }
         streamClient.connect(host, port, buildHelloPayload(), secConfig)
+    }
+
+    private fun handleEncryptionSyncRequested(targetEncrypted: Boolean, requiresConfirmation: Boolean) {
+        val canRetry = allowAutoSyncRetry
+        stopStreaming(reason = null)
+        if (targetEncrypted) {
+            encryptionEnabled = true
+            updateEncryptionToggleUi()
+            Toast.makeText(this, R.string.toast_sync_enc_on, Toast.LENGTH_SHORT).show()
+            if (canRetry) {
+                mainHandler.postDelayed({ startStreaming(fromAutoSync = true) }, 180L)
+            }
+            return
+        }
+        if (!requiresConfirmation) {
+            encryptionEnabled = false
+            updateEncryptionToggleUi()
+            Toast.makeText(this, R.string.toast_sync_plain_auto, Toast.LENGTH_LONG).show()
+            if (canRetry) {
+                mainHandler.postDelayed({ startStreaming(fromAutoSync = true) }, 180L)
+            }
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle(R.string.sec_sync_plain_confirm_title)
+            .setMessage(R.string.sec_sync_plain_confirm_body)
+            .setPositiveButton(R.string.btn_sync_plain_connect) { _, _ ->
+                encryptionEnabled = false
+                updateEncryptionToggleUi()
+                startStreaming(fromAutoSync = true)
+            }
+            .setNegativeButton(R.string.btn_cancel, null)
+            .show()
     }
 
     private fun showPendingApprovalUi(sasCode: String) {
@@ -2254,6 +2298,22 @@ class MainActivity : AppCompatActivity() {
             }
             "reacquire_camera" -> {
                 triggerReacquireCamera()
+            }
+            "set_encryption_mode" -> {
+                val targetEnc = json.optBoolean("encrypted", true)
+                if (targetEnc != encryptionEnabled) {
+                    encryptionEnabled = targetEnc
+                    updateEncryptionToggleUi()
+                    Toast.makeText(
+                        this,
+                        if (targetEnc) R.string.toast_sync_enc_on else R.string.toast_sync_plain_auto,
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    if (isStreaming) {
+                        stopStreaming(reason = null)
+                        mainHandler.postDelayed({ startStreaming(fromAutoSync = true) }, 220L)
+                    }
+                }
             }
         }
     }

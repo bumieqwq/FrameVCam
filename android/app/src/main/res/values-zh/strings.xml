@@ -73,4 +73,10 @@
     <string name="approval_waiting_sas">安全核对码：%1$s</string>
     <string name="approval_waiting_sub">请核对电脑端显示的 6 位核对码一致后再点击允许</string>
     <string name="approval_cancel">取消连接</string>
+    <string name="toast_sync_enc_on">已自动同步电脑端加密设置，启用 TLS 1.3 连接</string>
+    <string name="toast_sync_plain_auto">已同步电脑端临时明文模式，重启后自动恢复加密</string>
+    <string name="toast_sync_plain_qr">扫码已同步临时明文模式，重启后自动恢复加密</string>
+    <string name="sec_sync_plain_confirm_title">检测到电脑端处于明文模式</string>
+    <string name="sec_sync_plain_confirm_body">该目标电脑尚未完成首次配对信任且当前已关闭加密。是否临时同步为明文模式连接？软件重启后将自动恢复加密。</string>
+    <string name="btn_sync_plain_connect">临时同步并连接</string>
 </resources>

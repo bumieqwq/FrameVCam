@@ -50,6 +50,7 @@ class StreamClient(
     private val onTransportChanged: (activeTransport: String) -> Unit = {},
     private val onPendingApproval: (sasCode: String) -> Unit = {},
     private val onSecurityStateChanged: (SecuritySessionInfo) -> Unit = {},
+    private val onEncryptionSyncRequested: (targetEncrypted: Boolean, requiresConfirmation: Boolean, scope: String) -> Unit = { _, _, _ -> },
 ) {
     data class SecurityConfig(
         val encrypted: Boolean = true,
@@ -73,6 +74,12 @@ class StreamClient(
     )
 
     private class AuthFailureException(message: String) : Exception(message)
+
+    private class SyncEncryptionRedirect(
+        val targetEncrypted: Boolean,
+        val requiresConfirmation: Boolean,
+        val scope: String,
+    ) : Exception("sync_encryption")
 
     private data class VideoPacket(
         val naluBytes: ByteArray,
@@ -142,6 +149,9 @@ class StreamClient(
     @Volatile
     var securitySession: SecuritySessionInfo = SecuritySessionInfo(encrypted = false)
         private set
+
+    @Volatile
+    private var suppressDisconnectForSync: Boolean = false
 
     val isConnected: Boolean
         get() = running.get()
@@ -313,9 +323,11 @@ class StreamClient(
         resetMetrics()
         activeTransport = "tcp"
         securitySession = SecuritySessionInfo(encrypted = false)
+        suppressDisconnectForSync = false
 
         writerThread = Thread({
             var reason = "连接已断开"
+            var syncRedirect: SyncEncryptionRedirect? = null
             try {
                 val rawSock = dialMultiAddress(cleanHost, port, totalTimeoutMs = 8000)
                 rawSock.tcpNoDelay = true
@@ -396,17 +408,27 @@ class StreamClient(
                         out.flush()
                     }
                 }
+            } catch (sync: SyncEncryptionRedirect) {
+                suppressDisconnectForSync = true
+                syncRedirect = sync
             } catch (e: Exception) {
                 if (running.get()) {
                     reason = classifyConnectError(e)
                 }
             } finally {
                 val wasRunning = running.getAndSet(false)
+                val skipDisconnect = suppressDisconnectForSync
                 closeUdp()
                 closeSocket()
                 resetMetrics()
                 securitySession = SecuritySessionInfo(encrypted = false)
-                if (wasRunning) {
+                if (syncRedirect != null) {
+                    onEncryptionSyncRequested(
+                        syncRedirect.targetEncrypted,
+                        syncRedirect.requiresConfirmation,
+                        syncRedirect.scope,
+                    )
+                } else if (wasRunning && !skipDisconnect) {
                     onDisconnected(reason)
                 }
             }
@@ -548,6 +570,19 @@ class StreamClient(
                         "pending_approval" -> {
                             onPendingApproval(localSas)
                             deadlineMs = System.currentTimeMillis() + 35_000L
+                        }
+                        "sync_plaintext" -> {
+                            val scope = obj.optString("scope", "global")
+                            val needsConfirm = requiresPlaintextSyncConfirmation(
+                                host = host,
+                                serverHexFp = serverHexFp,
+                                trustedHostStore = cfg.trustedHostStore,
+                            )
+                            throw SyncEncryptionRedirect(
+                                targetEncrypted = false,
+                                requiresConfirmation = needsConfirm,
+                                scope = scope,
+                            )
                         }
                         "ok" -> {
                             val sidStr = obj.optString("session_id", "0")
@@ -824,6 +859,22 @@ class StreamClient(
                                 onLinkMetrics(latestRttMs, latestLossPct)
                             }
                         }
+                        VcamProtocol.MSG_AUTH_RESULT -> {
+                            if (frame.payload.isNotEmpty()) {
+                                try {
+                                    val json = JSONObject(String(frame.payload, StandardCharsets.UTF_8))
+                                    if (json.optString("status", "") == "encryption_required") {
+                                        suppressDisconnectForSync = true
+                                        running.set(false)
+                                        closeSocket()
+                                        onEncryptionSyncRequested(true, false, "upgrade")
+                                        break
+                                    }
+                                } catch (e: Exception) {
+                                    Log.w(TAG, "Malformed auth result JSON: ${e.message}")
+                                }
+                            }
+                        }
                         VcamProtocol.MSG_CONTROL -> {
                             if (frame.payload.isNotEmpty()) {
                                 try {
@@ -922,6 +973,18 @@ class StreamClient(
         internal fun isLoopbackHost(host: String): Boolean {
             val h = VcamProtocol.stripIpv6Brackets(host).lowercase()
             return h == "127.0.0.1" || h == "localhost" || h == "::1"
+        }
+
+        internal fun requiresPlaintextSyncConfirmation(
+            host: String,
+            serverHexFp: String,
+            trustedHostStore: TrustedHostStore?,
+        ): Boolean {
+            if (isLoopbackHost(host)) return false
+            if (serverHexFp.isNotEmpty() && trustedHostStore?.isFingerprintTrusted(serverHexFp) == true) {
+                return false
+            }
+            return true
         }
 
         internal fun orderCandidateAddresses(addrs: List<InetAddress>): List<InetAddress> {

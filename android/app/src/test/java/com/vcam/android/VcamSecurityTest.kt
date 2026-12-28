@@ -1,5 +1,6 @@
 package com.vcam.android
 
+import com.vcam.android.net.StreamClient
 import com.vcam.android.protocol.VcamProtocol
 import com.vcam.android.security.ClientCertGenerator
 import com.vcam.android.security.ConscryptBootstrap
@@ -334,6 +335,41 @@ class VcamSecurityTest {
             assertEquals(fpHex, reloaded.getPinnedFingerprint("192.0.2.10", 9000))
             reloaded.forgetHost("192.0.2.10", 9000)
             assertNull(reloaded.getPinnedFingerprint("192.0.2.10", 9000))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun encryptionSyncQrFlagAndDowngradeConfirmationPolicy() {
+        val plainQr = VcamProtocol.parseConnectTarget("vcam://connect?v=2&host=127.0.0.1&port=9000&enc=0")
+        assertNotNull(plainQr)
+        assertFalse(plainQr!!.encrypted)
+        assertEquals("127.0.0.1", plainQr.host)
+        assertEquals(9000, plainQr.port)
+
+        val encQr = VcamProtocol.parseConnectTarget("vcam://connect?v=2&host=192.0.2.10&port=9000&fp=abc&tok=xyz")
+        assertNotNull(encQr)
+        assertTrue(encQr!!.encrypted)
+
+        val tmpDir = Files.createTempDirectory("vcam-sync-test").toFile()
+        try {
+            val store = TrustedHostStore(File(tmpDir, "trusted_hosts.json"))
+            val trustedFp = "b".repeat(64)
+            val unknownFp = "c".repeat(64)
+            store.trustHost("192.0.2.10", 9000, trustedFp)
+
+            // Loopback hosts auto-sync plaintext without popup
+            assertFalse(StreamClient.requiresPlaintextSyncConfirmation("127.0.0.1", unknownFp, store))
+            assertFalse(StreamClient.requiresPlaintextSyncConfirmation("::1", unknownFp, store))
+            assertFalse(StreamClient.requiresPlaintextSyncConfirmation("localhost", unknownFp, store))
+
+            // Cryptographically verified trusted host auto-syncs plaintext without popup
+            assertFalse(StreamClient.requiresPlaintextSyncConfirmation("192.0.2.10", trustedFp, store))
+
+            // Untrusted remote host MUST require explicit user confirmation (blocks silent MITM downgrade)
+            assertTrue(StreamClient.requiresPlaintextSyncConfirmation("192.0.2.10", unknownFp, store))
+            assertTrue(StreamClient.requiresPlaintextSyncConfirmation("192.0.2.99", unknownFp, null))
         } finally {
             tmpDir.deleteRecursively()
         }
